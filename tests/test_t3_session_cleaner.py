@@ -1961,6 +1961,94 @@ class TestT3SessionCleaner(unittest.TestCase):
             if lang == "en":
                 self.assertNotIn("：", res.stdout)
 
+    def test_purged_deleted_thread_title_falls_back_to_native_metadata_and_summaries(self):
+        t = self.root / "t_purged_title"
+        acp_dirs, del_uuids = make_fixture(t, del_sizes=(4096, 2048, 1024))
+        acp = acp_dirs[0]
+        u_meta, u_sum, u_empty = del_uuids
+        u_act = "11111111-1111-1111-1111-111111111111"
+
+        conn = sqlite3.connect(t / "userdata" / "statev2.sqlite")
+        # Live thread literally titled "Deleted thread" must keep its title.
+        conn.execute("UPDATE orchestration_v2_projection_threads SET title=? WHERE thread_id='t-act'", ("Deleted thread",))
+        # All 3 deleted threads have T3's purgeDeletedThread placeholder.
+        conn.execute("UPDATE orchestration_v2_projection_threads SET title='Deleted thread' WHERE deleted_at IS NOT NULL")
+        # Case 1: provider_threads retains nativeMetadata.title.
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json=? WHERE thread_id='t-del-0'",
+            (json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u_meta}, "nativeMetadata": {"title": "From Native Meta"}}),),
+        )
+        conn.commit()
+        conn.close()
+
+        # Case 2: nativeMetadata missing -> fall back to conversation_summaries.db title.
+        # Case 3: both missing -> empty display_title (rendered as untitled).
+        sconn = sqlite3.connect(acp / "conversation_summaries.db")
+        sconn.execute("UPDATE conversation_summaries SET title='' WHERE conversation_id=?", (u_meta,))
+        sconn.execute("UPDATE conversation_summaries SET title='From Summaries DB' WHERE conversation_id=?", (u_sum,))
+        sconn.execute("UPDATE conversation_summaries SET title='' WHERE conversation_id=?", (u_empty,))
+        sconn.commit()
+        sconn.close()
+
+        _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        by_id = {s.uuid: s for s in reps[0].sessions}
+        self.assertEqual(by_id[u_act].display_title, "Deleted thread")
+        self.assertEqual(by_id[u_meta].display_title, "From Native Meta")
+        self.assertEqual(by_id[u_sum].display_title, "From Summaries DB")
+        self.assertEqual(by_id[u_empty].display_title, "")
+
+    def test_swarm_members_json_protects_active_and_cascades_deleted_workers(self):
+        t = self.root / "t_swarm"
+        acp_dirs, del_uuids = make_fixture(t, del_sizes=(4096,))
+        acp = acp_dirs[0]
+        u_act = "11111111-1111-1111-1111-111111111111"
+        u_del = del_uuids[0]
+        u_act_worker = "33333333-3333-3333-3333-000000000001"
+        u_del_worker = "33333333-3333-3333-3333-000000000002"
+        u_sym_worker = "33333333-3333-3333-3333-000000000003"
+
+        old_ts = time.time() - 72 * 3600
+        for uid in (u_act_worker, u_del_worker, u_sym_worker):
+            p = acp / "conversations" / f"{uid}.db"
+            p.write_bytes(b"W" * 1024)
+            os.utime(p, (old_ts, old_ts))
+
+        # Active coordinator's swarm/members.json (no parent_conversation_id in summaries.db).
+        act_swarm = acp / "brain" / u_act / ".system_generated" / "swarm"
+        act_swarm.mkdir(parents=True)
+        (act_swarm / "members.json").write_text(json.dumps({
+            "members": {
+                "coordinator": {"conversation_id": u_act, "role": "coordinator"},
+                "worker-1": {"conversation_id": u_act_worker, "role": "worker", "killed": True},
+            }
+        }))
+
+        # Deleted coordinator's swarm/members.json.
+        del_swarm = acp / "brain" / u_del / ".system_generated" / "swarm"
+        del_swarm.mkdir(parents=True)
+        (del_swarm / "members.json").write_text(json.dumps({
+            "members": {
+                "coordinator": {"conversation_id": u_del, "role": "coordinator"},
+                "worker-1": {"conversation_id": u_del_worker, "role": "worker"},
+            }
+        }))
+
+        # Symlinked members.json must be ignored.
+        outside = self.root / "outside_members.json"
+        outside.write_text(json.dumps({"members": {"w": {"conversation_id": u_sym_worker}}}))
+        sym_swarm = acp / "brain" / u_act_worker / ".system_generated" / "swarm"
+        sym_swarm.mkdir(parents=True)
+        (sym_swarm / "members.json").symlink_to(outside)
+
+        _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        by_id = {s.uuid: s for s in reps[0].sessions}
+        self.assertEqual(by_id[u_act_worker].category, "ACTIVE")
+        self.assertEqual(by_id[u_act_worker].detail, "@note_subagent")
+        self.assertEqual(by_id[u_del_worker].category, "DELETED")
+        self.assertEqual(by_id[u_del_worker].detail, "@note_del_subagent")
+        self.assertTrue(by_id[u_del_worker].selected)
+        self.assertEqual(by_id[u_sym_worker].category, "UNKNOWN")
+
 
 if __name__ == "__main__":
     unittest.main()
