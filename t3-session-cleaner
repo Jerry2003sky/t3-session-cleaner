@@ -72,6 +72,7 @@ REQUIRED_SCHEMA: Dict[str, Set[str]] = {
 TERMINAL_HANDOFF_STATUSES = {"ready", "consumed", "completed", "cancelled", "failed", "disposed", "superseded"}
 TERMINAL_TRANSFER_STATUSES = {"consumed", "resolved_portable", "cancelled", "failed", "disposed", "superseded"}
 TERMINAL_OUTBOX_STATUSES = {"succeeded", "cancelled"}
+PURGED_THREAD_TITLE = "Deleted thread"
 
 
 # ------------------------- Lightweight i18n -------------------------
@@ -914,6 +915,8 @@ def load_t3_state(db_path: Path) -> T3State:
         elif is_later_ts(d_ts, deleted_timestamps[u]):
             deleted_uuids[u] = (detail, title or deleted_uuids[u][1])
             deleted_timestamps[u] = d_ts
+        elif title and not deleted_uuids[u][1]:
+            deleted_uuids[u] = (deleted_uuids[u][0], title)
 
     conn = open_readonly_sqlite(db_path)
     try:
@@ -927,7 +930,9 @@ def load_t3_state(db_path: Path) -> T3State:
                 if is_antigravity_provider(dprov, pinst):
                     has_live_agy = True
             else:
-                deleted_threads[tid] = (title or "", str(deleted_at))
+                # T3's purgeDeletedThread overwrites deleted titles with a fixed placeholder.
+                del_title = "" if (title or "").strip() == PURGED_THREAD_TITLE else (title or "")
+                deleted_threads[tid] = (del_title, str(deleted_at))
 
         for tid, provider, ptid, pjson in cur.execute(
             "SELECT thread_id, provider, provider_thread_id, payload_json "
@@ -949,6 +954,11 @@ def load_t3_state(db_path: Path) -> T3State:
                     mark(active_uuids, u, tag, title)
             elif tid in deleted_threads and is_agy:
                 title, deleted_at = deleted_threads[tid]
+                if not title:
+                    native_meta = payload.get("nativeMetadata")
+                    meta_title = native_meta.get("title") if isinstance(native_meta, dict) else None
+                    if isinstance(meta_title, str) and meta_title.strip() != PURGED_THREAD_TITLE:
+                        title = meta_title
                 detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
                 if is_uuid(native_id):
                     mark_deleted(native_id, detail, title, deleted_at)
@@ -1087,18 +1097,35 @@ def collect_subagent_graph(
         for entry in brain_dir.iterdir():
             if not is_uuid(entry.name) or not entry.is_dir() or entry.is_symlink():
                 continue
-            sub_dir = entry / ".system_generated" / "subagents"
-            if not sub_dir.is_dir():
+            sys_gen = entry / ".system_generated"
+            if not sys_gen.is_dir() or sys_gen.is_symlink():
                 continue
-            for item in sub_dir.iterdir():
-                if not item.name.endswith(".json"):
-                    continue
-                if is_uuid(item.name[:-5]):
-                    children.setdefault(entry.name, set()).add(item.name[:-5])
+            sub_dir = sys_gen / "subagents"
+            if sub_dir.is_dir() and not sub_dir.is_symlink():
+                for item in sub_dir.iterdir():
+                    if not item.name.endswith(".json") or item.is_symlink():
+                        continue
+                    if is_uuid(item.name[:-5]):
+                        children.setdefault(entry.name, set()).add(item.name[:-5])
+                    try:
+                        data = json.loads(item.read_text(encoding="utf-8", errors="ignore"))
+                        if isinstance(data, dict) and is_uuid(data.get("conversationId")):
+                            children.setdefault(entry.name, set()).add(data["conversationId"])
+                    except (OSError, json.JSONDecodeError):
+                        pass
+            swarm_dir = sys_gen / "swarm"
+            swarm_file = swarm_dir / "members.json"
+            if swarm_dir.is_dir() and not swarm_dir.is_symlink() and swarm_file.is_file() and not swarm_file.is_symlink():
                 try:
-                    data = json.loads(item.read_text(encoding="utf-8", errors="ignore"))
-                    if isinstance(data, dict) and is_uuid(data.get("conversationId")):
-                        children.setdefault(entry.name, set()).add(data["conversationId"])
+                    data = json.loads(swarm_file.read_text(encoding="utf-8", errors="ignore"))
+                    members = data.get("members") if isinstance(data, dict) else None
+                    if isinstance(members, dict):
+                        for member in members.values():
+                            if not isinstance(member, dict):
+                                continue
+                            cid = member.get("conversation_id")
+                            if is_uuid(cid) and cid != entry.name:
+                                children.setdefault(entry.name, set()).add(cid)
                 except (OSError, json.JSONDecodeError):
                     pass
     return children
