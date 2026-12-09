@@ -4,7 +4,7 @@
 
 **Safely preview, select, and clean orphaned local sessions left behind after deleting threads in T3 Code** *(macOS, currently focused on Antigravity)*.
 
-[![Release](https://img.shields.io/badge/release-v0.2.1-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.2-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-111318?logo=apple&logoColor=white)](#quick-start)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#quick-start)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](#quick-start)
@@ -23,7 +23,7 @@
 
 ## Quick Start
 
-Requires **macOS 15+** and **Python 3.8+** — single file, zero third-party dependencies (uses built-in `/usr/bin/trash`, `lsof`, and `ps` only).
+Requires **macOS 15+** and **Python 3.8+** — single file, zero third-party dependencies (uses macOS built-in `/usr/bin/trash`, `lsof`, `ps`, and `sqlite3` only).
 
 ```bash
 mkdir -p ~/.local/bin
@@ -31,11 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/Jerry2003sky/t3-session-cleaner/mai
 chmod +x ~/.local/bin/t3-session-cleaner
 ```
 
-Make sure `~/.local/bin` is in your `$PATH`, then run:
-
-```bash
-t3-session-cleaner
-```
+Make sure `~/.local/bin` is in your `$PATH`, then run `t3-session-cleaner`. Re-run the command above to update, or download a pinned release with `SHA256SUMS.txt` from [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases).
 
 ## Usage
 
@@ -47,32 +43,40 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
   <img src="./assets/tui-select-en.png" alt="t3-session-cleaner per-session selector" width="760" />
 </p>
 
+- **Standard clean** — cleans deleted threads past the 24h cooldown.
+- **Deep clean** — cleans all deleted threads (ignoring cooldown) plus **superseded** segments (older native sessions replaced after a handoff/switch).
+- **Prune index** — removes stale `conversation_summaries.db` rows once T3 Code is completely closed.
+- **Unlinked sessions** — sessions on disk with no T3 thread record; never auto-cleaned (pick via **Select manually…** or CLI `--include-unknown`).
+
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` or `j` / `k` | Move cursor |
-| `Space` | Toggle session selection (picker view) |
+| `↑` / `↓` or `j` / `k` | Move cursor / scroll |
+| `Space` | Toggle session selection (picker) |
+| `a` / `n` / `s` | Select all deleted / clear / show active (picker) |
 | `p` | Toggle `conversation_summaries.db` sync (when T3 is closed) |
-| `Enter` | Confirm / open view |
+| `Enter` | Confirm / open view (`y` quick-confirms on confirm screen) |
 | `r` | Rescan disk & T3 running status |
 | `l` | Switch English / 中文 live |
-| `Esc` / `q` | Back / quit |
+| `Esc` / `q` / `Ctrl-C` | Back / quit |
 
 ### CLI Mode
 
 ```bash
-t3-session-cleaner -n                         # Read-only preview
-t3-session-cleaner -n -v                      # Preview including active protected sessions
-t3-session-cleaner --apply                    # Clean deleted sessions older than 24h (to Trash)
-t3-session-cleaner --apply --prune-summaries  # Also prune stale index rows (requires T3 closed)
-t3-session-cleaner --lang en -n               # Override display language for one run
+t3-session-cleaner -n                                        # Read-only preview
+t3-session-cleaner -n -v                                     # Preview including active protected sessions
+t3-session-cleaner --apply                                   # Clean deleted sessions older than 24h (to Trash)
+t3-session-cleaner --apply --min-age 0 --include-superseded  # Deep clean via CLI
+t3-session-cleaner --apply --prune-summaries                 # Also prune stale index rows (requires T3 closed)
+t3-session-cleaner --lang en -n                              # Override display language for one run
 ```
 
-Run `t3-session-cleaner --help` for all options.
+Add `-y` to skip the confirmation prompt in non-interactive CLI `--apply` runs. Run `t3-session-cleaner --help` for all options.
 
 ## Safety & Restore
 
 - **Minimal scope** — only manages `conversations/`, `brain/`, `annotations/`, and (when T3 is closed) `conversation_summaries.db` under T3's Antigravity profile. Directories such as `implicit/` are never touched.
-- **Conservative by default** — protects active/archived threads, nested subagents, in-flight handoffs/transfers, open file handles, and enforces a **24h cooldown**.
+- **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open file handles, and enforces a **24h cooldown**.
+- **Readable deleted titles** — when T3 scrubs a deleted thread's title to `"Deleted thread"`, recovers the original title from `nativeMetadata.title` or `conversation_summaries.db` for safer review.
 - **One-bundle Trash & restore** — moves cleaned files into a single timestamped folder in macOS Trash with `manifest.json` and a conflict-safe `restore.sh`.
 - **No live DB writes** — `conversation_summaries.db` is never modified while T3 or `agy` is running; any index change backs up a WAL-merged snapshot + `restore.sh` to Trash first.
 
@@ -93,14 +97,14 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 <summary><strong>Reference: 5 Fail-Closed Safety Invariants &amp; Index Pruning Rules</strong></summary>
 
 1. **Schema contract check** — refuses to run (exit code `2`) if a newer/unknown `statev*.sqlite` exists or any required `orchestration_v2_*` table or column is missing.
-2. **Circuit breaker** — aborts if T3 reports live Antigravity threads and sessions exist on disk, yet zero match the active whitelist.
-3. **Wide whitelist, narrow deletion** — protects active and archived threads, BFS-expanded nested native subagents, in-flight handoffs/transfers/outbox entries, `ANTIGRAVITY_CONVERSATION_ID`, open `lsof` handles, and a 24-hour cooldown window (computed from the later of T3 `deleted_at` and file `mtime`).
+2. **Circuit breaker** — aborts (for both file cleanup and index-only pruning) if T3 reports live Antigravity threads and sessions exist on disk, yet zero T3-backed sessions match the active whitelist (`ANTIGRAVITY_CONVERSATION_ID` protects the current session without bypassing the breaker).
+3. **Wide whitelist, narrow deletion** — protects active and archived threads, BFS-expanded nested native subagents and `/swarm` workers (from `conversation_summaries.db`, `.system_generated/subagents/*.json`, and `.system_generated/swarm/members.json`), in-flight handoffs/transfers/outbox entries, `ANTIGRAVITY_CONVERSATION_ID`, open `lsof` handles, and a 24-hour cooldown window (computed from the later of T3 `deleted_at` and file `mtime`).
 4. **TOCTOU re-check** — re-verifies T3 state, category, `mtime`, cooldown, and open handles immediately before touching disk.
 5. **Restorable Trash bundle &amp; safe DB syncing**:
    - **Files**: staged and moved as one timestamped bundle via `/usr/bin/trash` with `manifest.json` and a non-overwriting UUID-grouped `restore.sh` (auto-rolls back on failure; preserves the staging bundle with `restore.sh` if rollback fails).
    - **Index safety**: `conversation_summaries.db` is never touched while T3 (`statev2.sqlite`) or `agy` is running or while `.t3-clean-staging` leftovers exist. CLI mode requires explicit `--prune-summaries`; TUI session cleanups automatically sync only the sessions cleaned in that run when T3 is completely closed (toggleable via `p`; pre-existing stale rows stay for the dedicated **Prune index** action). Before any `DELETE`, the tool verifies the single-table / no-trigger / no-FK contract and backs up a consistent WAL-merged snapshot (+ merge-safe `restore.sh`, which also refuses to run while T3 or `agy` has either DB open) to Trash.
    - **Index pruning scope**: a row is pruned only when inactive, unbacked by files on disk, **and** matching at least one of:
-     - marked deleted or superseded in T3 (including recursively expanded subagents of deleted threads);
+     - marked deleted or superseded in T3 (including recursively expanded subagents and `/swarm` workers of deleted threads);
      - an empty shell row (`step_count = 0` and empty `title`, e.g. `t3-antigravity-setup-*` probe entries);
      - a session successfully cleaned during the current run.
 
@@ -121,6 +125,7 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 | `0` | Success (or user cancelled cleanly) |
 | `1` | Runtime error |
 | `2` | Fail-closed safety / schema contract violation |
+| `130` | Interrupted (`Ctrl-C`) |
 
 </details>
 

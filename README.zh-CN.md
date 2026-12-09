@@ -4,7 +4,7 @@
 
 **安全预览、交互筛选并清理 T3 Code 删除对话后残留在本地的会话数据**（macOS，当前专注 Antigravity）。
 
-[![Release](https://img.shields.io/badge/release-v0.2.1-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.2-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-111318?logo=apple&logoColor=white)](#快速开始)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#快速开始)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](#快速开始)
@@ -23,7 +23,7 @@
 
 ## 快速开始
 
-需 **macOS 15+** 与 **Python 3.8+** — 单文件、零第三方依赖（仅调用系统自带 `/usr/bin/trash`、`lsof`、`ps`）。
+需 **macOS 15+** 与 **Python 3.8+** — 单文件、零第三方依赖（仅调用系统自带 `/usr/bin/trash`、`lsof`、`ps`、`sqlite3`）。
 
 ```bash
 mkdir -p ~/.local/bin
@@ -31,11 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/Jerry2003sky/t3-session-cleaner/mai
 chmod +x ~/.local/bin/t3-session-cleaner
 ```
 
-确认 `~/.local/bin` 已在 `$PATH` 中，直接运行：
-
-```bash
-t3-session-cleaner
-```
+确认 `~/.local/bin` 已在 `$PATH` 中，直接运行 `t3-session-cleaner`。重跑上方命令即可更新；如需固定版本与 SHA-256 校验，可前往 [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases) 下载（附 `SHA256SUMS.txt`）。
 
 ## 使用方法
 
@@ -47,32 +43,40 @@ t3-session-cleaner
   <img src="./assets/tui-select-zh.png" alt="t3-session-cleaner 自定义会话勾选视图" width="760" />
 </p>
 
+- **标准清理** — 清理超过 24 小时冷静期的已删对话。
+- **彻底清理** — 清理全部已删对话（忽略冷静期）以及活跃对话切换/交接后留下的**旧版会话**。
+- **清理索引** — 在 T3 Code 完全退出后移除 `conversation_summaries.db` 中的失效记录。
+- **未关联会话** — 磁盘上无对应 T3 线程记录的会话，默认绝不自动清理（可在「自定义勾选…」或 CLI `--include-unknown` 中手动挑选）。
+
 | 按键 | 功能 |
 | --- | --- |
-| `↑` / `↓` 或 `j` / `k` | 移动光标 |
-| `Space` | 勾选 / 取消会话（自定义选择页） |
+| `↑` / `↓` 或 `j` / `k` | 移动光标 / 滚动 |
+| `Space` | 勾选 / 取消会话（自定义勾选页） |
+| `a` / `n` / `s` | 全选已删 / 清空 / 显示或隐藏活跃（自定义勾选页） |
 | `p` | 开关 `conversation_summaries.db` 索引同步（需 T3 已退出） |
-| `Enter` | 确认 / 进入视图 |
+| `Enter` | 确认 / 打开视图（确认页可按 `y` 快捷确认） |
 | `r` | 原地重新扫描磁盘与 T3 运行状态 |
 | `l` | 实时切换中 / 英文界面 |
-| `Esc` / `q` | 返回 / 退出 |
+| `Esc` / `q` / `Ctrl-C` | 返回 / 退出 |
 
 ### 命令行模式
 
 ```bash
-t3-session-cleaner -n                         # 只读预览
-t3-session-cleaner -n -v                      # 预览并展开全部活跃保护会话
-t3-session-cleaner --apply                    # 清理超过 24h 冷静期的已删会话（移入废纸篓）
-t3-session-cleaner --apply --prune-summaries  # 同步清理失效索引（需先退出 T3 Code）
-t3-session-cleaner --lang zh -n               # 单次指定显示语言
+t3-session-cleaner -n                                        # 只读预览
+t3-session-cleaner -n -v                                     # 预览并展开全部活跃保护会话
+t3-session-cleaner --apply                                   # 清理超过 24h 冷静期的已删会话（移入废纸篓）
+t3-session-cleaner --apply --min-age 0 --include-superseded  # CLI 彻底清理（含冷静期内与旧版会话）
+t3-session-cleaner --apply --prune-summaries                 # 同步清理失效索引（需先退出 T3 Code）
+t3-session-cleaner --lang zh -n                              # 单次指定显示语言
 ```
 
-完整参数可运行 `t3-session-cleaner --help` 查看。
+非交互终端下执行 `--apply` 需显式加 `-y` 跳过确认提示。完整参数可运行 `t3-session-cleaner --help` 查看。
 
 ## 安全机制与还原
 
 - **最小管理范围** — 仅检查和管理 T3 Antigravity 目录下的 `conversations/`、`brain/`、`annotations/` 及（T3 退出时）`conversation_summaries.db`，绝不触碰 `implicit/` 等其他目录。
-- **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理、未完成传输与正在占用的文件，外加默认 **24 小时冷静期**。
+- **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理与 `/swarm` worker、进行中的上下文交接/传输与待执行任务、正在占用的文件，外加默认 **24 小时冷静期**。
+- **保留可读原标题** — 当 T3 将已删对话标题清洗为 `"Deleted thread"` 时，自动回退读取 `nativeMetadata.title` 或 `conversation_summaries.db` 中的原标题，方便清理前核对。
 - **单包进废纸篓，一键还原** — 每次清理打包为单个时间戳目录移入 macOS 废纸篓，内置 `manifest.json` 与防冲突 `restore.sh`。
 - **T3 运行中绝不改库** — 只要 T3 或 `agy` 仍在运行就绝不修改 `conversation_summaries.db`；改库前必先将完整 WAL 合并快照与 `restore.sh` 备份进废纸篓。
 
@@ -90,24 +94,24 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 > 还原会话文件不会自动恢复已从 `conversation_summaries.db` 移除的索引行。如果当时同时清理过索引，请先完全退出 T3 Code，再运行对应 `t3-session-cleaner-summaries-backup-*` 目录里的 `restore.sh`，它只会增量补回缺失行，不会丢失之后新增的记录。
 
 <details>
-<summary><strong>索引详情：5 条 Fail-Closed 安全不变量与索引清理规则</strong></summary>
+<summary><strong>技术参考：5 条 Fail-Closed 安全不变量与索引清理规则</strong></summary>
 
 1. **数据库契约校验** — 发现未知/新版 `statev*.sqlite` 或缺少核心 `orchestration_v2_*` 表/字段时直接拒绝执行（退出码 `2`）。
-2. **安全熔断** — 若 T3 存在活跃 Antigravity 线程且磁盘存在会话，但活跃白名单命中数为 0，直接中止防止结构漂移导致误删。
-3. **宽白名单 + 窄删除** — 保护活跃及已归档对话、BFS 递归展开的嵌套子代理、未结束的 handoff/transfer/outbox、`ANTIGRAVITY_CONVERSATION_ID`、`lsof` 占用句柄与默认 24 小时冷静期（取 T3 `deleted_at` 与文件 `mtime` 中较晚者）。
+2. **安全熔断** — 若 T3 存在活跃 Antigravity 线程且磁盘存在会话，但经 T3 证实的活跃白名单命中数为 0，直接中止防止结构漂移导致误删（`ANTIGRAVITY_CONVERSATION_ID` 仅保护当前会话而不绕过熔断；纯清理索引同样受熔断保护）。
+3. **宽白名单 + 窄删除** — 保护活跃及已归档对话、BFS 递归展开的嵌套子代理与 `/swarm` worker（综合 `conversation_summaries.db`、`.system_generated/subagents/*.json` 与 `.system_generated/swarm/members.json`）、未结束的 handoff/transfer/outbox、`ANTIGRAVITY_CONVERSATION_ID`、`lsof` 占用句柄与默认 24 小时冷静期（取 T3 `deleted_at` 与文件 `mtime` 中较晚者）。
 4. **动手前实时复检** — 落盘前重新核对 T3 状态、类别变化、文件 `mtime`、冷静期与文件占用，避免竞争条件（TOCTOU）。
 5. **单包废纸篓与安全索引同步**：
    - **文件清理**：经系统 `/usr/bin/trash` 打包成单个带时间戳目录移入废纸篓，内含 `manifest.json` 与按 UUID 整组防冲突的 `restore.sh`（失败自动回滚；回滚受阻时保留暂存目录与 `restore.sh`，绝不删原件）。
    - **索引保护**：只要 T3 主进程（`statev2.sqlite`）或 `agy` 仍在运行，或存在 `.t3-clean-staging` 残留，绝不修改 `conversation_summaries.db`。CLI 模式需显式传入 `--prune-summaries`；TUI 清理会话在确认 T3 已完全退出时，默认仅同步删除本次清理会话对应的条目（可按 `p` 关闭，既有失效索引交由「清理索引」单独处理）。执行 `DELETE` 前校验单表/无触发器/无外键契约，并先将完整 WAL 合并备份（含增量 `restore.sh`，且 T3/`agy` 占用任一库时拒绝执行）送入废纸篓。
    - **索引清理条件**：仅清理不活跃、磁盘无对应文件、**且**满足以下之一的索引行：
-     - T3 中标记为已删或旧版会话（含已删会话递归展开的子代理）；
+     - T3 中标记为已删或旧版会话（含已删会话递归展开的子代理与 `/swarm` worker）；
      - 空壳行（`step_count = 0` 且 `title` 为空，例如 T3 探测产生的 `t3-antigravity-setup-*` 记录）；
      - 本次运行刚成功清理的会话。
 
 </details>
 
 <details>
-<summary><strong>索引详情：相关路径与退出码</strong></summary>
+<summary><strong>技术参考：相关路径与退出码</strong></summary>
 
 **相关路径**
 
@@ -121,6 +125,7 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 | `0` | 执行成功（或用户主动取消） |
 | `1` | 运行时错误 |
 | `2` | Fail-closed 安全/结构契约校验拦截 |
+| `130` | 用户中断（`Ctrl-C`） |
 
 </details>
 
