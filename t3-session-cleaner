@@ -12,7 +12,8 @@ Design invariants (fail-closed):
      evidence-based deletion.
   4. Real-time re-verification right before touching disk (prevents TOCTOU races).
   5. Default CLI cleanup is pure file-only bundled Trash (manifest.json +
-     restore.sh); conversation_summaries.db is only mutated when requested
+     restore.sh); conversation_summaries.db (and its companion
+     jetbox_summaries_proto.pb cache, if present) is only mutated when requested
      (--prune-summaries in CLI, or synced in TUI when T3 is completely closed,
      with per-run toggle) after schema verification and a consistent WAL-merged
      snapshot backup in Trash.
@@ -33,6 +34,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
@@ -73,6 +75,7 @@ TERMINAL_HANDOFF_STATUSES = {"ready", "consumed", "completed", "cancelled", "fai
 TERMINAL_TRANSFER_STATUSES = {"consumed", "resolved_portable", "cancelled", "failed", "disposed", "superseded"}
 TERMINAL_OUTBOX_STATUSES = {"succeeded", "cancelled"}
 PURGED_THREAD_TITLE = "Deleted thread"
+JETBOX_SUMMARIES_FILENAME = "jetbox_summaries_proto.pb"
 
 
 # ------------------------- Lightweight i18n -------------------------
@@ -223,6 +226,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "trash_uncertain": "Profile {p} 移入废纸篓返回错误，且文件已不在原位与暂存目录，请检查废纸篓中的 {name}：{err}",
         "trash_profile_failed": "Profile {p} 移入废纸篓失败（该 Profile 已回滚）：{err}",
         "pruned_rows": "已移除 conversation_summaries.db 中 {n} 条失效记录。",
+        "pruned_rows_with_proto": "已移除 conversation_summaries.db 中 {n} 条失效记录（同步清理 jetbox_summaries_proto.pb 中 {p} 条缓存）。",
         "backup_saved": "改库前原件已备份至废纸篓：{name}（内含 restore.sh）",
         "skip_idx_busy": "已跳过索引清理：Profile {p} 正被运行中的 T3/agy 使用，请先退出 T3 Code。",
         "skip_idx_staging": "已跳过索引清理：Profile {p} 存在残留暂存目录 {path}，请先处理。",
@@ -384,6 +388,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "trash_uncertain": "Profile {p} trash returned an error and file(s) are no longer at source or staging; check macOS Trash for {name}: {err}",
         "trash_profile_failed": "Profile {p} trash failed (this profile rolled back): {err}",
         "pruned_rows": "Removed {n} stale entry(ies) from conversation_summaries.db.",
+        "pruned_rows_with_proto": "Removed {n} stale entry(ies) from conversation_summaries.db (and {p} cached entry(ies) from jetbox_summaries_proto.pb).",
         "backup_saved": "Pre-prune DB backup moved to Trash: {name} (includes restore.sh)",
         "skip_idx_busy": "Skipped index prune: profile {p} is in use by T3/agy. Quit T3 Code first.",
         "skip_idx_staging": "Skipped index prune: profile {p} has leftover staging dir {path}.",
@@ -1241,7 +1246,7 @@ def inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optional[str]]:
         if not line.startswith("n"):
             continue
         p = line[1:]
-        if "conversation_summaries.db" in p:
+        if "conversation_summaries.db" in p or JETBOX_SUMMARIES_FILENAME in p:
             summaries_open = True
         if "/conversations/" in p or "/brain/" in p or "/annotations/" in p:
             open_uuids.update(UUID_RE.findall(p))
@@ -1545,8 +1550,108 @@ def verify_summaries_contract(conn: sqlite3.Connection) -> None:
         raise ContractError("conversation_summaries.db has foreign key constraints; skipped index prune.")
 
 
-def backup_summaries_to_trash(acp_dir: Path, *, multi_profile: bool = False) -> str:
+def _read_pb_varint(buf: bytes, pos: int, end: int) -> Tuple[int, int]:
+    val = 0
+    shift = 0
+    for count in range(10):
+        if pos >= end:
+            raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} is truncated (varint); skipped index prune.")
+        b = buf[pos]
+        pos += 1
+        if count == 9 and b > 1:
+            raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} has invalid varint overflow; skipped index prune.")
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} has unterminated varint; skipped index prune.")
+
+
+def _parse_pb_map_entry_key(buf: bytes, start: int, end: int, expected_val_wt: int) -> str:
+    pos = start
+    key = ""
+    while pos < end:
+        tag, pos = _read_pb_varint(buf, pos, end)
+        fn, wt = tag >> 3, tag & 7
+        if fn == 1 and wt == 2:
+            ln, pos = _read_pb_varint(buf, pos, end)
+            if pos + ln > end:
+                raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} map entry key overflows bounds; skipped index prune.")
+            try:
+                key = buf[pos : pos + ln].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} has non-UTF-8 map key; skipped index prune.") from exc
+            pos += ln
+        elif fn == 2 and wt == expected_val_wt:
+            if wt == 2:
+                ln, pos = _read_pb_varint(buf, pos, end)
+                if pos + ln > end:
+                    raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} map entry value overflows bounds; skipped index prune.")
+                pos += ln
+            else:
+                _, pos = _read_pb_varint(buf, pos, end)
+        else:
+            raise ContractError(
+                f"{JETBOX_SUMMARIES_FILENAME} has unexpected map entry field ({fn}, wire_type={wt}); skipped index prune."
+            )
+    return key
+
+
+def parse_jetbox_summaries_pb(path: Path) -> List[Tuple[int, str, bytes]]:
+    """Fail-closed wire-level parser for jetbox_summaries_pb.SummariesState.
+
+    Preserves each top-level map entry's exact raw bytes so kept CascadeTrajectorySummary
+    messages are never re-encoded; rejects unknown top-level fields or malformed wire data.
+    """
+    if path.is_symlink() or not path.is_file():
+        raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} is not a regular file; skipped index prune.")
+    buf = path.read_bytes()
+    entries: List[Tuple[int, str, bytes]] = []
+    pos = 0
+    end = len(buf)
+    while pos < end:
+        entry_start = pos
+        tag, pos = _read_pb_varint(buf, pos, end)
+        fn, wt = tag >> 3, tag & 7
+        if fn not in (1, 2) or wt != 2:
+            raise ContractError(
+                f"{JETBOX_SUMMARIES_FILENAME} has unexpected top-level field ({fn}, wire_type={wt}); skipped index prune."
+            )
+        ln, pos = _read_pb_varint(buf, pos, end)
+        val_end = pos + ln
+        if val_end > end:
+            raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} top-level entry overflows EOF; skipped index prune.")
+        key = _parse_pb_map_entry_key(buf, pos, val_end, expected_val_wt=2 if fn == 1 else 0)
+        entries.append((fn, key, buf[entry_start:val_end]))
+        pos = val_end
+    return entries
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    orig_mode = path.stat().st_mode & 0o777
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".t3-clean-jetbox-", delete=False) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def backup_summaries_to_trash(
+    acp_dir: Path, *, multi_profile: bool = False, include_jetbox: bool = False
+) -> str:
     sdb = acp_dir / "conversation_summaries.db"
+    jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
     trash_bin = trash_bin_path()
     if not trash_bin.is_file():
         raise RuntimeError(f"macOS {trash_bin} (macOS 15+) not found; refusing to mutate conversation_summaries.db without backup.")
@@ -1563,9 +1668,13 @@ def backup_summaries_to_trash(acp_dir: Path, *, multi_profile: bool = False) -> 
             dst_conn.close()
             src_conn.close()
 
-        restore_sh = "\n".join([
+        if include_jetbox:
+            shutil.copy2(jpb, bundle_dir / JETBOX_SUMMARIES_FILENAME)
+
+        restore_lines = [
             "#!/usr/bin/env bash",
-            "# Generated by t3-session-cleaner: restores missing rows into conversation_summaries.db.",
+            "# Generated by t3-session-cleaner: restores missing rows into conversation_summaries.db",
+            "# (and missing entries into jetbox_summaries_proto.pb when backed up).",
             "# Quit T3 Code completely before running.",
             "set -euo pipefail",
             'BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"',
@@ -1573,11 +1682,85 @@ def backup_summaries_to_trash(acp_dir: Path, *, multi_profile: bool = False) -> 
             '[ -f "$TARGET" ] || { echo "ERROR: $TARGET not found." >&2; exit 1; }',
             # acp_dir = userdata/providers/antigravity/<profile>/antigravity-acp; T3 holds userdata/statev2.sqlite.
             f"STATE={shlex.quote(str((acp_dir.parents[3] / 'statev2.sqlite').resolve()))}",
-            '# Any lsof output (open handle, error, or lsof missing) on either DB refuses the restore.',
+        ]
+        if include_jetbox:
+            restore_lines.extend([
+                f"JETBOX_TARGET={shlex.quote(str(jpb.resolve()))}",
+                '[ -f "$JETBOX_TARGET" ] && [ ! -L "$JETBOX_TARGET" ] || { echo "ERROR: $JETBOX_TARGET not found." >&2; exit 1; }',
+            ])
+        restore_lines.extend([
+            '# Any lsof output (open handle, error, or lsof missing) on any DB/cache refuses the restore.',
             'busy="$(lsof -n -P -- "$TARGET" 2>&1 || true)"',
             'if [ -e "$STATE" ]; then busy="$busy$(lsof -n -P -- "$STATE" 2>&1 || true)"; fi',
+        ])
+        if include_jetbox:
+            restore_lines.append('busy="$busy$(lsof -n -P -- "$JETBOX_TARGET" 2>&1 || true)"')
+        restore_lines.extend([
             '[ -z "$busy" ] || { echo "ERROR: T3 Code may still be running: $busy" >&2; exit 1; }',
             'cd "$BUNDLE_DIR"',
+        ])
+        if include_jetbox:
+            restore_lines.extend([
+                'PYTHON="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"',
+                '"$PYTHON" - "$BUNDLE_DIR/' + JETBOX_SUMMARIES_FILENAME + '" "$JETBOX_TARGET" <<\'PY\'',
+                "import os, sys, tempfile",
+                "from pathlib import Path",
+                "def rv(b, p, e):",
+                "    v = s = 0",
+                "    for c in range(10):",
+                "        if p >= e: raise ValueError('truncated varint')",
+                "        x = b[p]; p += 1",
+                "        if c == 9 and x > 1: raise ValueError('varint overflow')",
+                "        v |= (x & 0x7f) << s",
+                "        if not (x & 0x80): return v, p",
+                "        s += 7",
+                "    raise ValueError('unterminated varint')",
+                "def parse(b):",
+                "    out, p, e = [], 0, len(b)",
+                "    while p < e:",
+                "        st = p; tag, p = rv(b, p, e); fn, wt = tag >> 3, tag & 7",
+                "        if fn not in (1, 2) or wt != 2: raise ValueError(f'unexpected field {(fn, wt)}')",
+                "        ln, p = rv(b, p, e); ve = p + ln",
+                "        if ve > e: raise ValueError('entry overflow')",
+                "        k, q, ewt = '', p, (2 if fn == 1 else 0)",
+                "        while q < ve:",
+                "            et, q = rv(b, q, ve); efn, ewt2 = et >> 3, et & 7",
+                "            if efn == 1 and ewt2 == 2:",
+                "                kl, q = rv(b, q, ve)",
+                "                if q + kl > ve: raise ValueError('key overflow')",
+                "                k = b[q:q+kl].decode('utf-8'); q += kl",
+                "            elif efn == 2 and ewt2 == ewt:",
+                "                if ewt == 2:",
+                "                    vl, q = rv(b, q, ve)",
+                "                    if q + vl > ve: raise ValueError('val overflow')",
+                "                    q += vl",
+                "                else: _, q = rv(b, q, ve)",
+                "            else: raise ValueError(f'unexpected map field {(efn, ewt2)}')",
+                "        out.append((fn, k, b[st:ve])); p = ve",
+                "    return out",
+                "bak_p, dst_p = Path(sys.argv[1]), Path(sys.argv[2])",
+                "dst_bytes = dst_p.read_bytes()",
+                "dst_entries = parse(dst_bytes)",
+                "bak_entries = parse(bak_p.read_bytes())",
+                "seen = {(fn, k) for fn, k, _ in dst_entries}",
+                "add = []",
+                "for fn, k, raw in bak_entries:",
+                "    if (fn, k) not in seen:",
+                "        seen.add((fn, k)); add.append((fn, raw))",
+                "if add:",
+                "    mode = dst_p.stat().st_mode & 0o777",
+                "    tmp = None",
+                "    try:",
+                "        with tempfile.NamedTemporaryFile(dir=dst_p.parent, prefix='.t3-restore-jetbox-', delete=False) as tf:",
+                "            tmp = Path(tf.name); tf.write(dst_bytes + b''.join(r for _, r in add)); tf.flush(); os.fsync(tf.fileno())",
+                "        os.chmod(tmp, mode); os.replace(tmp, dst_p); tmp = None",
+                "    finally:",
+                "        if tmp is not None: tmp.unlink(missing_ok=True)",
+                "n_sum = sum(1 for fn, _ in add if fn == 1) or len(add)",
+                "print(f'Restored {n_sum} missing jetbox_summaries_proto.pb entry(ies).')",
+                "PY",
+            ])
+        restore_lines.extend([
             """/usr/bin/sqlite3 -bail "$TARGET" "ATTACH 'conversation_summaries.db' AS bak;""",
             "INSERT INTO main.conversation_summaries SELECT * FROM bak.conversation_summaries",
             "WHERE NOT EXISTS (SELECT 1 FROM main.conversation_summaries m",
@@ -1585,6 +1768,7 @@ def backup_summaries_to_trash(acp_dir: Path, *, multi_profile: bool = False) -> 
             """SELECT 'Restored ' || changes() || ' missing row(s).';" """,
             "",
         ])
+        restore_sh = "\n".join(restore_lines)
         restore_path = bundle_dir / "restore.sh"
         restore_path.write_text(restore_sh, encoding="utf-8")
         restore_path.chmod(0o755)
@@ -1599,17 +1783,31 @@ def backup_summaries_to_trash(acp_dir: Path, *, multi_profile: bool = False) -> 
 
 def prune_summaries_db(
     acp_dir: Path, remove_ids: List[str], *, multi_profile: bool = False
-) -> Tuple[int, str]:
+) -> Tuple[int, int, str]:
     sdb = acp_dir / "conversation_summaries.db"
     if not sdb.is_file() or not remove_ids:
-        return 0, ""
+        return 0, 0, ""
     ro_conn = open_readonly_sqlite(sdb)
     try:
         verify_summaries_contract(ro_conn)
     finally:
         ro_conn.close()
 
-    backup_name = backup_summaries_to_trash(acp_dir, multi_profile=multi_profile)
+    jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
+    remove_set = set(remove_ids)
+    kept_pb_bytes: Optional[bytes] = None
+    removed_pb_count = 0
+    if jpb.exists() or jpb.is_symlink():
+        pb_entries = parse_jetbox_summaries_pb(jpb)
+        kept_chunks = [raw for _fn, k, raw in pb_entries if k not in remove_set]
+        if len(kept_chunks) < len(pb_entries):
+            kept_pb_bytes = b"".join(kept_chunks)
+            removed_pb_summaries = sum(1 for fn, k, _ in pb_entries if fn == 1 and k in remove_set)
+            removed_pb_count = removed_pb_summaries or (len(pb_entries) - len(kept_chunks))
+
+    backup_name = backup_summaries_to_trash(
+        acp_dir, multi_profile=multi_profile, include_jetbox=(kept_pb_bytes is not None)
+    )
     conn = sqlite3.connect(str(sdb), timeout=5.0)
     try:
         cur = conn.cursor()
@@ -1625,10 +1823,16 @@ def prune_summaries_db(
             conn.commit()
         except Exception as exc:
             raise SummariesPruneError(str(exc), backup_name) from exc
-
-        return deleted, backup_name
     finally:
         conn.close()
+
+    if kept_pb_bytes is not None:
+        try:
+            _write_bytes_atomic(jpb, kept_pb_bytes)
+        except Exception as exc:
+            raise SummariesPruneError(f"{JETBOX_SUMMARIES_FILENAME}: {exc}", backup_name) from exc
+
+    return deleted, removed_pb_count, backup_name
 
 
 # ------------------------- Plan building & live re-verification -------------------------
@@ -3015,11 +3219,14 @@ def _run_cleanup(
                         add_warn(tr("skip_idx_busy", p=rep.profile_name[:12]))
                     else:
                         try:
-                            removed_rows, backup_name = prune_summaries_db(
+                            removed_rows, removed_proto, backup_name = prune_summaries_db(
                                 rep.acp_dir, safe_ids, multi_profile=multi_profile
                             )
                             out.pruned_rows += removed_rows
-                            add_ok(tr("pruned_rows", n=removed_rows))
+                            if removed_proto > 0:
+                                add_ok(tr("pruned_rows_with_proto", n=removed_rows, p=removed_proto))
+                            else:
+                                add_ok(tr("pruned_rows", n=removed_rows))
                             if backup_name:
                                 out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(backup_name)))}")
                                 out.display_items.append(("info", tr("backup_saved", name=backup_name)))
