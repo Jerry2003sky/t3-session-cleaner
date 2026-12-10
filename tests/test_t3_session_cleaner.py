@@ -342,7 +342,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
         (t / "userdata" / "statev3.sqlite").write_bytes(b"")
-        rc = mod.execute_cleanup(t, reps, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        rc = mod.execute_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(rc, 2)
         (t / "userdata" / "statev3.sqlite").unlink()
 
@@ -1068,7 +1068,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         (t1 / "userdata" / "statev3.sqlite").write_bytes(b"")
         err_buf, out_buf = io.StringIO(), io.StringIO()
         with redirect_stdout(out_buf), redirect_stderr(err_buf):
-            rc1 = mod.execute_cleanup(t1, reps1, chosen1, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+            rc1 = mod.execute_cleanup(t1, chosen1, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(rc1, 2)
         self.assertNotIn("Traceback", err_buf.getvalue())
         self.assertTrue((acps1[0] / "conversations" / f"{del1[0]}.db").exists())
@@ -1094,7 +1094,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         err2, out2 = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(stub_drop_v3)}):
             with redirect_stdout(out2), redirect_stderr(err2):
-                rc2 = mod.execute_cleanup(t2, reps2, chosen2, prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                rc2 = mod.execute_cleanup(t2, chosen2, prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(rc2, 2)
         self.assertIn("Moved bundle to Trash", out2.getvalue())
         self.assertIn("4.0 KB", out2.getvalue())
@@ -1113,7 +1113,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         c3.commit()
         c3.close()
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err3:
-            rc3 = mod.execute_cleanup(t3, reps3, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+            rc3 = mod.execute_cleanup(t3, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(rc3, 2)
         self.assertIn("circuit breaker", err3.getvalue())
         c3 = sqlite3.connect(acps3[0] / "conversation_summaries.db")
@@ -1213,7 +1213,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(self.trash_stub)}):
             with mock.patch("sqlite3.connect", side_effect=connect_del_fail):
                 with redirect_stdout(out2), redirect_stderr(err2):
-                    rc2 = mod.execute_cleanup(t2, reps2, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                    rc2 = mod.execute_cleanup(t2, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(rc2, 1)
         self.assertIn("t3-session-cleaner-summaries-backup-", out2.getvalue() + err2.getvalue())
 
@@ -1505,7 +1505,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(self.trash_stub)}):
             with mock.patch.object(Path, "write_text", fail_manifest):
                 with redirect_stdout(out), redirect_stderr(err):
-                    rc = mod.execute_cleanup(t, reps, chosen, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                    rc = mod.execute_cleanup(t, chosen, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(rc, 1)
         self.assertTrue(target.exists())
         self.assertFalse((acp.parent / ".t3-clean-staging").exists(), "Empty staging dir must be removed on pre-move failure")
@@ -1588,7 +1588,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         with mock.patch.object(mod, "inspect_file_open", return_value=(False, "simulated statev2 lsof error")):
             with mock.patch.object(mod, "inspect_open_handles", return_value=(set(), False, None)):
                 with redirect_stdout(out7), redirect_stderr(err7):
-                    mod.execute_cleanup(t_r07, reps7, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=mod.Translator("en"))
+                    mod.execute_cleanup(t_r07, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=mod.Translator("en"))
         c7 = sqlite3.connect(acps7[0] / "conversation_summaries.db")
         self.assertEqual(c7.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
         c7.close()
@@ -1603,7 +1603,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         out11, err11 = io.StringIO(), io.StringIO()
         with mock.patch.object(mod, "reverify_before_execute", side_effect=RuntimeError("boom")):
             with redirect_stdout(out11), redirect_stderr(err11):
-                rc11 = mod.execute_cleanup(t_r07, reps7, [], prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                rc11 = mod.execute_cleanup(t_r07, [], prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(rc11, 1)
         self.assertNotIn("Traceback", err11.getvalue())
         self.assertIn("boom", err11.getvalue())
@@ -2879,7 +2879,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = mod.execute_cleanup(
-                        t, reps, [], prune_summaries=True, skip_lsof=True,
+                        t, [], prune_summaries=True, skip_lsof=True,
                         st=mod.make_style(True), tr=mod.Translator("en"),
                     )
                 self.assertEqual(rc, 0)
@@ -2936,7 +2936,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             chosen_nl = [s for s in reps_nl[0].sessions if s.selected]
             self.assertEqual(len(chosen_nl), 1)
             out_nl = mod._run_cleanup(
-                t_nolock, reps_nl, chosen_nl, prune_summaries=True, skip_lsof=False,
+                t_nolock, chosen_nl, prune_summaries=True, skip_lsof=False,
                 st=mod.make_style(True), tr=mod.Translator("en"),
             )
             self.assertEqual(out_nl.cleaned_count, 1)
@@ -3229,7 +3229,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 out_buf, err_buf = io.StringIO(), io.StringIO()
                 with redirect_stdout(out_buf), redirect_stderr(err_buf):
                     rc_m = mod.execute_cleanup(
-                        t_mac, reps_m, [], prune_summaries=True, skip_lsof=False,
+                        t_mac, [], prune_summaries=True, skip_lsof=False,
                         st=mod.make_style(True), tr=mod.Translator(lang),
                     )
             self.assertEqual(rc_m, 1)
@@ -3288,7 +3288,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
                 for lang, exp_unv, bad_busy in (("zh", "无法确认 T3 是否已退出", "正在使用中"), ("en", "cannot verify T3 is closed", "in use by T3")):
                     out_ps = mod._run_cleanup(
-                        t_ps, reps_ps, [], prune_summaries=True, skip_lsof=False,
+                        t_ps, [], prune_summaries=True, skip_lsof=False,
                         st=mod.make_style(True), tr=mod.Translator(lang),
                     )
                     joined_ps = "\n".join(out_ps.stdout_lines)
@@ -3466,7 +3466,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         shutil.rmtree(acp_p / "conversations")
         (acp_p / "conversations").symlink_to(imp_p)
         out_p = mod._run_cleanup(
-            t_prev, reps_p, chosen_p, prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            t_prev, chosen_p, prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
         )
         self.assertEqual(out_p.exit_code, 2)
         self.assertTrue((imp_p / f"{del_p[0]}.db").exists())

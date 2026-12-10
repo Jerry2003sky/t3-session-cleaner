@@ -3790,7 +3790,7 @@ def run_interactive_menu(
     ) -> Tuple[Optional[CleanupOutcome], Optional[int]]:
         nonlocal cursor, status_notice, executed_any, last_rc
         outcome = _run_cleanup(
-            t3_home, reports, chosen, prune_summaries=do_prune, prune_only_cleaned=only_cleaned,
+            t3_home, chosen, prune_summaries=do_prune, prune_only_cleaned=only_cleaned,
             skip_lsof=args.skip_lsof, min_age_hours=args.min_age, st=st, tr=tr,
         )
         executed_any = True
@@ -4018,7 +4018,7 @@ def confirm_execution(
 
 
 def _run_cleanup(
-    t3_home: Path, reports: List[ProfileReport], chosen: List[SessionRecord], *,
+    t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
     min_age_hours: float = 24.0, prune_only_cleaned: bool = False,
 ) -> CleanupOutcome:
@@ -4167,12 +4167,12 @@ def _run_cleanup(
 
 
 def execute_cleanup(
-    t3_home: Path, reports: List[ProfileReport], chosen: List[SessionRecord], *,
+    t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
     min_age_hours: float = 24.0,
 ) -> int:
     outcome = _run_cleanup(
-        t3_home, reports, chosen, prune_summaries=prune_summaries,
+        t3_home, chosen, prune_summaries=prune_summaries,
         skip_lsof=skip_lsof, st=st, tr=tr, min_age_hours=min_age_hours,
     )
     for line in outcome.stdout_lines:
@@ -4410,7 +4410,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     return execute_cleanup(
-        t3_home, reports, chosen, prune_summaries=args.prune_summaries,
+        t3_home, chosen, prune_summaries=args.prune_summaries,
         skip_lsof=args.skip_lsof, min_age_hours=args.min_age, st=st, tr=tr,
     )
 
