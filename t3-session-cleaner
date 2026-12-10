@@ -116,6 +116,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "m_unknown": "未关联",
         "m_index": "失效索引",
         "idx_busy": "T3 运行中",
+        "idx_unverified": "无法确认状态",
         "idx_staging": "有暂存残留",
         "idx_ready": "可清理",
         "idx_clean": "已干净",
@@ -131,6 +132,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_idx": "清理索引",
         "act_idx_desc": "移除 summaries.db 失效记录",
         "act_idx_need_quit": "{n} 条 · 需退出 T3",
+        "act_idx_unverified": "{n} 条 · 无法确认状态",
         "act_idx_need_staging": "{n} 条 · 需处理暂存",
         "act_custom": "自定义勾选…",
         "act_custom_desc": "按条目挑选（含未关联会话）",
@@ -157,6 +159,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_no_deep": "当前没有可清理的已删对话或旧版会话。",
         "notice_idx_clean": "summaries.db 已干净，无需清理。",
         "notice_idx_busy": "检测到 T3 Code / agy 正在运行，请先完全退出 T3 后再清理索引。",
+        "notice_idx_unverified": "无法确认 T3 是否已退出（{err}），暂不清理索引。",
         "notice_idx_staging": "检测到残留暂存目录 .t3-clean-staging，请先处理后再清理索引。",
         "notice_none_sel": "未选中任何项目。",
         "notice_cancelled": "已取消操作。",
@@ -167,6 +170,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_idx_on": "同步删索引: 开 ({n})",
         "v_custom_idx_off": "同步删索引: 关 ({n})",
         "v_custom_idx_busy": "同步删索引: T3 运行中",
+        "v_custom_idx_unverified": "同步删索引: 无法确认状态",
         "v_custom_idx_staging": "同步删索引: 暂存阻断",
         "v_custom_empty": "当前没有非活跃会话，按 s 可查看活跃会话",
         "v_details_title": "全部本地会话",
@@ -178,6 +182,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_matched": "同步清理对应的 {n} 条 summaries.db 索引（先备份至废纸篓）",
         "v_confirm_idx_off": "暂不清理对应的 {n} 条 summaries.db 索引（按 p 开启）",
         "v_confirm_idx_busy": "T3 运行中，暂不清理对应的 {n} 条索引（退出 T3 后可清理）",
+        "v_confirm_idx_unverified": "无法确认 T3 是否已退出（{err}），暂不清理对应的 {n} 条索引",
         "v_confirm_idx_staging": "存在暂存残留，暂不清理对应的 summaries.db 索引",
         "v_confirm_ok": "确认清理并打包移入废纸篓",
         "v_confirm_cancel": "取消，返回主菜单",
@@ -261,6 +266,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "trash_err_cross_no_gio": "数据目录与家目录废纸篓不在同一分区且未找到 gio，已拒绝移动原件。解决办法：① 安装 gio（Debian/Ubuntu 为 libglib2.0-bin）；② 将 XDG_DATA_HOME 指向数据所在分区的私有目录后重跑。",
         "trash_err_cross_gio_failed": "跨分区调用 gio trash 失败（{detail}），已保留原件。解决办法：① 检查或安装 gio（Debian/Ubuntu 为 libglib2.0-bin，注意 gio 不支持部分 bind mount）；② 将 XDG_DATA_HOME 指向数据所在分区的私有目录后重跑。",
         "backup_refuse_suffix": "（拒绝在无备份情况下修改 conversation_summaries.db）",
+        "prune_err_started_lock": "备份期间检测到 T3 Code 已启动（server-owner.sqlite 已被锁定）",
+        "prune_err_unverified": "备份后无法确认 T3 是否已退出（{err}）",
+        "prune_err_started_open": "备份期间检测到 T3 Code 已启动或文件被占用（{err}）",
         "no_work": "没有可执行的清理项。",
         "confirm_nontty": "ERROR: 非交互终端下执行 --apply 必须显式传入 -y / --yes。",
         "confirm_trash_prompt": "  确认打包移入废纸篓？[y/N]：",
@@ -301,6 +309,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "m_unknown": "Unlinked",
         "m_index": "Stale index",
         "idx_busy": "T3 running",
+        "idx_unverified": "Unverified",
         "idx_staging": "Staging leftover",
         "idx_ready": "Ready",
         "idx_clean": "Clean",
@@ -316,6 +325,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_idx": "Prune index",
         "act_idx_desc": "Remove stale entries in summaries.db",
         "act_idx_need_quit": "{n} entries · Quit T3",
+        "act_idx_unverified": "{n} entries · Unverified",
         "act_idx_need_staging": "{n} entries · Resolve staging",
         "act_custom": "Select manually…",
         "act_custom_desc": "Pick individual sessions (incl. unlinked)",
@@ -342,6 +352,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_no_deep": "No deleted or superseded sessions to clean.",
         "notice_idx_clean": "summaries.db is already clean.",
         "notice_idx_busy": "T3 Code / agy is running. Quit T3 completely before pruning the index.",
+        "notice_idx_unverified": "Cannot verify T3 is closed ({err}); index pruning skipped.",
         "notice_idx_staging": "Leftover .t3-clean-staging found. Resolve it before pruning the index.",
         "notice_none_sel": "No items selected.",
         "notice_cancelled": "Cancelled.",
@@ -352,6 +363,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_idx_on": "Sync index: ON ({n})",
         "v_custom_idx_off": "Sync index: OFF ({n})",
         "v_custom_idx_busy": "Sync index: T3 running",
+        "v_custom_idx_unverified": "Sync index: unverified",
         "v_custom_idx_staging": "Sync index: staging",
         "v_custom_empty": "No inactive sessions. Press s to view active sessions.",
         "v_details_title": "All Local Sessions",
@@ -363,6 +375,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_matched": "Also remove {n} matching summaries.db entry(ies) (backed up)",
         "v_confirm_idx_off": "Skip {n} matching summaries.db entry(ies) (press p to enable)",
         "v_confirm_idx_busy": "T3 running: {n} matching index row(s) kept (quit T3 to prune)",
+        "v_confirm_idx_unverified": "Cannot verify T3 is closed ({err}): {n} matching index row(s) kept",
         "v_confirm_idx_staging": "Staging leftover: matching summaries.db rows kept",
         "v_confirm_ok": "Move bundled folder to Trash",
         "v_confirm_cancel": "Cancel and go back",
@@ -446,6 +459,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "trash_err_cross_no_gio": "Data directory and home Trash are on different filesystems and 'gio' is not installed; refusing to move files. Options: (1) install 'gio' (libglib2.0-bin on Debian/Ubuntu); or (2) point XDG_DATA_HOME to a private directory on the same filesystem as your data and retry.",
         "trash_err_cross_gio_failed": "Cross-filesystem 'gio trash' failed ({detail}); originals preserved. Options: (1) check/install 'gio' (libglib2.0-bin on Debian/Ubuntu; note gio rejects some bind mounts); or (2) point XDG_DATA_HOME to a private directory on the same filesystem as your data and retry.",
         "backup_refuse_suffix": " (refusing to mutate conversation_summaries.db without backup)",
+        "prune_err_started_lock": "T3 Code started during backup (server-owner.sqlite is locked)",
+        "prune_err_unverified": "cannot verify T3 is closed after backup ({err})",
+        "prune_err_started_open": "T3 Code started during backup ({err})",
         "no_work": "Nothing to clean.",
         "confirm_nontty": "ERROR: non-interactive --apply requires -y / --yes.",
         "confirm_trash_prompt": "  Move bundled folder to Trash? [y/N]: ",
@@ -2411,18 +2427,18 @@ def prune_summaries_db(
         acp_dir, multi_profile=multi_profile, include_jetbox=(kept_pb_bytes is not None), tr=tr
     )
     # Re-check T3 ownership right after backup so a T3 start during backup blocks writes cleanly.
+    t = tr or Translator("en")
     userdata_dir = acp_dir.parents[3]
     owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
     if owner_busy:
-        raise SummariesPruneError("T3 Code started during backup (server-owner.sqlite is locked)", backup_name)
+        raise SummariesPruneError(t("prune_err_started_lock"), backup_name)
     if owner_err:
-        raise SummariesPruneError(f"cannot verify T3 is closed ({owner_err})", backup_name)
+        raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(owner_err)), backup_name)
     if platform_family() == "darwin" and not (userdata_dir / OWNER_LOCK_FILENAME).exists() and not skip_lsof:
         state_open, state_err = inspect_file_open(userdata_dir / "statev2.sqlite")
         if state_open or state_err:
-            raise SummariesPruneError(
-                f"T3 Code started during backup ({state_err or 'statev2.sqlite is open'})", backup_name
-            )
+            detail = sanitize_display_text(state_err) if state_err else "statev2.sqlite"
+            raise SummariesPruneError(t("prune_err_started_open", err=detail), backup_name)
     conn = sqlite3.connect(str(sdb), timeout=5.0)
     try:
         cur = conn.cursor()
@@ -2966,8 +2982,10 @@ def tui_per_session_selector(
         start = max(0, min(cursor - max_list_lines // 2, len(rows) - max_list_lines)) if len(rows) > max_list_lines else 0
         end = min(len(rows), start + max_list_lines)
 
-        if snap.profiles_busy and snap.any_summaries_db:
+        if snap.profiles_in_use and snap.any_summaries_db:
             idx_badge = st.subtle(tr("v_custom_idx_busy"))
+        elif snap.profiles_unverified_reason and snap.any_summaries_db:
+            idx_badge = st.subtle(tr("v_custom_idx_unverified"))
         elif not can_prune_any and snap.any_summaries_db:
             idx_badge = st.subtle(tr("v_custom_idx_staging"))
         elif prune_summaries:
@@ -3130,6 +3148,7 @@ def tui_confirm_cleanup(
     only_cleaned_summaries: bool = False,
     can_toggle_prune: bool = False,
     prune_block_reason: Optional[str] = None,
+    prune_unverified_reason: Optional[str] = None,
     st: Style,
     tr: Translator,
 ) -> Optional[bool]:
@@ -3174,6 +3193,12 @@ def tui_confirm_cleanup(
             idx_spec = (tr("v_confirm_idx_off", n=str(orphan_summary_count)), st.dim, st.dim)
         elif prune_block_reason == "busy" and orphan_summary_count > 0:
             idx_spec = (tr("v_confirm_idx_busy", n=str(orphan_summary_count)), st.yellow, st.subtle)
+        elif prune_block_reason == "unverified" and orphan_summary_count > 0:
+            idx_spec = (
+                tr("v_confirm_idx_unverified", n=str(orphan_summary_count), err=prune_unverified_reason or ""),
+                st.yellow,
+                st.subtle,
+            )
         elif prune_block_reason == "staging":
             idx_spec = (tr("v_confirm_idx_staging"), st.yellow, st.subtle)
         if idx_spec is not None:
@@ -3295,7 +3320,12 @@ class MenuSnapshot:
     prunable_orphan_cnt: int
     any_summaries_db: bool
     staging_leftovers: List[Path]
-    profiles_busy: bool
+    profiles_in_use: bool
+    profiles_unverified_reason: Optional[str] = None
+
+    @property
+    def profiles_busy(self) -> bool:
+        return self.profiles_in_use or bool(self.profiles_unverified_reason)
 
     @property
     def std_targets(self) -> List[SessionRecord]:
@@ -3308,13 +3338,19 @@ class MenuSnapshot:
 
 def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     all_s = [s for rep in reports for s in rep.sessions]
-    busy = any(
+    in_use = any(
         rep.t3_db_open
-        or rep.t3_lsof_error
-        or rep.lsof_error
         or rep.summaries_open
         or is_profile_in_use_by_process(rep.acp_dir.parent)
         for rep in reports
+    )
+    unverified_reason = next(
+        (
+            sanitize_display_text(rep.t3_lsof_error or rep.lsof_error)
+            for rep in reports
+            if rep.t3_lsof_error or rep.lsof_error
+        ),
+        None,
     )
     return MenuSnapshot(
         all_sessions=all_s,
@@ -3329,7 +3365,8 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
         prunable_orphan_cnt=sum(len(r.orphan_summary_ids) for r in reports if not r.staging_leftovers),
         any_summaries_db=any(r.summaries_db_exists for r in reports),
         staging_leftovers=[p for r in reports for p in r.staging_leftovers],
-        profiles_busy=busy,
+        profiles_in_use=in_use,
+        profiles_unverified_reason=unverified_reason,
     )
 
 
@@ -3389,8 +3426,10 @@ def _render_home_card(
         staging_blocked = snap.orphan_summary_cnt > 0 and n_idx == 0
         if staging_blocked:
             idx_val, idx_style = f"{snap.orphan_summary_cnt} · {tr('idx_staging')}", st.subtle
-        elif n_idx > 0 and snap.profiles_busy:
+        elif n_idx > 0 and snap.profiles_in_use:
             idx_val, idx_style = f"{n_idx} · {tr('idx_busy')}", st.subtle
+        elif n_idx > 0 and snap.profiles_unverified_reason:
+            idx_val, idx_style = f"{n_idx} · {tr('idx_unverified')}", st.subtle
         elif n_idx > 0:
             idx_val, idx_style = f"{n_idx} · {tr('idx_ready')}", st.lavender
         else:
@@ -3426,7 +3465,11 @@ def can_prune_summaries_now(
 ) -> Tuple[bool, int, Optional[str]]:
     est_orphans = estimate_pruned_summaries(reports, chosen, only_cleaned=only_cleaned)
     if est_orphans > 0:
-        return (False, est_orphans, "busy") if snap.profiles_busy else (True, est_orphans, None)
+        if snap.profiles_in_use:
+            return False, est_orphans, "busy"
+        if snap.profiles_unverified_reason:
+            return False, est_orphans, "unverified"
+        return True, est_orphans, None
     chosen_by_acp: Dict[Path, Set[str]] = {}
     for s in chosen:
         chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
@@ -3470,7 +3513,12 @@ def run_interactive_menu(
         if staging_blocked:
             idx_stat = tr("act_idx_need_staging", n=snap.orphan_summary_cnt)
         elif n_idx > 0:
-            idx_stat = tr("act_idx_need_quit", n=n_idx) if snap.profiles_busy else tr("rows_cnt", n=n_idx)
+            if snap.profiles_in_use:
+                idx_stat = tr("act_idx_need_quit", n=n_idx)
+            elif snap.profiles_unverified_reason:
+                idx_stat = tr("act_idx_unverified", n=n_idx)
+            else:
+                idx_stat = tr("rows_cnt", n=n_idx)
         else:
             idx_stat = "—"
         std_sync_idx = (
@@ -3662,8 +3710,11 @@ def run_interactive_menu(
                 if snap.prunable_orphan_cnt == 0:
                     status_notice = ("warn", tr("notice_idx_staging"))
                     continue
-                if snap.profiles_busy:
+                if snap.profiles_in_use:
                     status_notice = ("warn", tr("notice_idx_busy"))
+                    continue
+                if snap.profiles_unverified_reason:
+                    status_notice = ("warn", tr("notice_idx_unverified", err=snap.profiles_unverified_reason))
                     continue
                 est_orphans = estimate_pruned_summaries(reports, [])
                 do_prune_summaries = True
@@ -3690,6 +3741,7 @@ def run_interactive_menu(
                 only_cleaned_summaries=only_cleaned_summaries,
                 can_toggle_prune=can_toggle_prune,
                 prune_block_reason=prune_block_reason,
+                prune_unverified_reason=snap.profiles_unverified_reason,
                 st=st,
                 tr=tr,
             )
