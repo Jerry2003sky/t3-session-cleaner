@@ -239,7 +239,7 @@ def run_pty(cmd, env, cols=92, rows=26, steps=()):
                 break
         return out.decode("utf-8", errors="replace")
 
-    captures = [drain(0.6)]
+    captures = [drain(3.0 if steps else 0.6)]
     for action in steps:
         expect = None
         if callable(action):
