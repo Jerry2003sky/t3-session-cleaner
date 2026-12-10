@@ -124,7 +124,10 @@ class TestRepoContracts(unittest.TestCase):
         self.assertEqual(mismatches, [], f"i18n format placeholder mismatch: {mismatches}")
 
     def test_tracked_files_hygiene_and_no_local_paths(self) -> None:
-        proc = subprocess.run(["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        except FileNotFoundError:
+            self.skipTest("git not installed")
         if proc.returncode != 0:
             self.skipTest("not a git checkout")
         tracked = proc.stdout.splitlines()
