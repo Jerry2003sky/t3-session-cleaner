@@ -2614,6 +2614,19 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertFalse(gio_called.exists())
             self.assertTrue((acp / "conversations" / f"{chosen[0].uuid}.db").exists())
 
+        # ANSI escape sequences in XDG_DATA_HOME must be stripped from permission remediation error.
+        ansi_xdg = self.root / "xdg_\x1b[31mred"
+        (ansi_xdg / "Trash" / "files").mkdir(parents=True)
+        (ansi_xdg / "Trash" / "info").mkdir(parents=True)
+        (ansi_xdg / "Trash").chmod(0o755)
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"XDG_DATA_HOME": str(ansi_xdg), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+        ):
+            with self.assertRaises(RuntimeError) as ctx_ansi:
+                mod.trash_profile_bundle(acp, chosen_w, mod.Translator("en"), ts="2026-12-10_120003", multi_profile=False)
+        self.assertNotIn("\x1b", str(ctx_ansi.exception))
+        self.assertIn("chmod 700", str(ctx_ansi.exception))
+
         sym_xdg = self.root / "xdg_sym"
         sym_xdg.mkdir()
         (sym_xdg / "Trash").symlink_to(wide_xdg / "Trash")
@@ -2876,7 +2889,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(out_nl.pruned_rows, 0)
             self.assertTrue(any("cannot verify T3 is closed" in line for line in out_nl.stdout_lines))
 
-        # Removing server-owner.sqlite blocks generated Linux restore.sh.
+        # Removing or symlinking server-owner.sqlite blocks probe and generated Linux restore.sh.
         owner_db.unlink()
         r_missing = subprocess.run(
             ["bash", str(restore_linux)],
@@ -2885,6 +2898,20 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertNotEqual(r_missing.returncode, 0)
         self.assertIn("not found", r_missing.stderr)
+
+        real_dummy = self.root / "dummy_owner.sqlite"
+        real_dummy.write_bytes(b"")
+        owner_db.symlink_to(real_dummy)
+        busy_sym, err_sym = mod.inspect_t3_owner_lock(t / "userdata")
+        self.assertFalse(busy_sym)
+        self.assertIn("symlink", err_sym or "")
+        r_sym = subprocess.run(
+            ["bash", str(restore_linux)],
+            env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_sym.returncode, 0)
+        self.assertIn("symlink", r_sym.stderr)
 
         # On macOS without server-owner.sqlite, fallback to lsof allows prune when files are not open.
         with mock.patch.object(sys, "platform", "darwin"):
