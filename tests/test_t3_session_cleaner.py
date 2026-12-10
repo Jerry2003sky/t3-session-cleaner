@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -2217,6 +2218,155 @@ class TestT3SessionCleaner(unittest.TestCase):
         conn = sqlite3.connect(acps_s[0] / "conversation_summaries.db")
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
         conn.close()
+
+    def _make_stub_curl(self, name: str, *, redirect_url: str, sums_text: str = "", script_bytes: bytes = b"") -> Path:
+        stub_dir = self.root / "curl_stubs"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        payload_dir = stub_dir / f"{name}_data"
+        payload_dir.mkdir(parents=True, exist_ok=True)
+        sums_file = payload_dir / "SHA256SUMS.txt"
+        script_file = payload_dir / "script"
+        sums_file.write_text(sums_text, encoding="utf-8")
+        script_file.write_bytes(script_bytes)
+        log_file = payload_dir / "urls.log"
+        stub = stub_dir / name
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "url = sys.argv[-1]\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(url + '\\n')\n"
+            "if url.endswith('/releases/latest'):\n"
+            f"    sys.stdout.write({redirect_url!r})\n"
+            "elif url.endswith('/SHA256SUMS.txt'):\n"
+            f"    sys.stdout.buffer.write(Path({str(sums_file)!r}).read_bytes())\n"
+            "elif url.endswith('/t3-session-cleaner'):\n"
+            f"    sys.stdout.buffer.write(Path({str(script_file)!r}).read_bytes())\n"
+            "else:\n"
+            "    sys.stderr.write('unexpected url: ' + url + '\\n')\n"
+            "    sys.exit(22)\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        return stub
+
+    def test_self_update_up_to_date_no_downgrade_and_verified_upgrade(self):
+        install_dir = self.root / "local_bin"
+        install_dir.mkdir()
+        installed = install_dir / "t3-session-cleaner"
+        orig_bytes = SCRIPT.read_bytes()
+        installed.write_bytes(orig_bytes)
+        installed.chmod(0o755)
+
+        # (1) Already up to date -> no asset download, exit 0.
+        curl_same = self._make_stub_curl(
+            "curl_same",
+            redirect_url=f"https://github.com/Jerry2003sky/t3-session-cleaner/releases/tag/v{mod.__version__}",
+        )
+        r_same = subprocess.run(
+            [str(installed), "--update"],
+            env={**self.env, "T3_CLEAN_CURL_BIN": str(curl_same)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_same.returncode, 0, r_same.stdout + r_same.stderr)
+        self.assertIn("Already up to date", r_same.stdout)
+        urls_same = (self.root / "curl_stubs" / "curl_same_data" / "urls.log").read_text().splitlines()
+        self.assertEqual(len(urls_same), 1)
+
+        # (2) Older remote tag -> never downgrades, exit 0.
+        curl_old = self._make_stub_curl(
+            "curl_old",
+            redirect_url="https://github.com/Jerry2003sky/t3-session-cleaner/releases/tag/v0.1.0",
+        )
+        r_old = subprocess.run(
+            [str(installed), "--update"],
+            env={**self.env, "T3_CLEAN_CURL_BIN": str(curl_old)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_old.returncode, 0, r_old.stdout + r_old.stderr)
+        self.assertEqual(installed.read_bytes(), orig_bytes)
+
+        # (3) Newer verified release -> upgrades atomically even if T3 has unsupported statev3.sqlite!
+        t_v3 = self.root / "t_v3"
+        (t_v3 / "userdata").mkdir(parents=True)
+        (t_v3 / "userdata" / "statev3.sqlite").write_bytes(b"")
+        new_script = (
+            "#!/usr/bin/env python3\n"
+            '__version__ = "9.9.9"\n'
+            "import sys\n"
+            "if '-V' in sys.argv or '--version' in sys.argv:\n"
+            "    print('t3-session-cleaner ' + __version__)\n"
+        ).encode("utf-8")
+        new_sha = hashlib.sha256(new_script).hexdigest()
+        curl_up = self._make_stub_curl(
+            "curl_up",
+            redirect_url="https://github.com/Jerry2003sky/t3-session-cleaner/releases/tag/v9.9.9",
+            sums_text=f"{new_sha}  t3-session-cleaner\n",
+            script_bytes=new_script,
+        )
+        r_up = subprocess.run(
+            [str(installed), "--update", "--t3-home", str(t_v3)],
+            env={**self.env, "T3_CLEAN_CURL_BIN": str(curl_up)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
+        self.assertIn("Updated to v9.9.9", r_up.stdout)
+        self.assertEqual(installed.read_bytes(), new_script)
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+        r_ver = subprocess.run([str(installed), "-V"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_ver.returncode, 0)
+        self.assertIn("9.9.9", r_ver.stdout)
+
+    def test_self_update_rejects_bad_sha_bad_script_git_repo_symlink_and_flag_conflicts(self):
+        install_dir = self.root / "upd_fail_bin"
+        install_dir.mkdir()
+        installed = install_dir / "t3-session-cleaner"
+        orig_bytes = SCRIPT.read_bytes()
+        installed.write_bytes(orig_bytes)
+        installed.chmod(0o755)
+
+        good_v9 = b'#!/usr/bin/env python3\n__version__ = "9.9.9"\n'
+        wrong_ver = b'#!/usr/bin/env python3\n__version__ = "8.8.8"\n'
+        bad_syntax = b'#!/usr/bin/env python3\n__version__ = "9.9.9"\ndef broken(:\n'
+
+        fail_cases = [
+            ("bad_sha", "0" * 64 + "  t3-session-cleaner\n", good_v9, "SHA-256 mismatch"),
+            ("wrong_ver", hashlib.sha256(wrong_ver).hexdigest() + "  t3-session-cleaner\n", wrong_ver, "version mismatch"),
+            ("bad_syntax", hashlib.sha256(bad_syntax).hexdigest() + "  t3-session-cleaner\n", bad_syntax, "syntax error"),
+        ]
+        for label, sums, payload, expected in fail_cases:
+            stub = self._make_stub_curl(
+                f"curl_{label}",
+                redirect_url="https://github.com/Jerry2003sky/t3-session-cleaner/releases/tag/v9.9.9",
+                sums_text=sums,
+                script_bytes=payload,
+            )
+            res = subprocess.run(
+                [str(installed), "--update"],
+                env={**self.env, "T3_CLEAN_CURL_BIN": str(stub)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 1, f"[{label}] expected exit 1")
+            self.assertIn(expected, res.stderr, f"[{label}] unexpected stderr: {res.stderr}")
+            self.assertEqual(installed.read_bytes(), orig_bytes, f"[{label}] original script must remain unchanged")
+
+        # Refuses to overwrite a Git checkout (running directly from repo).
+        r_git = subprocess.run([str(SCRIPT), "--update"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_git.returncode, 1)
+        self.assertIn("git pull", r_git.stderr)
+
+        # Refuses to overwrite a symlinked installation.
+        sym = self.root / "t3-session-cleaner-link"
+        sym.symlink_to(installed)
+        r_sym = subprocess.run([str(sym), "--update"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_sym.returncode, 1)
+        self.assertIn("symlink", r_sym.stderr)
+
+        # --update conflicts with -n / --apply / -i.
+        for conflict in ("-n", "--apply", "-i"):
+            r_c = subprocess.run([str(installed), "--update", conflict], env=self.env, capture_output=True, text=True)
+            self.assertEqual(r_c.returncode, 2)
 
 
 if __name__ == "__main__":

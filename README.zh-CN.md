@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/Jerry2003sky/t3-session-cleaner/mai
 chmod +x ~/.local/bin/t3-session-cleaner
 ```
 
-确认 `~/.local/bin` 已在 `$PATH` 中，直接运行 `t3-session-cleaner`。重跑上方命令即可更新；如需固定版本与 SHA-256 校验，可前往 [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases) 下载（附 `SHA256SUMS.txt`）。
+确认 `~/.local/bin` 已在 `$PATH` 中，直接运行 `t3-session-cleaner`。后续运行 `t3-session-cleaner --update` 即可拉取最新 GitHub Release（自动校验 `SHA256SUMS.txt`）；如需下载固定版本，可前往 [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases)。
 
 ## 使用方法
 
@@ -67,6 +67,7 @@ t3-session-cleaner -n -v                                     # 预览并展开�
 t3-session-cleaner --apply                                   # 清理超过 24h 冷静期的已删会话（移入废纸篓）
 t3-session-cleaner --apply --min-age 0 --include-superseded  # CLI 彻底清理（含冷静期内与旧版会话）
 t3-session-cleaner --apply --prune-summaries                 # 同步清理失效索引（需先退出 T3 Code）
+t3-session-cleaner --update                                  # 拉取最新 GitHub Release 并校验 SHA-256
 t3-session-cleaner --lang zh -n                              # 单次指定显示语言
 ```
 
