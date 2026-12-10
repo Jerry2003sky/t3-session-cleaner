@@ -2,10 +2,10 @@
 
 # T3 Session Cleaner
 
-**安全预览、交互筛选并清理 T3 Code 删除对话后残留在本地的会话数据**（macOS，当前专注 Antigravity）。
+**安全预览、交互筛选并清理 T3 Code 删除对话后残留在本地的会话数据**（macOS & Linux，当前专注 Antigravity）。
 
 [![Release](https://img.shields.io/badge/release-v0.2.3-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
-[![macOS 15+](https://img.shields.io/badge/macOS-15%2B-111318?logo=apple&logoColor=white)](#快速开始)
+[![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#快速开始)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#快速开始)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
@@ -23,7 +23,7 @@
 
 ## 快速开始
 
-需 **macOS 15+** 与 **Python 3.8+** — 单文件、零第三方依赖（仅调用系统自带 `/usr/bin/trash`、`lsof`、`ps`、`sqlite3`）。
+需 **macOS 15+** 或 **Linux**，以及 **Python 3.8+** — 单文件、零第三方依赖（macOS 调用系统自带 `/usr/bin/trash`、`lsof`、`ps`；Linux 直接使用原生 `/proc` 与 FreeDesktop 废纸篓规范）。
 
 ```bash
 mkdir -p ~/.local/bin
@@ -78,12 +78,12 @@ t3-session-cleaner --lang zh -n                              # 单次指定显�
 - **最小管理范围** — 仅检查和管理 T3 Antigravity 目录下的 `conversations/`、`brain/`、`annotations/` 及（T3 退出时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录。
 - **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理与 `/swarm` worker、进行中的上下文交接/传输与待执行任务、正在占用的文件，外加默认 **24 小时冷静期**。
 - **保留可读原标题** — 当 T3 将已删对话标题清洗为 `"Deleted thread"` 时，自动回退读取 `nativeMetadata.title` 或 `conversation_summaries.db` 中的原标题，方便清理前核对。
-- **单包进废纸篓，一键还原** — 每次清理打包为单个时间戳目录移入 macOS 废纸篓，内置 `manifest.json` 与防冲突 `restore.sh`。
+- **单包进废纸篓，一键还原** — 每次清理打包为单个时间戳目录移入系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash`），内置 `manifest.json` 与防冲突 `restore.sh`。
 - **T3 运行中绝不改库** — 只要 T3 或 `agy` 仍在运行就绝不修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`；改库前必先将完整 WAL 合并快照（同步改写时含原 `.pb`）与 `restore.sh` 备份进废纸篓。
 
 ### 还原已清理会话
 
-打开 macOS 废纸篓，将 `t3-session-cleaner-YYYY-MM-DD_HHMMSS` 目录拖出（例如拖到桌面），运行：
+从系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash/files/`）中移出 `t3-session-cleaner-YYYY-MM-DD_HHMMSS` 目录，运行：
 
 ```bash
 bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
@@ -99,10 +99,10 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 1. **数据库契约校验** — 发现未知/新版 `statev*.sqlite` 或缺少核心 `orchestration_v2_*` 表/字段时直接拒绝执行（退出码 `2`）。
 2. **安全熔断** — 若 T3 存在活跃 Antigravity 线程且磁盘存在会话，但经 T3 证实的活跃白名单命中数为 0，直接中止防止结构漂移导致误删（`ANTIGRAVITY_CONVERSATION_ID` 仅保护当前会话而不绕过熔断；纯清理索引同样受熔断保护）。
-3. **宽白名单 + 窄删除** — 保护活跃及已归档对话、BFS 递归展开的嵌套子代理与 `/swarm` worker（综合 `conversation_summaries.db`、`.system_generated/subagents/*.json` 与 `.system_generated/swarm/members.json`）、未结束的 handoff/transfer/outbox、`ANTIGRAVITY_CONVERSATION_ID`、`lsof` 占用句柄与默认 24 小时冷静期（取 T3 `deleted_at` 与文件 `mtime` 中较晚者）。
+3. **宽白名单 + 窄删除** — 保护活跃及已归档对话、BFS 递归展开的嵌套子代理与 `/swarm` worker（综合 `conversation_summaries.db`、`.system_generated/subagents/*.json` 与 `.system_generated/swarm/members.json`）、未结束的 handoff/transfer/outbox、`ANTIGRAVITY_CONVERSATION_ID`、文件占用句柄（macOS 用 `lsof`，Linux 用 `/proc`）与默认 24 小时冷静期（取 T3 `deleted_at` 与文件 `mtime` 中较晚者）。
 4. **动手前实时复检** — 落盘前重新核对 T3 状态、类别变化、文件 `mtime`、冷静期与文件占用，避免竞争条件（TOCTOU）。
 5. **单包废纸篓与安全索引同步**：
-   - **文件清理**：经系统 `/usr/bin/trash` 打包成单个带时间戳目录移入废纸篓，内含 `manifest.json` 与按 UUID 整组防冲突的 `restore.sh`（失败自动回滚；回滚受阻时保留暂存目录与 `restore.sh`，绝不删原件）。
+   - **文件清理**：打包成单个带时间戳目录移入废纸篓（macOS 经 `/usr/bin/trash`；Linux 按 FreeDesktop Trash v1.0 规范原子落盘，跨分区回退 `gio trash`），内含 `manifest.json` 与按 UUID 整组防冲突的 `restore.sh`（失败自动回滚；回滚受阻时保留暂存目录与 `restore.sh`，绝不删原件）。
    - **索引保护**：只要 T3 主进程（`statev2.sqlite`）或 `agy` 仍在运行，或存在 `.t3-clean-staging` 残留，绝不修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`。CLI 模式需显式传入 `--prune-summaries`；TUI 清理会话在确认 T3 已完全退出时，默认仅同步删除本次清理会话对应的条目（可按 `p` 关闭，既有失效索引交由「清理索引」单独处理）。改写前会校验 SQLite 单表/无触发器/无外键契约以及 `.pb` 顶层 wire 结构（保留条目逐字节原样原子替换），并先将完整 WAL 合并备份（同步改写时含原 `.pb` 与增量 `restore.sh`，且 T3/`agy` 占用任一文件时拒绝执行）送入废纸篓。
    - **索引清理条件**：仅清理不活跃、磁盘无对应文件、**且**满足以下之一的索引行：
      - T3 中标记为已删或旧版会话（含已删会话递归展开的子代理与 `/swarm` worker）；
@@ -116,8 +116,9 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 **相关路径**
 
-- 管理数据目录：`~/.t3/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）
+- 管理数据目录：`$T3CODE_HOME` 或 `~/.t3/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）
 - 语言偏好配置：`~/.config/t3-session-cleaner/config.json`（首次运行按系统 locale 自动判断）
+- Linux 废纸篓目录：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区原子移动；跨分区尝试挂载点 `.Trash-$uid` 或回退 `gio trash`）
 
 **退出码**
 
@@ -136,6 +137,6 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 python3 -m unittest discover -s tests -v
 ```
 
-全部测试在隔离临时目录中运行，使用模拟 `trash` 脚本，不会触碰真实 `~/.t3`、`~/.config` 或系统废纸篓。
+全部测试在隔离临时目录中运行，使用模拟 `trash` / `/proc` 夹具，不会触碰真实 `~/.t3`、`~/.config` 或系统废纸篓。
 
 基于 [MIT 协议](./LICENSE) 开源。

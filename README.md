@@ -2,10 +2,10 @@
 
 # T3 Session Cleaner
 
-**Safely preview, select, and clean orphaned local sessions left behind after deleting threads in T3 Code** *(macOS, currently focused on Antigravity)*.
+**Safely preview, select, and clean orphaned local sessions left behind after deleting threads in T3 Code** *(macOS & Linux, currently focused on Antigravity)*.
 
 [![Release](https://img.shields.io/badge/release-v0.2.3-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
-[![macOS 15+](https://img.shields.io/badge/macOS-15%2B-111318?logo=apple&logoColor=white)](#quick-start)
+[![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#quick-start)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#quick-start)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
@@ -23,7 +23,7 @@
 
 ## Quick Start
 
-Requires **macOS 15+** and **Python 3.8+** — single file, zero third-party dependencies (uses macOS built-in `/usr/bin/trash`, `lsof`, `ps`, and `sqlite3` only).
+Requires **macOS 15+** or **Linux**, and **Python 3.8+** — single file, zero third-party dependencies (macOS uses built-in `/usr/bin/trash`, `lsof`, and `ps`; Linux uses native `/proc` and FreeDesktop Trash).
 
 ```bash
 mkdir -p ~/.local/bin
@@ -78,12 +78,12 @@ Add `-y` to skip the confirmation prompt in non-interactive CLI `--apply` runs. 
 - **Minimal scope** — only manages `conversations/`, `brain/`, `annotations/`, and (when T3 is closed) `conversation_summaries.db` + `jetbox_summaries_proto.pb` under T3's Antigravity profile. Directories such as `implicit/` are never touched.
 - **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open file handles, and enforces a **24h cooldown**.
 - **Readable deleted titles** — when T3 scrubs a deleted thread's title to `"Deleted thread"`, recovers the original title from `nativeMetadata.title` or `conversation_summaries.db` for safer review.
-- **One-bundle Trash & restore** — moves cleaned files into a single timestamped folder in macOS Trash with `manifest.json` and a conflict-safe `restore.sh`.
+- **One-bundle Trash & restore** — moves cleaned files into a single timestamped folder in system Trash (macOS Trash or Linux `~/.local/share/Trash`) with `manifest.json` and a conflict-safe `restore.sh`.
 - **No live DB writes** — `conversation_summaries.db` and `jetbox_summaries_proto.pb` are never modified while T3 or `agy` is running; any index change backs up a WAL-merged snapshot (plus original `.pb` when synced) + `restore.sh` to Trash first.
 
 ### Restoring a Cleaned Bundle
 
-Drag `t3-session-cleaner-YYYY-MM-DD_HHMMSS` out of macOS Trash (e.g. to Desktop) and run:
+Move `t3-session-cleaner-YYYY-MM-DD_HHMMSS` out of Trash (macOS Trash or Linux `~/.local/share/Trash/files/`) and run:
 
 ```bash
 bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
@@ -99,10 +99,10 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 1. **Schema contract check** — refuses to run (exit code `2`) if a newer/unknown `statev*.sqlite` exists or any required `orchestration_v2_*` table or column is missing.
 2. **Circuit breaker** — aborts (for both file cleanup and index-only pruning) if T3 reports live Antigravity threads and sessions exist on disk, yet zero T3-backed sessions match the active whitelist (`ANTIGRAVITY_CONVERSATION_ID` protects the current session without bypassing the breaker).
-3. **Wide whitelist, narrow deletion** — protects active and archived threads, BFS-expanded nested native subagents and `/swarm` workers (from `conversation_summaries.db`, `.system_generated/subagents/*.json`, and `.system_generated/swarm/members.json`), in-flight handoffs/transfers/outbox entries, `ANTIGRAVITY_CONVERSATION_ID`, open `lsof` handles, and a 24-hour cooldown window (computed from the later of T3 `deleted_at` and file `mtime`).
+3. **Wide whitelist, narrow deletion** — protects active and archived threads, BFS-expanded nested native subagents and `/swarm` workers (from `conversation_summaries.db`, `.system_generated/subagents/*.json`, and `.system_generated/swarm/members.json`), in-flight handoffs/transfers/outbox entries, `ANTIGRAVITY_CONVERSATION_ID`, open file handles (`lsof` on macOS, `/proc` on Linux), and a 24-hour cooldown window (computed from the later of T3 `deleted_at` and file `mtime`).
 4. **TOCTOU re-check** — re-verifies T3 state, category, `mtime`, cooldown, and open handles immediately before touching disk.
 5. **Restorable Trash bundle &amp; safe DB syncing**:
-   - **Files**: staged and moved as one timestamped bundle via `/usr/bin/trash` with `manifest.json` and a non-overwriting UUID-grouped `restore.sh` (auto-rolls back on failure; preserves the staging bundle with `restore.sh` if rollback fails).
+   - **Files**: staged and moved as one timestamped bundle into Trash (`/usr/bin/trash` on macOS; atomic FreeDesktop Trash v1.0 on Linux with `gio trash` fallback for cross-device mounts) with `manifest.json` and a non-overwriting UUID-grouped `restore.sh` (auto-rolls back on failure; preserves the staging bundle with `restore.sh` if rollback fails).
    - **Index safety**: `conversation_summaries.db` and `jetbox_summaries_proto.pb` are never touched while T3 (`statev2.sqlite`) or `agy` is running or while `.t3-clean-staging` leftovers exist. CLI mode requires explicit `--prune-summaries`; TUI session cleanups automatically sync only the sessions cleaned in that run when T3 is completely closed (toggleable via `p`; pre-existing stale rows stay for the dedicated **Prune index** action). Before any mutation, the tool verifies the SQLite single-table / no-trigger / no-FK contract and the `.pb` top-level wire schema (preserving surviving entries bit-for-bit via atomic replace) and backs up a consistent WAL-merged snapshot (+ original `.pb` and merge-safe `restore.sh`, which also refuses to run while T3 or `agy` holds any of the files open) to Trash.
    - **Index pruning scope**: a row is pruned only when inactive, unbacked by files on disk, **and** matching at least one of:
      - marked deleted or superseded in T3 (including recursively expanded subagents and `/swarm` workers of deleted threads);
@@ -116,8 +116,9 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 **Paths**
 
-- Managed data root: `~/.t3/userdata/providers/antigravity/` (`conversations/`, `brain/`, `annotations/`, `conversation_summaries.db`, `jetbox_summaries_proto.pb`)
+- Managed data root: `$T3CODE_HOME` or `~/.t3/userdata/providers/antigravity/` (`conversations/`, `brain/`, `annotations/`, `conversation_summaries.db`, `jetbox_summaries_proto.pb`)
 - Saved language preference: `~/.config/t3-session-cleaner/config.json` (auto-detected from system locale on first run)
+- Linux Trash directory: `${XDG_DATA_HOME:-~/.local/share}/Trash/` (same-filesystem atomic move; mount-point `.Trash-$uid` or `gio trash` across filesystems)
 
 **Exit Codes**
 
@@ -136,6 +137,6 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 python3 -m unittest discover -s tests -v
 ```
 
-All tests run in isolated temporary directories with a mock `trash` binary and never touch `~/.t3`, `~/.config`, or macOS Trash.
+All tests run in isolated temporary directories with mock `trash` / `/proc` fixtures and never touch `~/.t3`, `~/.config`, or system Trash.
 
 Licensed under the [MIT License](./LICENSE).
