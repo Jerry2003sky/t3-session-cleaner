@@ -17,6 +17,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -944,14 +945,14 @@ class TestT3SessionCleaner(unittest.TestCase):
     def test_r08_process_check_does_not_ignore_t3_session_cleaner_in_other_pid(self):
         prof = self.root / "fake_profile_hash"
         prof.mkdir()
-        self.assertFalse(mod.is_profile_in_use_by_process(prof))
+        self.assertEqual(mod.is_profile_in_use_by_process(prof), (False, None))
         holder = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(30)", str(prof.resolve()), "/tmp/t3-session-cleaner"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
             time.sleep(0.15)
-            self.assertTrue(mod.is_profile_in_use_by_process(prof))
+            self.assertEqual(mod.is_profile_in_use_by_process(prof), (True, None))
         finally:
             holder.terminate()
             holder.wait(timeout=3)
@@ -2484,7 +2485,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         is_open, f_err = mod._linux_inspect_file_open(state_db, fake_proc)
         self.assertIsNone(f_err)
         self.assertTrue(is_open)
-        self.assertTrue(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc))
+        self.assertEqual(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc), (True, None))
 
         # Removing other PIDs clears busy state while self PID still exists; session becomes selectable again.
         shutil.rmtree(fake_proc / other_pid)
@@ -2495,7 +2496,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(open_uuids2, set())
         self.assertEqual(mod._linux_inspect_file_open(state_db, fake_proc), (False, None))
         self.assertEqual(mod._linux_inspect_file_open(t / "userdata" / "missing.sqlite", fake_proc), (False, None))
-        self.assertFalse(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc))
+        self.assertEqual(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc), (False, None))
 
         # Opening alias after preview is caught by live reverify_before_execute.
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
@@ -2520,7 +2521,9 @@ class TestT3SessionCleaner(unittest.TestCase):
         is_open_m, f_err_m = mod._linux_inspect_file_open(state_db, missing_proc)
         self.assertTrue(is_open_m)
         self.assertIsNotNone(f_err_m)
-        self.assertTrue(mod._linux_is_profile_in_use_by_process(acp.parent, missing_proc))
+        proc_m, proc_err_m = mod._linux_is_profile_in_use_by_process(acp.parent, missing_proc)
+        self.assertTrue(proc_m)
+        self.assertIsNotNone(proc_err_m)
 
     def test_linux_freedesktop_trash_private_same_fs_and_cross_fs_gio_only(self):
         t = self.root / "t_linux_trash"
@@ -2614,7 +2617,32 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertFalse(gio_called.exists())
             self.assertTrue((acp / "conversations" / f"{chosen[0].uuid}.db").exists())
 
-        # ANSI escape sequences in XDG_DATA_HOME must be stripped from permission remediation error.
+        # Consecutive spaces in XDG_DATA_HOME must be preserved verbatim so chmod does not hit a sibling directory.
+        dbl_xdg = self.root / "double  space"
+        sgl_xdg = self.root / "double space"
+        for base in (dbl_xdg, sgl_xdg):
+            (base / "Trash" / "files").mkdir(parents=True)
+            (base / "Trash" / "info").mkdir(parents=True)
+            (base / "Trash").chmod(0o755)
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"XDG_DATA_HOME": str(dbl_xdg), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+        ):
+            with self.assertRaises(RuntimeError) as ctx_dbl_en:
+                mod.trash_profile_bundle(acp, chosen_w, mod.Translator("en"), ts="2026-12-10_120003", multi_profile=False)
+            with self.assertRaises(RuntimeError) as ctx_dbl_zh:
+                mod.trash_profile_bundle(acp, chosen_w, mod.Translator("zh"), ts="2026-12-10_120003", multi_profile=False)
+        msg_dbl_en = str(ctx_dbl_en.exception)
+        expected_cmd = f"chmod 700 {shlex.quote(str(dbl_xdg / 'Trash'))}"
+        self.assertIn(expected_cmd, msg_dbl_en)
+        self.assertIn(expected_cmd, str(ctx_dbl_zh.exception))
+        # Executing the exact suggested command fixes only double  space/Trash, leaving double space/Trash untouched.
+        cmd_run = msg_dbl_en.split("Run: ", 1)[1].strip()
+        r_chmod = subprocess.run(["sh", "-c", cmd_run], capture_output=True, text=True)
+        self.assertEqual(r_chmod.returncode, 0, r_chmod.stdout + r_chmod.stderr)
+        self.assertEqual((dbl_xdg / "Trash").lstat().st_mode & 0o777, 0o700)
+        self.assertEqual((sgl_xdg / "Trash").lstat().st_mode & 0o777, 0o755)
+
+        # Control/ANSI sequences in XDG_DATA_HOME must be stripped and must NOT emit a rewritten chmod command.
         ansi_xdg = self.root / "xdg_\x1b[31mred"
         (ansi_xdg / "Trash" / "files").mkdir(parents=True)
         (ansi_xdg / "Trash" / "info").mkdir(parents=True)
@@ -2622,10 +2650,14 @@ class TestT3SessionCleaner(unittest.TestCase):
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
             os.environ, {"XDG_DATA_HOME": str(ansi_xdg), "T3_CLEAN_TRASH_BIN": ""}, clear=False
         ):
-            with self.assertRaises(RuntimeError) as ctx_ansi:
-                mod.trash_profile_bundle(acp, chosen_w, mod.Translator("en"), ts="2026-12-10_120003", multi_profile=False)
-        self.assertNotIn("\x1b", str(ctx_ansi.exception))
-        self.assertIn("chmod 700", str(ctx_ansi.exception))
+            for lang, kw in (("en", "manually"), ("zh", "手动")):
+                with self.assertRaises(RuntimeError) as ctx_ansi:
+                    mod.trash_profile_bundle(acp, chosen_w, mod.Translator(lang), ts="2026-12-10_120003", multi_profile=False)
+                msg_ansi = str(ctx_ansi.exception)
+                self.assertNotIn("\x1b", msg_ansi)
+                self.assertNotIn("chmod 700", msg_ansi)
+                self.assertIn("0700", msg_ansi)
+                self.assertIn(kw, msg_ansi)
 
         sym_xdg = self.root / "xdg_sym"
         sym_xdg.mkdir()
@@ -3083,6 +3115,154 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertIn("server-owner.sqlite not found", full_tui)
             self.assertNotIn("正在运行", full_tui)
             self.assertNotIn("需退出 T3", full_tui)
+
+    def test_probe_failures_report_unverified_not_running(self):
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        jpb_orig = self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp")
+
+        # (1) Linux idle server-owner.sqlite + unreadable /proc: TUI & CLI report unverified (not running), no DB write.
+        t_proc = self.root / "t_proc_unv"
+        acps_p, _ = make_fixture(t_proc, del_sizes=(), orphan_ids=(u_orphan,), with_owner_lock=True)
+        sdb_p = acps_p[0] / "conversation_summaries.db"
+        sdb_p_hash = hashlib.sha256(sdb_p.read_bytes()).hexdigest()
+        missing_proc = self.root / "missing_proc_unv"
+
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"T3_CLEAN_PROC_ROOT": str(missing_proc)}, clear=False
+        ):
+            _, reps_p = mod.build_plan(t_proc, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            self.assertFalse(reps_p[0].t3_db_open)
+            self.assertFalse(reps_p[0].summaries_open)
+            self.assertIsNotNone(reps_p[0].t3_lsof_error)
+            self.assertIsNotNone(reps_p[0].lsof_error)
+            snap_p = mod.build_menu_snapshot(reps_p)
+            self.assertFalse(snap_p.profiles_in_use)
+            self.assertIsNotNone(snap_p.profiles_unverified_reason)
+            self.assertTrue(snap_p.profiles_busy)
+            for lang, exp_unv, bad_run in (("zh", "无法确认状态", "运行中"), ("en", "Unverified", "T3 running")):
+                card = "\n".join(mod._render_home_card(snap_p, "24", 84, mod.make_style(True), mod.Translator(lang)))
+                self.assertIn(exp_unv, card)
+                self.assertNotIn(bad_run, card)
+            self.assertEqual(mod.can_prune_summaries_now(reps_p, snap_p, [], only_cleaned=False), (False, 1, "unverified"))
+
+            # Contrast: holding owner lock with unreadable /proc still reports explicit in-use.
+            holder = self._spawn_owner_lock_holder(t_proc / "userdata" / "server-owner.sqlite")
+            try:
+                _, reps_busy = mod.build_plan(t_proc, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+                snap_busy = mod.build_menu_snapshot(reps_busy)
+                self.assertTrue(reps_busy[0].t3_db_open)
+                self.assertTrue(snap_busy.profiles_in_use)
+                self.assertEqual(mod.can_prune_summaries_now(reps_busy, snap_busy, [], only_cleaned=False), (False, 1, "busy"))
+            finally:
+                self._stop_holder(holder)
+
+        if sys.platform.startswith("linux"):
+            for lang, exp_notice, bad_txt in (("zh", "无法确认", "需退出 T3"), ("en", "Cannot verify", "Quit T3")):
+                rc_pty, caps = run_pty(
+                    [str(SCRIPT), "--t3-home", str(t_proc), "--lang", lang, "--no-color", "-i"],
+                    env={**self.env, "T3_CLEAN_PROC_ROOT": str(missing_proc)},
+                    steps=[(b"\x1b[A\x1b[A\r", exp_notice), (b"q", None)],
+                )
+                self.assertEqual(rc_pty, 0)
+                full = "\n".join(strip_ansi(c) for c in caps)
+                self.assertIn(exp_notice, full)
+                self.assertNotIn(bad_txt, full)
+            self.assertEqual(hashlib.sha256(sdb_p.read_bytes()).hexdigest(), sdb_p_hash)
+
+        # (2) macOS without owner lock: lsof failing after backup reports unverified; actual open reports started/open.
+        for lang, exp_err_sub, exp_open_sub in (
+            ("zh", "备份后无法确认 T3 是否已退出", "备份期间检测到 T3 Code 已启动或文件被占用"),
+            ("en", "cannot verify T3 is closed after backup", "T3 Code started during backup"),
+        ):
+            t_mac = self.root / f"t_mac_post_{lang}"
+            mac_trash = self.root / f"trash_mac_post_{lang}"
+            mac_stub = make_stub_trash(self.root / f"bin_mac_post_{lang}", mac_trash)
+            acps_m, _ = make_fixture(t_mac, del_sizes=(), orphan_ids=(u_orphan,), with_owner_lock=False)
+            acp_m = acps_m[0]
+            sdb_m = acp_m / "conversation_summaries.db"
+            jpb_m = acp_m / mod.JETBOX_SUMMARIES_FILENAME
+            jpb_m.write_bytes(jpb_orig)
+            sdb_m_hash = hashlib.sha256(sdb_m.read_bytes()).hexdigest()
+            jpb_m_hash = hashlib.sha256(jpb_m.read_bytes()).hexdigest()
+
+            def fake_lsof_fail_after_backup(_path: Path):
+                # Succeed during preview and re-scan; fail once the backup bundle has landed in Trash.
+                if any(mac_trash.iterdir()):
+                    return True, "lsof exited with code 2"
+                return False, None
+
+            with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
+                os.environ, {"T3_CLEAN_TRASH_BIN": str(mac_stub)}, clear=False
+            ), mock.patch.object(
+                mod, "inspect_file_open", side_effect=fake_lsof_fail_after_backup
+            ), mock.patch.object(
+                mod, "inspect_open_handles", return_value=(set(), False, None)
+            ), mock.patch.object(
+                mod, "is_profile_in_use_by_process", return_value=(False, None)
+            ):
+                _, reps_m = mod.build_plan(t_mac, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc_m = mod.execute_cleanup(
+                        t_mac, reps_m, [], prune_summaries=True, skip_lsof=False,
+                        st=mod.make_style(True), tr=mod.Translator(lang),
+                    )
+            self.assertEqual(rc_m, 1)
+            combined_m = out_buf.getvalue() + err_buf.getvalue()
+            self.assertIn(exp_err_sub, err_buf.getvalue())
+            self.assertIn("lsof exited with code 2", err_buf.getvalue())
+            self.assertNotIn(exp_open_sub, combined_m)
+            self.assertEqual(hashlib.sha256(sdb_m.read_bytes()).hexdigest(), sdb_m_hash)
+            self.assertEqual(hashlib.sha256(jpb_m.read_bytes()).hexdigest(), jpb_m_hash)
+            self.assertEqual(len(list(mac_trash.iterdir())), 1)
+
+            # Contrast: statev2.sqlite actually open after backup reports started/open.
+            with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
+                os.environ, {"T3_CLEAN_TRASH_BIN": str(mac_stub)}, clear=False
+            ), mock.patch.object(mod, "inspect_file_open", return_value=(True, None)):
+                with self.assertRaises(mod.SummariesPruneError) as ctx_open:
+                    mod.prune_summaries_db(acp_m, [u_orphan], skip_lsof=False, tr=mod.Translator(lang))
+            self.assertIn(exp_open_sub, ctx_open.exception.reason)
+            self.assertEqual(hashlib.sha256(sdb_m.read_bytes()).hexdigest(), sdb_m_hash)
+
+        # (3) ps failing alone (lsof & owner lock clean) still blocks CLI & TUI and reports unverified, not busy.
+        t_ps = self.root / "t_ps_fail"
+        acps_ps, _ = make_fixture(t_ps, del_sizes=(), orphan_ids=(u_orphan,), with_owner_lock=True)
+        sdb_ps = acps_ps[0] / "conversation_summaries.db"
+        sdb_ps_hash = hashlib.sha256(sdb_ps.read_bytes()).hexdigest()
+        ps_bin_dir = self.root / "bad_ps_bin"
+        ps_bin_dir.mkdir()
+        bad_ps = ps_bin_dir / "ps"
+        bad_ps.write_text("#!/bin/sh\necho 'ps failed' >&2\nexit 1\n", encoding="utf-8")
+        bad_ps.chmod(0o755)
+
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"PATH": f"{ps_bin_dir}:{os.environ['PATH']}"}, clear=False
+        ), mock.patch.object(
+            mod, "inspect_file_open", return_value=(False, None)
+        ), mock.patch.object(
+            mod, "inspect_open_handles", return_value=(set(), False, None)
+        ):
+            self.assertEqual(mod.is_profile_in_use_by_process(acps_ps[0].parent), (True, "ps failed"))
+            _, reps_ps = mod.build_plan(t_ps, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            snap_ps = mod.build_menu_snapshot(reps_ps)
+            self.assertFalse(snap_ps.profiles_in_use)
+            self.assertEqual(snap_ps.profiles_unverified_reason, "ps failed")
+            self.assertTrue(snap_ps.profiles_busy)
+            self.assertEqual(mod.can_prune_summaries_now(reps_ps, snap_ps, [], only_cleaned=False), (False, 1, "unverified"))
+
+            for lang, exp_unv, bad_busy in (("zh", "无法确认 T3 是否已退出", "正在使用中"), ("en", "cannot verify T3 is closed", "in use by T3")):
+                out_ps = mod._run_cleanup(
+                    t_ps, reps_ps, [], prune_summaries=True, skip_lsof=False,
+                    st=mod.make_style(True), tr=mod.Translator(lang),
+                )
+                joined_ps = "\n".join(out_ps.stdout_lines)
+                self.assertEqual(out_ps.pruned_rows, 0)
+                self.assertIn(exp_unv, joined_ps)
+                self.assertIn("ps failed", joined_ps)
+                self.assertNotIn(bad_busy, joined_ps)
+        self.assertEqual(hashlib.sha256(sdb_ps.read_bytes()).hexdigest(), sdb_ps_hash)
 
 
 if __name__ == "__main__":

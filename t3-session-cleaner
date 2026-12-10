@@ -262,6 +262,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "no_profiles": "未在 {path} 下发现任何 Antigravity 数据目录。",
         "trash_err_home_owner": "同分区废纸篓目录 {path} 不属于当前用户，已拒绝写入（不回退 gio）。",
         "trash_err_home_mode": "同分区废纸篓目录 {path} 权限过宽或不可写（当前 {mode}），已拒绝写入；请先执行 chmod 700 {qpath} 后重试。",
+        "trash_err_home_mode_manual": "同分区废纸篓目录 {path} 权限过宽或不可写（当前 {mode}），已拒绝写入；该路径含不可安全显示字符，请手动核对并将该目录权限改为 0700 后重试。",
         "trash_err_home_invalid": "同分区废纸篓目录 {path} 无效或不可用，已拒绝写入：{err}",
         "trash_err_cross_no_gio": "数据目录与家目录废纸篓不在同一分区且未找到 gio，已拒绝移动原件。解决办法：① 安装 gio（Debian/Ubuntu 为 libglib2.0-bin）；② 将 XDG_DATA_HOME 指向数据所在分区的私有目录后重跑。",
         "trash_err_cross_gio_failed": "跨分区调用 gio trash 失败（{detail}），已保留原件。解决办法：① 检查或安装 gio（Debian/Ubuntu 为 libglib2.0-bin，注意 gio 不支持部分 bind mount）；② 将 XDG_DATA_HOME 指向数据所在分区的私有目录后重跑。",
@@ -455,6 +456,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "no_profiles": "No Antigravity profiles found under {path}.",
         "trash_err_home_owner": "Same-filesystem Trash directory {path} is not owned by the current user; refusing to write (not falling back to gio).",
         "trash_err_home_mode": "Same-filesystem Trash directory {path} has unsafe or non-writable permissions ({mode}); refusing to write. Run: chmod 700 {qpath}",
+        "trash_err_home_mode_manual": "Same-filesystem Trash directory {path} has unsafe or non-writable permissions ({mode}); refusing to write. Path contains non-printable characters; verify the exact directory and change its permissions to 0700 manually.",
         "trash_err_home_invalid": "Same-filesystem Trash directory {path} is invalid or inaccessible; refusing to write: {err}",
         "trash_err_cross_no_gio": "Data directory and home Trash are on different filesystems and 'gio' is not installed; refusing to move files. Options: (1) install 'gio' (libglib2.0-bin on Debian/Ubuntu); or (2) point XDG_DATA_HOME to a private directory on the same filesystem as your data and retry.",
         "trash_err_cross_gio_failed": "Cross-filesystem 'gio trash' failed ({detail}); originals preserved. Options: (1) check/install 'gio' (libglib2.0-bin on Debian/Ubuntu; note gio rejects some bind mounts); or (2) point XDG_DATA_HOME to a private directory on the same filesystem as your data and retry.",
@@ -1571,13 +1573,13 @@ def inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
     return _darwin_inspect_file_open(path)
 
 
-def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> bool:
+def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optional[str]]:
     ps_bin = shutil.which("ps")
     if not ps_bin:
-        return True
+        return True, "ps not found in PATH"
     res = subprocess.run([ps_bin, "-e", "-o", "pid=,args="], capture_output=True, text=True, check=False)
     if res.returncode != 0:
-        return True
+        return True, res.stderr.strip() or f"ps exited with code {res.returncode}"
     needle = str(profile_dir.resolve())
     my_pid = os.getpid()
     for line in res.stdout.splitlines():
@@ -1591,20 +1593,23 @@ def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> bool:
         if pid == my_pid:
             continue
         if needle in parts[1]:
-            return True
-    return False
+            return True, None
+    return False, None
 
 
-def _linux_is_profile_in_use_by_process(profile_dir: Path, proc_root: Optional[Path] = None) -> bool:
+def _linux_is_profile_in_use_by_process(
+    profile_dir: Path, proc_root: Optional[Path] = None
+) -> Tuple[bool, Optional[str]]:
     root = proc_root if proc_root is not None else _proc_root()
-    if _verify_proc_readable(root) is not None:
-        return True
+    err = _verify_proc_readable(root)
+    if err is not None:
+        return True, err
     needle = str(profile_dir.resolve()).encode("utf-8", errors="surrogateescape")
     my_pid = str(os.getpid())
     try:
         entries = list(os.scandir(root))
-    except OSError:
-        return True
+    except OSError as exc:
+        return True, f"cannot scan {root}: {exc}"
     for entry in entries:
         if not entry.name.isdigit() or entry.name == my_pid:
             continue
@@ -1613,12 +1618,12 @@ def _linux_is_profile_in_use_by_process(profile_dir: Path, proc_root: Optional[P
         except OSError:
             continue
         if needle in raw:
-            return True
-    return False
+            return True, None
+    return False, None
 
 
-def is_profile_in_use_by_process(profile_dir: Path) -> bool:
-    """Return True if another process command line references `profile_dir` (fail-closed)."""
+def is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optional[str]]:
+    """Check if another process command line references `profile_dir` (fail-closed)."""
     if platform_family() == "linux":
         return _linux_is_profile_in_use_by_process(profile_dir)
     return _darwin_is_profile_in_use_by_process(profile_dir)
@@ -1648,7 +1653,8 @@ def _existing_ancestor(path: Path) -> Path:
 
 
 def _validate_private_trash_dir(path: Path, expected_dev: int, uid: int, tr: Translator) -> None:
-    clean_p = sanitize_display_text(str(path))
+    raw_p = str(path)
+    clean_p = sanitize_display_text(raw_p)
     try:
         st = path.lstat()
     except OSError as exc:
@@ -1663,9 +1669,12 @@ def _validate_private_trash_dir(path: Path, expected_dev: int, uid: int, tr: Tra
         raise RuntimeError(tr("trash_err_home_owner", path=clean_p))
     mode = stat.S_IMODE(st.st_mode)
     if (mode & 0o077) != 0 or not os.access(path, os.W_OK | os.X_OK):
-        raise RuntimeError(
-            tr("trash_err_home_mode", path=clean_p, mode=f"{mode:04o}", qpath=shlex.quote(clean_p))
-        )
+        # Preserve literal consecutive spaces for copy-pasteable chmod; omit command if path has control/non-printable chars.
+        if raw_p.isprintable() and not CTRL_CHAR_RE.search(raw_p) and not ANSI_ESC_RE.search(raw_p):
+            raise RuntimeError(
+                tr("trash_err_home_mode", path=raw_p, mode=f"{mode:04o}", qpath=shlex.quote(raw_p))
+            )
+        raise RuntimeError(tr("trash_err_home_mode_manual", path=clean_p, mode=f"{mode:04o}"))
 
 
 def _ensure_linux_home_trash(home_trash: Path, expected_dev: int, tr: Translator) -> Path:
@@ -2455,9 +2464,10 @@ def prune_summaries_db(
         raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(owner_err)), backup_name)
     if platform_family() == "darwin" and not (userdata_dir / OWNER_LOCK_FILENAME).exists() and not skip_lsof:
         state_open, state_err = inspect_file_open(userdata_dir / "statev2.sqlite")
-        if state_open or state_err:
-            detail = sanitize_display_text(state_err) if state_err else "statev2.sqlite"
-            raise SummariesPruneError(t("prune_err_started_open", err=detail), backup_name)
+        if state_err:
+            raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(state_err)), backup_name)
+        if state_open:
+            raise SummariesPruneError(t("prune_err_started_open", err="statev2.sqlite"), backup_name)
     conn = sqlite3.connect(str(sdb), timeout=5.0)
     try:
         cur = conn.cursor()
@@ -2533,7 +2543,7 @@ def build_plan(
     state = load_t3_state(state_db)
     owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
     state_open, state_err = (False, None) if skip_lsof else inspect_file_open(state_db)
-    t3_db_open = owner_busy or state_open
+    t3_db_open = owner_busy or (state_open and not state_err)
     t3_lsof_err = owner_err or state_err
     profiles = discover_antigravity_profiles(userdata_dir)
 
@@ -2572,6 +2582,7 @@ def build_plan(
         open_uuids, summaries_open, lsof_err = (
             (set(), False, None) if skip_lsof else inspect_open_handles(acp_dir, session_inodes=session_inodes)
         )
+        summaries_open = summaries_open and not lsof_err
         staging_leftovers = scan_staging_leftovers(acp_dir)
 
         sessions: List[SessionRecord] = []
@@ -3357,20 +3368,16 @@ class MenuSnapshot:
 
 def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     all_s = [s for rep in reports for s in rep.sessions]
-    in_use = any(
-        rep.t3_db_open
-        or rep.summaries_open
-        or is_profile_in_use_by_process(rep.acp_dir.parent)
-        for rep in reports
-    )
-    unverified_reason = next(
-        (
-            sanitize_display_text(rep.t3_lsof_error or rep.lsof_error)
-            for rep in reports
-            if rep.t3_lsof_error or rep.lsof_error
-        ),
-        None,
-    )
+    in_use = False
+    unverified_reason: Optional[str] = None
+    for rep in reports:
+        proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
+        if rep.t3_db_open or rep.summaries_open or (proc_open and not proc_err):
+            in_use = True
+        if unverified_reason is None:
+            raw_reason = rep.t3_lsof_error or rep.lsof_error or proc_err
+            if raw_reason:
+                unverified_reason = sanitize_display_text(raw_reason) or "process/open-file check failed"
     return MenuSnapshot(
         all_sessions=all_s,
         total_bytes=sum(s.size_bytes for s in all_s),
@@ -3917,10 +3924,14 @@ def _run_cleanup(
                         add_warn(tr("skip_idx_staging", p=rep.profile_name[:12], path=str(rep.acp_dir.parent / ".t3-clean-staging")))
                         continue
 
-                    if rep.t3_db_open or rep.summaries_open or is_profile_in_use_by_process(rep.acp_dir.parent):
+                    proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
+                    if rep.t3_db_open or rep.summaries_open or (proc_open and not proc_err):
                         add_warn(tr("skip_idx_busy", p=rep.profile_name[:12]))
-                    elif rep.t3_lsof_error or rep.lsof_error:
-                        add_warn(tr("skip_idx_unverified", err=sanitize_display_text(rep.t3_lsof_error or rep.lsof_error)))
+                    elif rep.t3_lsof_error or rep.lsof_error or proc_err:
+                        raw_err = rep.t3_lsof_error or rep.lsof_error or proc_err
+                        add_warn(
+                            tr("skip_idx_unverified", err=sanitize_display_text(raw_err) or "process/open-file check failed")
+                        )
                     else:
                         try:
                             removed_rows, removed_proto, backup_name = prune_summaries_db(
