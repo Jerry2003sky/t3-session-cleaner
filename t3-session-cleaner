@@ -1577,7 +1577,10 @@ def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optio
     ps_bin = shutil.which("ps")
     if not ps_bin:
         return True, "ps not found in PATH"
-    res = subprocess.run([ps_bin, "-e", "-o", "pid=,args="], capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run([ps_bin, "-e", "-o", "pid=,args="], capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return True, str(exc) or "failed to start ps"
     if res.returncode != 0:
         return True, res.stderr.strip() or f"ps exited with code {res.returncode}"
     needle = str(profile_dir.resolve())
@@ -1674,7 +1677,11 @@ def _validate_private_trash_dir(path: Path, expected_dev: int, uid: int, tr: Tra
             raise RuntimeError(
                 tr("trash_err_home_mode", path=raw_p, mode=f"{mode:04o}", qpath=shlex.quote(raw_p))
             )
-        raise RuntimeError(tr("trash_err_home_mode_manual", path=clean_p, mode=f"{mode:04o}"))
+        escaped_p = "".join(
+            ch if (ch.isprintable() and not CTRL_CHAR_RE.match(ch)) else repr(ch)[1:-1]
+            for ch in raw_p
+        )
+        raise RuntimeError(tr("trash_err_home_mode_manual", path=escaped_p, mode=f"{mode:04o}"))
 
 
 def _ensure_linux_home_trash(home_trash: Path, expected_dev: int, tr: Translator) -> Path:
