@@ -102,9 +102,12 @@ def make_fixture(
     leftover_staging: bool = False,
     multi_profile: bool = False,
     with_subagent: bool = False,
+    with_owner_lock: bool = True,
 ):
     userdata = root / "userdata"
     userdata.mkdir(parents=True, exist_ok=True)
+    if with_owner_lock:
+        (userdata / "server-owner.sqlite").write_bytes(b"")
     db = userdata / "statev2.sqlite"
     conn = sqlite3.connect(db)
     conn.executescript(
@@ -277,9 +280,22 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.trash_dir = self.root / "trash"
         self.trash_stub = make_stub_trash(self.root / "bin", self.trash_dir)
         self.cfg_dir = self.root / "xdg_cfg"
+        self.xdg_data_dir = self.root / "xdg_data_default"
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "XDG_CONFIG_HOME": str(self.cfg_dir),
+                "XDG_DATA_HOME": str(self.xdg_data_dir),
+                "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         self.env = {
             **os.environ,
             "XDG_CONFIG_HOME": str(self.cfg_dir),
+            "XDG_DATA_HOME": str(self.xdg_data_dir),
             "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
             "LANG": "en_US.UTF-8",
         }
@@ -2365,26 +2381,92 @@ class TestT3SessionCleaner(unittest.TestCase):
         (proc / "self" / "fd").mkdir(parents=True)
         return proc
 
-    def test_linux_proc_inspection_handles_files_deleted_suffix_and_fail_closed(self):
+    def _stop_holder(self, proc: subprocess.Popen) -> None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    def _spawn_owner_lock_holder(self, owner_db: Path) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sqlite3, sys, time; "
+                    "c = sqlite3.connect(sys.argv[1], isolation_level=None); "
+                    "c.execute('BEGIN EXCLUSIVE'); "
+                    "print('LOCKED', flush=True); "
+                    "time.sleep(30)"
+                ),
+                str(owner_db),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        if line != "LOCKED":
+            err = proc.stderr.read() if proc.stderr else ""
+            proc.terminate()
+            proc.wait(timeout=5)
+            self.fail(f"lock holder failed to start: {line!r} {err!r}")
+        return proc
+
+    def _stop_holder(self, proc: subprocess.Popen) -> None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    def test_linux_proc_inspection_handles_cwd_aliases_deleted_suffix_and_fail_closed(self):
         t = self.root / "t_linux_proc"
-        acps, _ = make_fixture(t, del_sizes=(512,))
+        acps, _ = make_fixture(t, del_sizes=(512, 512))
         acp = acps[0]
         state_db = t / "userdata" / "statev2.sqlite"
         u_open = "22222222-2222-2222-2222-000000000001"
+        u_cwd = "22222222-2222-2222-2222-000000000002"
         u_del_fd = "22222222-2222-2222-2222-000000000099"
         conv_db = acp / "conversations" / f"{u_open}.db"
+        cwd_subdir = acp / "brain" / u_cwd / ".system_generated" / "logs"
+        cwd_subdir.mkdir(parents=True)
+        old_ts = time.time() - 72 * 3600
+        for p_dir in (cwd_subdir, cwd_subdir.parent, acp / "brain" / u_cwd):
+            os.utime(p_dir, (old_ts, old_ts))
         jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
         jpb.write_bytes(b"")
+
+        # Hardlink aliases outside acp_dir to verify device/inode matching for sessions and indexes.
+        alias_dir = self.root / "ext_aliases"
+        alias_dir.mkdir()
+        conv_alias = alias_dir / "session_alias.db"
+        os.link(conv_db, conv_alias)
+        sdb_alias = alias_dir / "summaries_alias.db"
+        os.link(acp / "conversation_summaries.db", sdb_alias)
 
         fake_proc = self._make_fake_proc("fake_proc_ok")
         other_pid = str(os.getpid() + 50000)
         other_fd = fake_proc / other_pid / "fd"
         other_fd.mkdir(parents=True)
-        (other_fd / "3").symlink_to(conv_db.resolve())
+        (other_fd / "3").symlink_to(conv_alias.resolve())
         (other_fd / "4").symlink_to(f"{(acp / 'brain' / u_del_fd / 'notes.md').resolve()} (deleted)")
-        (other_fd / "5").symlink_to(jpb.resolve())
+        (other_fd / "5").symlink_to(sdb_alias.resolve())
         (other_fd / "6").symlink_to(state_db.resolve())
         (fake_proc / other_pid / "cmdline").write_bytes(b"agy\x00--profile\x00" + str(acp.parent.resolve()).encode() + b"\x00")
+
+        # Separate PID whose only reference is cwd inside brain/<uuid>/... (no fd handles).
+        cwd_pid = str(os.getpid() + 50001)
+        (fake_proc / cwd_pid).mkdir(parents=True)
+        (fake_proc / cwd_pid / "cwd").symlink_to(cwd_subdir.resolve())
 
         # Self PID entries must be ignored even if pointing at targets.
         my_fd = fake_proc / str(os.getpid()) / "fd"
@@ -2395,15 +2477,28 @@ class TestT3SessionCleaner(unittest.TestCase):
         open_uuids, summaries_open, err = mod._linux_inspect_open_handles(acp, fake_proc)
         self.assertIsNone(err)
         self.assertTrue(summaries_open)
-        self.assertEqual(open_uuids, {u_open, u_del_fd})
+        self.assertEqual(open_uuids, {u_open, u_cwd, u_del_fd})
+
+        # Verify build_plan and live re-verification both protect alias-held and cwd-held sessions.
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ,
+            {"T3_CLEAN_PROC_ROOT": str(fake_proc), "T3_CLEAN_TRASH_BIN": str(self.trash_stub)},
+            clear=False,
+        ):
+            _, reps_locked = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            locked_ids = {s.uuid for s in reps_locked[0].sessions if s.locked}
+            self.assertEqual(locked_ids, {u_open, u_cwd})
+            self.assertTrue(reps_locked[0].summaries_open)
+            self.assertEqual([s for s in reps_locked[0].sessions if s.selected], [])
 
         is_open, f_err = mod._linux_inspect_file_open(state_db, fake_proc)
         self.assertIsNone(f_err)
         self.assertTrue(is_open)
         self.assertTrue(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc))
 
-        # Removing other PID's handles clears busy state while self PID still exists.
+        # Removing other PIDs clears busy state while self PID still exists; session becomes selectable again.
         shutil.rmtree(fake_proc / other_pid)
+        shutil.rmtree(fake_proc / cwd_pid)
         open_uuids2, summaries_open2, err2 = mod._linux_inspect_open_handles(acp, fake_proc)
         self.assertIsNone(err2)
         self.assertFalse(summaries_open2)
@@ -2411,6 +2506,21 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(mod._linux_inspect_file_open(state_db, fake_proc), (False, None))
         self.assertEqual(mod._linux_inspect_file_open(t / "userdata" / "missing.sqlite", fake_proc), (False, None))
         self.assertFalse(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc))
+
+        # Opening alias after preview is caught by live reverify_before_execute.
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ,
+            {"T3_CLEAN_PROC_ROOT": str(fake_proc), "T3_CLEAN_TRASH_BIN": str(self.trash_stub)},
+            clear=False,
+        ):
+            _, reps_free = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            chosen_free = [s for s in reps_free[0].sessions if s.selected]
+            self.assertEqual({s.uuid for s in chosen_free}, {u_open, u_cwd})
+            (fake_proc / other_pid / "fd").mkdir(parents=True)
+            (fake_proc / other_pid / "fd" / "3").symlink_to(conv_alias.resolve())
+            approved, blocked = mod.reverify_before_execute(t, mod.Translator("en"), chosen_free, skip_lsof=False)
+            self.assertEqual([s.uuid for s in approved], [u_cwd])
+            self.assertEqual([s.uuid for s, _ in blocked], [u_open])
 
         # Missing /proc fails closed across all three probes.
         missing_proc = self.root / "no_such_proc"
@@ -2422,83 +2532,158 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIsNotNone(f_err_m)
         self.assertTrue(mod._linux_is_profile_in_use_by_process(acp.parent, missing_proc))
 
-    def test_linux_freedesktop_trash_atomic_spec_collision_and_gio_fallback(self):
+    def test_linux_freedesktop_trash_private_same_fs_and_cross_fs_gio_only(self):
         t = self.root / "t_linux_trash"
         acps, _ = make_fixture(t, del_sizes=(512,))
         acp = acps[0]
-        xdg_data = self.root / "xdg_data"
+        xdg_data = self.root / "xdg_data_umask"
         _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
         chosen = [s for s in reps[0].sessions if s.selected]
         self.assertEqual(len(chosen), 1)
 
-        # (1) Normal same-filesystem FreeDesktop Trash move + collision avoidance.
-        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
-            os.environ, {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": ""}, clear=False
-        ):
-            trash_files = xdg_data / "Trash" / "files"
-            trash_info = xdg_data / "Trash" / "info"
-            trash_files.mkdir(parents=True)
-            trash_info.mkdir(parents=True)
-            ts = "2026-12-10_120000"
-            base_name = f"t3-session-cleaner-{ts}"
-            # Pre-occupy base name in info/ and -1 in files/ to exercise collision loop.
-            (trash_info / f"{base_name}.trashinfo").write_text("[Trash Info]\nPath=/existing\n", encoding="utf-8")
-            (trash_files / f"{base_name}-1").mkdir()
+        # (1) First-time creation under umask 002 creates 0700 Trash/files/info and handles collisions.
+        old_umask = os.umask(0o002)
+        try:
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+                os.environ, {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+            ):
+                bname0 = mod.trash_profile_bundle(acp, chosen, mod.Translator("en"), ts="2026-12-10_115959", multi_profile=False)
+                trash_root = xdg_data / "Trash"
+                for d in (trash_root, trash_root / "files", trash_root / "info"):
+                    self.assertEqual(d.lstat().st_mode & 0o777, 0o700, f"expected 0700 for {d}")
+                r_rest0 = subprocess.run(["bash", str(trash_root / "files" / bname0 / "restore.sh")], capture_output=True, text=True)
+                self.assertEqual(r_rest0.returncode, 0, r_rest0.stdout + r_rest0.stderr)
 
-            bname = mod.trash_profile_bundle(acp, chosen, mod.Translator("en"), ts=ts, multi_profile=False)
-            self.assertEqual(bname, f"{base_name}-2")
-            trashed = trash_files / bname
-            self.assertTrue((trashed / "manifest.json").is_file())
-            self.assertTrue((trashed / "restore.sh").is_file())
-            info_txt = (trash_info / f"{bname}.trashinfo").read_text(encoding="utf-8")
-            self.assertTrue(info_txt.startswith("[Trash Info]\nPath="))
-            self.assertIn("\nDeletionDate=", info_txt)
-            self.assertFalse((trash_info / f"{base_name}-1.trashinfo").exists())
+                # Pre-occupy base name in info/ and -1 in files/ to exercise collision loop.
+                ts = "2026-12-10_120000"
+                base_name = f"t3-session-cleaner-{ts}"
+                (trash_root / "info" / f"{base_name}.trashinfo").write_text("[Trash Info]\nPath=/existing\n", encoding="utf-8")
+                (trash_root / "files" / f"{base_name}-1").mkdir()
 
-            # restore.sh brings the trashed session back cleanly.
-            r_rest = subprocess.run(["bash", str(trashed / "restore.sh")], capture_output=True, text=True)
-            self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
-            self.assertTrue((acp / "conversations" / f"{chosen[0].uuid}.db").exists())
+                _, reps_c = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+                chosen_c = [s for s in reps_c[0].sessions if s.selected]
+                bname = mod.trash_profile_bundle(acp, chosen_c, mod.Translator("en"), ts=ts, multi_profile=False)
+                self.assertEqual(bname, f"{base_name}-2")
+                trashed = trash_root / "files" / bname
+                self.assertTrue((trashed / "manifest.json").is_file())
+                self.assertTrue((trashed / "restore.sh").is_file())
+                info_txt = (trash_root / "info" / f"{bname}.trashinfo").read_text(encoding="utf-8")
+                self.assertTrue(info_txt.startswith("[Trash Info]\nPath="))
+                self.assertIn("\nDeletionDate=", info_txt)
+                self.assertFalse((trash_root / "info" / f"{base_name}-1.trashinfo").exists())
 
-        # (2) Cross-device fallback to gio trash when same-fs FreeDesktop Trash is unavailable.
+                r_rest = subprocess.run(["bash", str(trashed / "restore.sh")], capture_output=True, text=True)
+                self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
+                self.assertTrue((acp / "conversations" / f"{chosen[0].uuid}.db").exists())
+        finally:
+            os.umask(old_umask)
+
+        # (2) Unsafe same-fs home Trash (wrong owner, wide permissions, or symlink) must fail directly without calling gio.
         gio_dir = self.root / "gio_bin"
         gio_dir.mkdir()
         gio_dst = self.root / "gio_trash"
         gio_dst.mkdir()
+        gio_called = self.root / "gio_called.flag"
         gio_stub = gio_dir / "gio"
         gio_stub.write_text(
             "#!/usr/bin/env python3\n"
             "import shutil, sys\n"
             "from pathlib import Path\n"
+            f"Path({str(gio_called)!r}).write_text('called')\n"
             "assert sys.argv[1:3] == ['trash', '--'], sys.argv\n"
             "src = Path(sys.argv[3])\n"
             f"shutil.move(str(src), str(Path({str(gio_dst)!r}) / src.name))\n",
             encoding="utf-8",
         )
         gio_stub.chmod(0o755)
+
+        wide_xdg = self.root / "xdg_wide"
+        (wide_xdg / "Trash" / "files").mkdir(parents=True)
+        (wide_xdg / "Trash" / "info").mkdir(parents=True)
+        (wide_xdg / "Trash").chmod(0o777)
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"XDG_DATA_HOME": str(wide_xdg), "T3_CLEAN_TRASH_BIN": "", "PATH": f"{gio_dir}:{os.environ['PATH']}"}, clear=False
+        ):
+            _, reps_w = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+            chosen_w = [s for s in reps_w[0].sessions if s.selected]
+            with self.assertRaises(RuntimeError) as ctx_w:
+                mod.trash_profile_bundle(acp, chosen_w, mod.Translator("en"), ts="2026-12-10_120001", multi_profile=False)
+            self.assertIn("chmod 700", str(ctx_w.exception))
+            self.assertFalse(gio_called.exists())
+            self.assertTrue((acp / "conversations" / f"{chosen[0].uuid}.db").exists())
+
+            # Wrong owner: report ownership problem (not chmod 700), never call gio.
+            (wide_xdg / "Trash").chmod(0o700)
+            (wide_xdg / "Trash" / "files").chmod(0o700)
+            (wide_xdg / "Trash" / "info").chmod(0o700)
+            with mock.patch("os.getuid", return_value=os.getuid() + 1):
+                with self.assertRaises(RuntimeError) as ctx_o:
+                    mod.trash_profile_bundle(acp, chosen_w, mod.Translator("en"), ts="2026-12-10_120002", multi_profile=False)
+            self.assertIn("not owned", str(ctx_o.exception).lower())
+            self.assertNotIn("chmod 700", str(ctx_o.exception))
+            self.assertFalse(gio_called.exists())
+            self.assertTrue((acp / "conversations" / f"{chosen[0].uuid}.db").exists())
+
+        sym_xdg = self.root / "xdg_sym"
+        sym_xdg.mkdir()
+        (sym_xdg / "Trash").symlink_to(wide_xdg / "Trash")
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"XDG_DATA_HOME": str(sym_xdg), "T3_CLEAN_TRASH_BIN": "", "PATH": f"{gio_dir}:{os.environ['PATH']}"}, clear=False
+        ):
+            with self.assertRaises(RuntimeError):
+                mod.trash_profile_bundle(acp, chosen_w, mod.Translator("en"), ts="2026-12-10_120003", multi_profile=False)
+            self.assertFalse(gio_called.exists())
+
+        # (3) Cross-filesystem uses gio only; restore.sh brings files back cleanly.
         with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
-            mod, "_prepare_freedesktop_trash_target", return_value=None
+            mod, "_linux_trash_route", return_value=("cross", None)
         ), mock.patch.dict(
             os.environ, {"T3_CLEAN_TRASH_BIN": "", "PATH": f"{gio_dir}:{os.environ['PATH']}"}, clear=False
         ):
             _, reps2 = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
             chosen2 = [s for s in reps2[0].sessions if s.selected]
-            bname2 = mod.trash_profile_bundle(acp, chosen2, mod.Translator("en"), ts="2026-12-10_120001", multi_profile=False)
+            bname2 = mod.trash_profile_bundle(acp, chosen2, mod.Translator("en"), ts="2026-12-10_120004", multi_profile=False)
+            self.assertTrue(gio_called.exists())
             self.assertTrue((gio_dst / bname2 / "restore.sh").is_file())
             r_rest2 = subprocess.run(["bash", str(gio_dst / bname2 / "restore.sh")], capture_output=True, text=True)
             self.assertEqual(r_rest2.returncode, 0, r_rest2.stdout + r_rest2.stderr)
 
-        # (3) Neither same-fs Trash nor gio -> fail closed before moving originals.
-        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
-            mod, "_prepare_freedesktop_trash_target", return_value=None
-        ), mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.dict(
-            os.environ, {"T3_CLEAN_TRASH_BIN": ""}, clear=False
-        ):
-            _, reps3 = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
-            chosen3 = [s for s in reps3[0].sessions if s.selected]
-            with self.assertRaises(RuntimeError):
-                mod.trash_profile_bundle(acp, chosen3, mod.Translator("en"), ts="2026-12-10_120002", multi_profile=False)
-            self.assertTrue((acp / "conversations" / f"{chosen3[0].uuid}.db").exists())
+        # (4) Cross-filesystem without gio -> fail closed before moving originals with both remedies (zh & en).
+        for lang in ("en", "zh"):
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
+                mod, "_linux_trash_route", return_value=("cross", None)
+            ), mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.dict(
+                os.environ, {"T3_CLEAN_TRASH_BIN": ""}, clear=False
+            ):
+                _, reps3 = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+                chosen3 = [s for s in reps3[0].sessions if s.selected]
+                with self.assertRaises(RuntimeError) as ctx3:
+                    mod.trash_profile_bundle(acp, chosen3, mod.Translator(lang), ts="2026-12-10_120005", multi_profile=False)
+                msg3 = str(ctx3.exception)
+                self.assertIn("libglib2.0-bin", msg3)
+                self.assertIn("XDG_DATA_HOME", msg3)
+                self.assertTrue((acp / "conversations" / f"{chosen3[0].uuid}.db").exists())
+
+        # (5) Cross-filesystem where gio rejects mount -> rollback preserves originals and error gives both remedies.
+        gio_fail_dir = self.root / "gio_fail_bin"
+        gio_fail_dir.mkdir()
+        gio_fail = gio_fail_dir / "gio"
+        gio_fail.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('Trashing on system internal mounts is not supported\\n')\nsys.exit(1)\n", encoding="utf-8")
+        gio_fail.chmod(0o755)
+        for lang in ("en", "zh"):
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
+                mod, "_linux_trash_route", return_value=("cross", None)
+            ), mock.patch.dict(
+                os.environ, {"T3_CLEAN_TRASH_BIN": "", "PATH": f"{gio_fail_dir}:{os.environ['PATH']}"}, clear=False
+            ):
+                _, reps4 = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+                chosen4 = [s for s in reps4[0].sessions if s.selected]
+                with self.assertRaises(RuntimeError) as ctx4:
+                    mod.trash_profile_bundle(acp, chosen4, mod.Translator(lang), ts="2026-12-10_120006", multi_profile=False)
+                msg4 = str(ctx4.exception)
+                self.assertIn("libglib2.0-bin", msg4)
+                self.assertIn("XDG_DATA_HOME", msg4)
+                self.assertTrue((acp / "conversations" / f"{chosen4[0].uuid}.db").exists())
 
     def test_linux_summaries_restore_uses_proc_and_python_sqlite(self):
         t = self.root / "t_linux_restore"
@@ -2611,6 +2796,237 @@ class TestT3SessionCleaner(unittest.TestCase):
             mod.shutil, "which", return_value=str(custom_curl)
         ):
             self.assertEqual(mod.curl_bin_path(), custom_curl)
+
+    def test_owner_lock_guards_index_prune_backup_window_and_restore(self):
+        # (1) Locked server-owner.sqlite blocks index prune & restore even with empty fake /proc and --skip-lsof.
+        t = self.root / "t_owner_lock"
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        acps, _ = make_fixture(t, del_sizes=(512,), orphan_ids=(u_orphan,))
+        acp = acps[0]
+        owner_db = t / "userdata" / "server-owner.sqlite"
+        sdb = acp / "conversation_summaries.db"
+        jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
+        jpb_orig = (
+            self._pb_summary_entry(u_active, b"act")
+            + self._pb_summary_entry(u_orphan, b"orp")
+        )
+        jpb.write_bytes(jpb_orig)
+        fake_proc = self._make_fake_proc("fake_proc_empty_owner")
+
+        holder = self._spawn_owner_lock_holder(owner_db)
+        try:
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+                os.environ, {"T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False
+            ):
+                _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+                self.assertTrue(reps[0].t3_db_open)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = mod.execute_cleanup(
+                        t, reps, [], prune_summaries=True, skip_lsof=True,
+                        st=mod.make_style(True), tr=mod.Translator("en"),
+                    )
+                self.assertEqual(rc, 0)
+                self.assertIn("in use by T3", buf.getvalue())
+                conn = sqlite3.connect(sdb)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 3)
+                conn.close()
+        finally:
+            self._stop_holder(holder)
+
+        # (2) After release, prune succeeds; locking again blocks both Linux and macOS restore.sh.
+        xdg_data = self.root / "xdg_owner_restore"
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+        ):
+            deleted, removed_pb, backup_name = mod.prune_summaries_db(acp, [u_orphan])
+        self.assertEqual((deleted, removed_pb), (1, 1))
+        restore_linux = xdg_data / "Trash" / "files" / backup_name / "restore.sh"
+
+        holder2 = self._spawn_owner_lock_holder(owner_db)
+        try:
+            r_locked = subprocess.run(
+                ["bash", str(restore_linux)],
+                env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_locked.returncode, 0)
+            self.assertIn("server-owner.sqlite is locked", r_locked.stderr)
+        finally:
+            self._stop_holder(holder2)
+
+        r_ok = subprocess.run(
+            ["bash", str(restore_linux)],
+            env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+        # (3) Missing server-owner.sqlite: Linux blocks index prune & restore (file cleanup still works); macOS uses lsof.
+        t_nolock = self.root / "t_nolock"
+        acps_nl, _ = make_fixture(t_nolock, del_sizes=(512,), orphan_ids=(u_orphan,), with_owner_lock=False)
+        acp_nl = acps_nl[0]
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ,
+            {"T3_CLEAN_PROC_ROOT": str(fake_proc), "T3_CLEAN_TRASH_BIN": str(self.trash_stub)},
+            clear=False,
+        ):
+            _, reps_nl = mod.build_plan(t_nolock, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            self.assertFalse(reps_nl[0].t3_db_open)
+            self.assertIsNotNone(reps_nl[0].t3_lsof_error)
+            self.assertIsNone(reps_nl[0].lsof_error)
+            chosen_nl = [s for s in reps_nl[0].sessions if s.selected]
+            self.assertEqual(len(chosen_nl), 1)
+            out_nl = mod._run_cleanup(
+                t_nolock, reps_nl, chosen_nl, prune_summaries=True, skip_lsof=False,
+                st=mod.make_style(True), tr=mod.Translator("en"),
+            )
+            self.assertEqual(out_nl.cleaned_count, 1)
+            self.assertEqual(out_nl.pruned_rows, 0)
+            self.assertTrue(any("cannot verify T3 is closed" in line for line in out_nl.stdout_lines))
+
+        # Removing server-owner.sqlite blocks generated Linux restore.sh.
+        owner_db.unlink()
+        r_missing = subprocess.run(
+            ["bash", str(restore_linux)],
+            env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_missing.returncode, 0)
+        self.assertIn("not found", r_missing.stderr)
+
+        # On macOS without server-owner.sqlite, fallback to lsof allows prune when files are not open.
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertEqual(mod.inspect_t3_owner_lock(t_nolock / "userdata"), (False, None))
+
+        # (4) T3 acquiring owner lock DURING backup blocks write on both macOS and Linux, preserving backup & DB/pb.
+        for plat in ("darwin", "linux"):
+            t_win = self.root / f"t_backup_win_{plat}"
+            win_trash = self.root / f"trash_win_{plat}"
+            win_stub = make_stub_trash(self.root / f"bin_win_{plat}", win_trash)
+            acps_w, _ = make_fixture(t_win, del_sizes=(), orphan_ids=(u_orphan,))
+            acp_w = acps_w[0]
+            owner_w = t_win / "userdata" / "server-owner.sqlite"
+            sdb_w = acp_w / "conversation_summaries.db"
+            jpb_w = acp_w / mod.JETBOX_SUMMARIES_FILENAME
+            jpb_w.write_bytes(jpb_orig)
+            holder_box: list[subprocess.Popen] = []
+            orig_send = mod.send_bundle_to_trash
+
+            def send_then_start_t3(bundle_dir: Path, label: str = "trash", tr=None) -> str:
+                bname = orig_send(bundle_dir, label=label, tr=tr)
+                holder_box.append(self._spawn_owner_lock_holder(owner_w))
+                return bname
+
+            try:
+                with mock.patch.object(sys, "platform", plat), mock.patch.dict(
+                    os.environ, {"T3_CLEAN_TRASH_BIN": str(win_stub)}, clear=False
+                ), mock.patch.object(
+                    mod, "send_bundle_to_trash", side_effect=send_then_start_t3
+                ):
+                    with self.assertRaises(mod.SummariesPruneError) as ctx_w:
+                        mod.prune_summaries_db(acp_w, [u_orphan], skip_lsof=True)
+                self.assertTrue(ctx_w.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
+                self.assertTrue((win_trash / ctx_w.exception.backup_name).is_dir())
+                conn_w = sqlite3.connect(sdb_w)
+                self.assertEqual(conn_w.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
+                conn_w.close()
+                self.assertEqual(jpb_w.read_bytes(), jpb_orig)
+            finally:
+                for p in holder_box:
+                    self._stop_holder(p)
+
+    def test_restore_script_validates_pb_before_mutating_sqlite(self):
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        fake_proc = self._make_fake_proc("fake_proc_pb_guard")
+        platforms = ("linux", "darwin") if sys.platform == "darwin" else ("linux",)
+
+        for plat in platforms:
+            t = self.root / f"t_pb_guard_{plat}"
+            plat_trash = self.root / f"trash_pb_guard_{plat}"
+            plat_stub = make_stub_trash(self.root / f"bin_pb_guard_{plat}", plat_trash)
+            acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orphan,))
+            acp = acps[0]
+            sdb = acp / "conversation_summaries.db"
+            jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
+            jpb.write_bytes(
+                self._pb_summary_entry(u_active, b"act")
+                + self._pb_summary_entry(u_orphan, b"orp")
+            )
+            with mock.patch.object(sys, "platform", plat), mock.patch.dict(
+                os.environ, {"T3_CLEAN_TRASH_BIN": str(plat_stub)}, clear=False
+            ):
+                deleted, removed_pb, backup_name = mod.prune_summaries_db(acp, [u_orphan], skip_lsof=True)
+            self.assertEqual((deleted, removed_pb), (1, 1))
+            bdir = plat_trash / backup_name
+            restore_sh = bdir / "restore.sh"
+            bak_jpb = bdir / mod.JETBOX_SUMMARIES_FILENAME
+            good_active_pb = jpb.read_bytes()
+            good_backup_pb = bak_jpb.read_bytes()
+            run_env = {**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)}
+
+            # (1) Corrupt active .pb -> restore fails before touching SQLite.
+            jpb.write_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff")
+            r_bad_dst = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+            self.assertNotEqual(r_bad_dst.returncode, 0)
+            conn = sqlite3.connect(sdb)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
+            conn.close()
+
+            # (2) Restore active .pb, corrupt backup .pb -> restore still fails before touching SQLite.
+            jpb.write_bytes(good_active_pb)
+            bak_jpb.write_bytes(b"\x99\x01")
+            r_bad_bak = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+            self.assertNotEqual(r_bad_bak.returncode, 0)
+            conn = sqlite3.connect(sdb)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
+            conn.close()
+
+            # (3) Repairing both .pb files allows restore to succeed cleanly.
+            bak_jpb.write_bytes(good_backup_pb)
+            r_good = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+            self.assertEqual(r_good.returncode, 0, r_good.stdout + r_good.stderr)
+            conn = sqlite3.connect(sdb)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
+            conn.close()
+
+    def test_bilingual_open_file_check_and_no_profiles_path(self):
+        # (1) --lang zh must localize open-file check warnings, --apply refusal, and reverify reason.
+        t = self.root / "t_i18n_check"
+        make_fixture(t, del_sizes=(512,))
+        with mock.patch.object(mod, "inspect_open_handles", return_value=(set(), True, "simulated err")):
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = mod.main(["--t3-home", str(t), "--apply", "-y", "--lang", "zh", "--no-color"])
+            self.assertEqual(rc, 2)
+            combined = out_buf.getvalue() + err_buf.getvalue()
+            self.assertIn("文件占用检测", combined)
+            self.assertNotIn("open-file check", combined)
+
+            _, reps_ok = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+            chosen = [s for s in reps_ok[0].sessions if s.selected]
+            approved, blocked = mod.reverify_before_execute(t, mod.Translator("zh"), chosen, skip_lsof=False)
+            self.assertEqual(approved, [])
+            self.assertEqual(len(blocked), 1)
+            self.assertIn("文件占用检测失败", blocked[0][1])
+            self.assertNotIn("open-file check", blocked[0][1])
+
+        # (2) Empty T3CODE_HOME with no profiles prints the actual scanned path instead of hardcoded ~/.t3.
+        t_empty = self.root / "custom_t3_empty"
+        make_fixture(t_empty, del_sizes=())
+        shutil.rmtree(t_empty / "userdata" / "providers")
+        expected_dir = str(t_empty / "userdata" / "providers" / "antigravity")
+        for lang in ("zh", "en"):
+            res = subprocess.run(
+                [str(SCRIPT), "-n", "--skip-lsof", "--no-color", "--lang", lang],
+                env={**self.env, "T3CODE_HOME": str(t_empty)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(expected_dir, res.stdout)
+            self.assertNotIn("~/.t3", res.stdout)
 
 
 if __name__ == "__main__":
