@@ -1386,7 +1386,7 @@ def format_staging_warnings(leftovers: Sequence[Path], tr: Translator) -> List[s
 
 
 def build_restore_script(entries: List[dict], acp_resolved: Path) -> str:
-    """Generate a UUID-grouped restore.sh implementing R05 conflict rules and R16 strict mkdir/mv."""
+    """Generate a conflict-safe, UUID-grouped restore.sh with strict mkdir/mv checks."""
     grouped: Dict[str, List[dict]] = {}
     for item in entries:
         grouped.setdefault(item["uuid"], []).append(item)
@@ -1490,7 +1490,7 @@ def trash_profile_bundle(
                     "uuid": s.uuid, "bundle_relpath": rel_posix, "original_path": str(orig_resolved),
                 })
 
-        # Write manifest.json and restore.sh BEFORE moving any files (R10), inside try (R21).
+        # Write manifest.json and restore.sh inside try BEFORE moving any files so failures stay recoverable.
         manifest = {
             "created_at": dt.datetime.now().isoformat(timespec="seconds"),
             "acp_dir": str(acp_dir),
@@ -1524,14 +1524,14 @@ def trash_profile_bundle(
         failed_rollback: List[Path] = []
         missing_paths: List[Path] = []
         for uid, pairs in moved_by_uid.items():
-            # R20: detect files gone from BOTH staging and original location.
+            # Detect files gone from both staging and original location (e.g. trash moved bundle then exited non-zero).
             for src, dst in pairs:
                 dst_here = dst.exists() or dst.is_symlink()
                 src_here = src.exists() or src.is_symlink()
                 if not dst_here and not src_here:
                     missing_paths.append(src)
 
-            # R19: check UUID-group conflict (same rules as restore.sh) before moving anything back.
+            # Mirror restore.sh UUID-group conflict rules so rollback never mixes old WAL sidecars with recreated DBs.
             conflict = any(
                 (dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink())
                 for src, dst in pairs
@@ -1563,7 +1563,7 @@ def trash_profile_bundle(
                 str(exc), bundle_dir.name, bundle_dir if failed_rollback else None
             ) from exc
         if failed_rollback:
-            # Preserve bundle_dir with manifest.json & restore.sh so originals are never lost (R01, R19).
+            # Preserve bundle_dir with manifest.json & restore.sh so originals are never lost.
             raise PartialRollbackError(str(exc), bundle_dir, failed_rollback) from exc
         shutil.rmtree(bundle_dir, ignore_errors=True)
         raise
@@ -1881,7 +1881,7 @@ def find_prunable_summary_ids(
     deleted_ids: Set[str],
     superseded_ids: Set[str],
 ) -> List[str]:
-    """Q01 narrowed rule: inactive, absent from disk, and backed by T3 evidence or an empty shell."""
+    """Prune only inactive rows absent from disk with T3 deletion/superseded evidence or empty-shell shape."""
     return sorted(
         cid for cid, row in summaries.items()
         if cid not in active_ids and cid not in disk_ids
@@ -3085,7 +3085,7 @@ def run_interactive_menu(
                 do_prune_summaries = sel_prune and can_prune
                 can_toggle_prune = can_prune
 
-            # R09: -y applies ONLY to CLI --apply mode, never bypasses TUI confirmation.
+            # -y applies only to CLI --apply mode and never bypasses TUI confirmation.
             confirmed_prune = tui_confirm_cleanup(
                 chosen,
                 prune_summaries=do_prune_summaries,

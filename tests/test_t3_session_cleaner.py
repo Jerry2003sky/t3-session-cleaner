@@ -191,7 +191,7 @@ def make_fixture(
                 os.utime(df, (old_ts, old_ts))
                 sconn.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)", (u, f"Del {u[-2:]}", 3, "2026-11-20", ""))
         for oi in orphan_ids:
-            # 0-step empty shell row (matches Q01 rule #2)
+            # 0-step empty shell row
             sconn.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)", (oi, "", 0, "0001-01-01 00:00:00", ""))
         sconn.commit()
         sconn.close()
@@ -297,8 +297,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         for l in lines:
             if l.strip():
                 self.assertLessEqual(disp_w(l), max_cols, f"[{label}] Overflow line: {l!r}")
-
-    # ------------------------- Baseline tests -------------------------
 
     def test_version_and_auto_locale_detection(self):
         res = subprocess.run([str(SCRIPT), "--version"], env=self.env, capture_output=True, text=True)
@@ -475,10 +473,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("Confirm Cleanup", strip_ansi(caps[7].split("\x1b[H")[-1]))
         self.assertIn("Rescanned", strip_ansi(caps[9].split("\x1b[H")[-1]))
 
-    # ------------------------- Regression tests (R01–R18, Q01) -------------------------
-
     def test_r01_rollback_failure_preserves_staging_and_restores(self):
-        # Case (a): target file recreated before trash fails -> original preserved in staging
+        # Case (a): target recreated before trash fails
         t_a = self.root / "t_r01a"
         acps_a, del_a = make_fixture(t_a, del_sizes=(4096,))
         orig_a = acps_a[0] / "conversations" / f"{del_a[0]}.db"
@@ -512,7 +508,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue(preserved_a.is_file())
         self.assertEqual(preserved_a.read_bytes(), b"ORIGINAL_DATA_A")
 
-        # Case (b): conversations/ becomes read-only before trash fails -> preserved, restore.sh works after chmod
+        # Case (b): conversations/ becomes read-only before trash fails
         t_b = self.root / "t_r01b"
         acps_b, del_b = make_fixture(t_b, del_sizes=(4096,))
         conv_dir = acps_b[0] / "conversations"
@@ -547,7 +543,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         finally:
             os.chmod(conv_dir, 0o755)
 
-        # Restore permissions done -> running preserved restore.sh restores original file
         r_rest = subprocess.run(["bash", str(bundles_b[0] / "restore.sh")], capture_output=True, text=True)
         self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
         self.assertTrue(orig_b.is_file())
@@ -936,14 +931,13 @@ class TestT3SessionCleaner(unittest.TestCase):
         acps, del_ids = make_fixture(t, del_sizes=(4096,))
         target = acps[0] / "conversations" / f"{del_ids[0]}.db"
 
-        # -y must STILL show the TUI confirm view; cancelling there leaves everything untouched.
         rc, caps = run_pty(
             [str(SCRIPT), "--t3-home", str(t), "-i", "-y", "--skip-lsof", "--lang", "en"],
             self.env,
             cols=92,
             rows=26,
             steps=[
-                (b"\r", "Confirm Cleanup"),  # Enter on Standard clean -> Confirm screen
+                (b"\r", "Confirm Cleanup"),
                 (b"n", "Cancelled."),
                 b"q",
             ],
@@ -1002,12 +996,11 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertNotIn("restore.sh", without_lines[0])
         self.assertIn("do not delete", without_lines[0].lower())
 
-        # Running restore.sh recovers the moved file cleanly
         r_rest = subprocess.run(["bash", str(bundle_with / "restore.sh")], capture_output=True, text=True)
         self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
         self.assertTrue(f1.exists() and f2.exists())
 
-        # When restore.sh skips a conflicting session group, exit 0 AND warn not to delete bundle dir
+        # Conflicting restore skips group, exits 0, and warns not to delete bundle dir
         conflict_bundle = self.root / "r10_conflict_bundle"
         (conflict_bundle / "conversations").mkdir(parents=True)
         (conflict_bundle / "conversations" / f"{del_ids[0]}.db").write_bytes(b"OLD_COPY")
@@ -1119,7 +1112,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("cccc3333", r.stderr)
         self.assertIn("moved 1 session(s) to Trash, freed 4.0 KB.", r.stdout)
         self.assertNotIn("moved 2 session(s)", r.stdout)
-        # Neither profile's summaries.db should have been pruned when any profile failed
         for acp in acps:
             c = sqlite3.connect(acp / "conversation_summaries.db")
             ids = {row[0] for row in c.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
@@ -1129,11 +1121,9 @@ class TestT3SessionCleaner(unittest.TestCase):
     def test_r13_noninteractive_apply_without_yes_exits_1(self):
         t = self.root / "t_r13"
         make_fixture(t, del_sizes=(4096,))
-        # Non-TTY --apply without -y -> exit 1
         r = subprocess.run([str(SCRIPT), "--t3-home", str(t), "--apply", "--skip-lsof"], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1)
 
-        # Interactive TTY decline -> exit 0
         rc_tty, _ = run_pty(
             [str(SCRIPT), "--t3-home", str(t), "--apply", "--skip-lsof"],
             self.env,
@@ -1145,7 +1135,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         orphans = ("33333333-3333-3333-3333-000000000001",)
         real_connect = sqlite3.connect
 
-        # DELETE fails after backup -> still reports backup name and returns 1
         t2 = self.root / "t_r14b"
         make_fixture(t2, del_sizes=(), orphan_ids=orphans)
         _, reps2 = mod.build_plan(t2, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
@@ -1296,7 +1285,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(set(reps[0].orphan_summary_ids), {u_del, u_del_sub, u_sup, u_shell})
         chosen = [s for s in reps[0].sessions if s.selected]
         self.assertEqual([s.uuid for s in chosen], [u_unk_disk])
-        # Estimated count excludes profile 1 (has staging leftover) and includes u_unk_disk (cleaned this run)
         self.assertEqual(mod.estimate_pruned_summaries(reps, chosen), 5)
 
         r = subprocess.run(
@@ -1311,7 +1299,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         sconn.close()
         self.assertEqual(rem0, {"11111111-1111-1111-1111-111111111111", u_keep_steps, u_keep_title})
 
-        # Profile 1's shell row must remain untouched because of staging leftover
         sconn2 = sqlite3.connect(acps[1] / "conversation_summaries.db")
         rem1 = {row[0] for row in sconn2.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
         sconn2.close()
@@ -1331,9 +1318,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(reps_nc[0].orphan_summary_ids, [])
 
     def test_r19_rollback_skips_conflicting_uuid_group_preserving_wal(self):
-        # Real SQLite WAL test: u1 has .db + .db-wal (old_tbl), u2 has .db.
-        # During trash failure, u1.db is recreated with new_tbl.
-        # Rollback must NOT put old u1.db-wal next to new u1.db; u1 stays in staging, u2 rolls back cleanly.
         t = self.root / "t_r19"
         acps, del_ids = make_fixture(t, del_sizes=(4096, 2048))
         acp = acps[0]
@@ -1454,7 +1438,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         trashed = list(self.trash_dir.glob("t3-session-cleaner-*"))
         self.assertEqual(len(trashed), 1)
         self.assertIn(trashed[0].name, combined)
-        # Must NOT prune summaries when trash status is uncertain
         c = sqlite3.connect(acps[0] / "conversation_summaries.db")
         ids = {row[0] for row in c.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
         c.close()
@@ -1485,10 +1468,9 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertFalse((acp.parent / ".t3-clean-staging").exists(), "Empty staging dir must be removed on pre-move failure")
 
     def test_r22_mutation_guards_and_no_unused_trash_sessions_bundled(self):
-        # 0. Dead helper removed
         self.assertFalse(hasattr(mod, "trash_sessions_bundled"))
 
-        # 1. R02 in real TTY: -i -n must fail specifically with argument conflict (not TTY error)
+        # (1) Real TTY: -i -n must fail with argument conflict, not TTY error
         t_r02 = self.root / "t_r22_r02"
         make_fixture(t_r02, del_sizes=(4096,))
         rc_tty, caps_tty = run_pty([str(SCRIPT), "--t3-home", str(t_r02), "-i", "-n", "--skip-lsof"], self.env, steps=())
@@ -1497,7 +1479,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("--dry-run", tty_out)
         self.assertNotIn("requires a TTY", tty_out)
 
-        # 2. R03 multi-parent subagent where OLD parent is inserted BEFORE NEW parent
+        # (2) Multi-parent subagent with old parent inserted before new parent
         t_r03 = self.root / "t_r22_r03"
         acps3, _ = make_fixture(t_r03, del_sizes=())
         acp3 = acps3[0]
@@ -1505,7 +1487,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         u_new_p = "99999999-9999-9999-9999-000000000002"
         u_child = "99999999-9999-9999-9999-000000000003"
         c3 = sqlite3.connect(t_r03 / "userdata" / "statev2.sqlite")
-        # Insert OLD parent FIRST, NEW parent SECOND so FIFO without relaxation would pick OLD!
+        # Insert old parent first so FIFO without relaxation would pick old
         c3.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-p-old", "OldP", "antigravity", "antigravity", None, iso_utc_ago(72.0)))
         c3.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)", ("t-p-old", "antigravity", f"native-thread:{u_old_p}", json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u_old_p}})))
         c3.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-p-new", "NewP", "antigravity", "antigravity", None, iso_utc_ago(0.2)))
@@ -1529,7 +1511,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         by3 = {s.uuid: s for s in reps3[0].sessions}
         self.assertTrue(by3[u_child].too_recent, "Subagent reachable from old parent first & new parent second must use newer deletion time")
 
-        # 3. R04: mtime UNCHANGED, only deleted_at becomes recent after preview -> blocked by cooldown check
+        # (3) Recent deleted_at after preview blocks reverify even when mtime is unchanged
         t_r04a = self.root / "t_r22_r04a"
         _, del4a = make_fixture(t_r04a, del_sizes=(4096,), del_age_hours=72.0)
         _, reps4a = mod.build_plan(t_r04a, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
@@ -1544,7 +1526,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(len(blk4a), 1)
         self.assertIn("cooldown", blk4a[0][1].lower())
 
-        # 4. R04: main() must pass --min-age through to execute_cleanup (10h-old session with --min-age 1)
+        # (4) CLI --min-age flows through to execute_cleanup
         t_r04b = self.root / "t_r22_r04b"
         acps4b, del4b = make_fixture(t_r04b, del_sizes=(4096,), del_age_hours=10.0)
         r4b = subprocess.run(
@@ -1554,7 +1536,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(r4b.returncode, 0, r4b.stdout + r4b.stderr)
         self.assertFalse((acps4b[0] / "conversations" / f"{del4b[0]}.db").exists())
 
-        # 5. R07 execution stage: statev2.sqlite lsof error skips index prune even if acp_dir lsof succeeds
+        # (5) statev2.sqlite lsof error skips index prune even if acp_dir lsof succeeds
         t_r07 = self.root / "t_r22_r07"
         orphans = ("33333333-3333-3333-3333-000000000001",)
         acps7, _ = make_fixture(t_r07, del_sizes=(), orphan_ids=orphans)
@@ -1568,13 +1550,13 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(c7.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
         c7.close()
 
-        # 6. R07: build_menu_snapshot treats t3_lsof_error as busy even when t3_db_open is False
+        # (6) build_menu_snapshot treats t3_lsof_error as busy
         rep_lsof_err = mod.ProfileReport(
             profile_name="aaaa", acp_dir=acps7[0], t3_db_open=False, t3_lsof_error="lsof failed"
         )
         self.assertTrue(mod.build_menu_snapshot([rep_lsof_err]).profiles_busy)
 
-        # 7. R11: reverify general Exception returns 1 without traceback
+        # (7) General Exception during reverify returns 1 without traceback
         out11, err11 = io.StringIO(), io.StringIO()
         with mock.patch.object(mod, "reverify_before_execute", side_effect=RuntimeError("boom")):
             with redirect_stdout(out11), redirect_stderr(err11):
@@ -1650,10 +1632,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(reps4[0].staging_leftovers, [staging / ".DS_Store"])
 
     def test_tui_deep_clean_syncs_summaries_and_returns_to_refreshed_menu(self):
-        # Cooldown deleted session has a live row in summaries.db PLUS 2 pre-existing stale orphan rows.
-        # Deep clean while T3 is closed must trash the session AND remove ONLY its matching summaries.db row
-        # (leaving the 2 pre-existing stale orphan rows untouched for the dedicated Prune index action!),
-        # then return directly to the refreshed Main Menu instead of exiting.
         t = self.root / "t_tui_deep_sync"
         pre_orphans = (
             "33333333-3333-3333-3333-000000000001",
@@ -1668,11 +1646,11 @@ class TestT3SessionCleaner(unittest.TestCase):
             cols=92,
             rows=26,
             steps=[
-                (b"\r", "同步清理对应的 1 条 summaries.db 索引"),  # Cursor on 彻底清理 -> only 1 matching row, not 3!
-                (b"y", "2 · 可清理"),                              # Trash session + remove 1 matching row -> 2 pre-existing orphans intact!
-                (b"\r", "同步清理 summaries.db 约 2 条失效索引"),    # Cursor moved to 清理索引 -> confirm pruning the 2 pre-existing orphans
-                (b"y", "已干净"),                                  # Prune 2 pre-existing orphans -> refreshed Main Menu shows 已干净
-                b"q",                                             # Quit TUI -> scrollback prints bundle & backup names
+                (b"\r", "同步清理对应的 1 条 summaries.db 索引"),
+                (b"y", "2 · 可清理"),
+                (b"\r", "同步清理 summaries.db 约 2 条失效索引"),
+                (b"y", "已干净"),
+                b"q",
             ],
         )
         self.assertEqual(rc, 0)
@@ -1707,11 +1685,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(len(list(self.trash_dir.glob("t3-session-cleaner-summaries-backup-*"))), 2)
 
     def test_tui_confirm_p_toggle_and_multi_step_cleanup_in_one_session(self):
-        # 1 old deleted session (>24h) + 1 cooldown deleted session (<24h), both in summaries.db.
-        # Step 1: Standard clean with 'p' toggled OFF -> leaves 1 stale summary row and returns to menu.
-        # Step 2: Deep clean in the SAME TUI session -> cleans cooldown session & ONLY its 1 matching row
-        #         (the 1 stale row skipped in Step 1 stays untouched as 1 · Ready).
-        # Step 3: Prune index in the SAME TUI session -> cleans that remaining 1 stale row.
         t = self.root / "t_tui_multistep"
         acps, del_old = make_fixture(t, del_sizes=(4096,), del_age_hours=72.0)
         acp = acps[0]
@@ -1734,14 +1707,14 @@ class TestT3SessionCleaner(unittest.TestCase):
             cols=92,
             rows=26,
             steps=[
-                (b"\r", "Also remove 1 matching summaries.db"),    # Standard clean -> Confirm screen (index sync ON: 1)
-                (b"p", "Skip 1 matching summaries.db"),            # Toggle index sync OFF
-                (b"y", "1 · Ready"),                               # File-only clean -> Main Menu (cursor moves to Deep clean)
-                (b"\r", "Also remove 1 matching summaries.db"),    # Deep clean -> ONLY its 1 matching row (not 2!)
-                (b"y", "removed 1 index"),                         # Deep clean removes 1 matching row; Step 1's orphan remains!
-                (b"\r", "Prune ~1 stale index"),                   # Cursor moved to Prune index -> confirm pruning leftover orphan
-                (b"y", "Pruned 1 stale index"),                    # Prune leftover orphan -> Clean
-                b"q",                                              # Quit
+                (b"\r", "Also remove 1 matching summaries.db"),
+                (b"p", "Skip 1 matching summaries.db"),
+                (b"y", "1 · Ready"),
+                (b"\r", "Also remove 1 matching summaries.db"),
+                (b"y", "removed 1 index"),
+                (b"\r", "Prune ~1 stale index"),
+                (b"y", "Pruned 1 stale index"),
+                b"q",
             ],
         )
         self.assertEqual(rc, 0)
@@ -1761,8 +1734,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         sc.close()
 
     def test_tui_busy_skips_summaries_then_refresh_and_error_result_screen(self):
-        # Part A: T3 running (statev2.sqlite open) -> Deep clean honestly skips summaries.db,
-        # returns to menu; once T3 exits, pressing 'r' unlocks Prune index right inside the same TUI!
+        # Part A: T3 busy skips index sync; pressing 'r' after T3 exits unlocks Prune index
         t = self.root / "t_tui_busy"
         acps, del_ids = make_fixture(t, del_sizes=(4096,), del_age_hours=2.0)
         state_db = t / "userdata" / "statev2.sqlite"
@@ -1784,13 +1756,13 @@ class TestT3SessionCleaner(unittest.TestCase):
                 cols=92,
                 rows=26,
                 steps=[
-                    (b"\r", "T3 running: 1 matching index row(s) kept"),  # Deep clean -> Confirm shows T3 running notice
-                    (b"y", "1 · T3 running"),                             # Trash file only -> Main Menu (1 · T3 running)
-                    stop_holder,                                          # Quit T3
-                    (b"r", "1 · Ready"),                                  # Live refresh -> Prune index becomes Ready
-                    (b"\x1b[A\x1b[A\r", "Prune ~1 stale index"),          # Move from Details (4) up 2 to Prune index (2) -> Confirm
-                    (b"y", "Pruned 1 stale index"),                       # Prune index -> refreshed Main Menu (Clean)
-                    b"q",                                                 # Quit
+                    (b"\r", "T3 running: 1 matching index row(s) kept"),
+                    (b"y", "1 · T3 running"),
+                    stop_holder,
+                    (b"r", "1 · Ready"),
+                    (b"\x1b[A\x1b[A\r", "Prune ~1 stale index"),
+                    (b"y", "Pruned 1 stale index"),
+                    b"q",
                 ],
             )
         finally:
@@ -1810,8 +1782,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(sc.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
         sc.close()
 
-        # Part B: Runtime failure in TUI shows aligned Cleanup Result screen, returns to menu on Enter,
-        # and exits 1 when user quits.
+        # Part B: Runtime failure renders result screen, returns to menu, and exits 1 on quit
         t_err = self.root / "t_tui_err"
         acps_e, del_e = make_fixture(t_err, del_sizes=(4096,), del_age_hours=72.0)
         fail_stub = make_stub_trash(self.root / "bin", self.trash_dir, fail=True)
@@ -1821,10 +1792,10 @@ class TestT3SessionCleaner(unittest.TestCase):
             cols=74,
             rows=24,
             steps=[
-                (b"\r", "Confirm Cleanup"),     # Standard clean -> Confirm
-                (b"y", "Cleanup Failed"),       # Execute -> trash fails -> Cleanup Failed result screen
-                (b"\r", "encountered error"),   # Dismiss result screen -> back to Main Menu
-                b"q",                           # Quit -> exit 1
+                (b"\r", "Confirm Cleanup"),
+                (b"y", "Cleanup Failed"),
+                (b"\r", "encountered error"),
+                b"q",
             ],
         )
         self.assertEqual(rc_e, 1)
@@ -1834,15 +1805,11 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue((acps_e[0] / "conversations" / f"{del_e[0]}.db").exists())
 
     def test_superseded_transfer_and_handoff_are_terminal_while_active_ones_protect(self):
-        # Deleted fork sessions referenced only by terminal 'superseded' transfer/handoff rows
-        # must remain DELETED (cleanable), whereas non-terminal pending/resolved_native transfers,
-        # pending handoffs, and pending outbox items must stay protected as ACTIVE with localized notes.
         t = self.root / "t_transfer_superseded"
         acps, del_ids = make_fixture(t, del_sizes=(4096, 4096, 4096, 4096, 4096), del_age_hours=72.0)
         u_sup_xfer, u_sup_ho, u_pend_xfer, u_pend_ho, u_pend_out = del_ids
 
         conn = sqlite3.connect(t / "userdata" / "statev2.sqlite")
-        # Terminal superseded transfer (t-del-0 -> t-act) & superseded handoff (t-act referencing u_sup_ho)
         conn.execute(
             "INSERT INTO orchestration_v2_projection_context_transfers VALUES (?,?,?,?)",
             ("t-del-0", "t-act", "superseded", json.dumps({"sourcePoint": {"providerThreadRef": {"nativeId": u_sup_xfer}}})),
@@ -1851,7 +1818,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             "INSERT INTO orchestration_v2_projection_context_handoffs VALUES (?,?,?)",
             ("t-act", "superseded", json.dumps({"summaryText": f"old handoff {u_sup_ho}"})),
         )
-        # Non-terminal: superseded BEFORE pending for u_pend_xfer must skip superseded and protect via pending
+        # Insert superseded before pending so iteration must skip superseded and still protect via pending
         conn.execute(
             "INSERT INTO orchestration_v2_projection_context_transfers VALUES (?,?,?,?)",
             ("t-del-2", "t-act", "superseded", json.dumps({"sourcePoint": {"providerThreadRef": {"nativeId": u_pend_xfer}}})),
@@ -1874,13 +1841,11 @@ class TestT3SessionCleaner(unittest.TestCase):
         _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
         by_id = {s.uuid: s for s in reps[0].sessions}
 
-        # Superseded-only rows stay DELETED & selectable
         self.assertEqual(by_id[u_sup_xfer].category, "DELETED")
         self.assertTrue(by_id[u_sup_xfer].selected)
         self.assertEqual(by_id[u_sup_ho].category, "DELETED")
         self.assertTrue(by_id[u_sup_ho].selected)
 
-        # Non-terminal rows remain protected as ACTIVE with localized notes (no raw English status leak)
         tr_zh, tr_en = mod.Translator("zh"), mod.Translator("en")
         self.assertEqual(by_id[u_pend_xfer].category, "ACTIVE")
         self.assertEqual(mod.session_note(by_id[u_pend_xfer], tr_zh), "上下文待传")
