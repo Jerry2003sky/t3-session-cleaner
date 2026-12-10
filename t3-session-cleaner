@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -76,6 +78,13 @@ TERMINAL_TRANSFER_STATUSES = {"consumed", "resolved_portable", "cancelled", "fai
 TERMINAL_OUTBOX_STATUSES = {"succeeded", "cancelled"}
 PURGED_THREAD_TITLE = "Deleted thread"
 JETBOX_SUMMARIES_FILENAME = "jetbox_summaries_proto.pb"
+UPDATE_REPO = "Jerry2003sky/t3-session-cleaner"
+UPDATE_LATEST_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
+UPDATE_DOWNLOAD_BASE = f"https://github.com/{UPDATE_REPO}/releases/download"
+UPDATE_MAX_BYTES = 2 * 1024 * 1024
+RELEASE_TAG_URL_RE = re.compile(r"/releases/tag/v(\d+\.\d+\.\d+)$")
+SCRIPT_VERSION_RE = re.compile(r'^__version__\s*=\s*"(\d+\.\d+\.\d+)"\s*$', re.MULTILINE)
+SHA256_SUM_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](?:\./)?t3-session-cleaner$")
 
 
 # ------------------------- Lightweight i18n -------------------------
@@ -243,6 +252,19 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "confirm_nontty": "ERROR: 非交互终端下执行 --apply 必须显式传入 -y / --yes。",
         "confirm_trash_prompt": "  确认打包移入 macOS 废纸篓？[y/N]：",
         "cancelled": "已取消，未改动任何文件。",
+        "upd_checking": "正在检查 GitHub 最新版本…",
+        "upd_up_to_date": "当前已是最新版本：v{cur}（最新 Release：v{latest}）。",
+        "upd_downloading": "发现新版本 v{latest}（当前 v{cur}），正在下载并校验 SHA-256…",
+        "upd_done": "已更新至 v{latest}：{path}（SHA-256 校验通过）",
+        "upd_err_symlink": "目标路径是符号链接（{path}），为避免破坏包管理器或软链接安装已跳过自更新，请按原安装方式更新。",
+        "upd_err_git": "检测到当前脚本位于 Git 仓库中（{path}），请使用 git pull 更新。",
+        "upd_err_perm": "目标目录不可写，无法更新 {path}（请检查权限）。",
+        "upd_err_curl_missing": "未找到 curl（{bin}），无法拉取更新。",
+        "upd_err_network": "拉取更新失败：{err}",
+        "upd_err_tag": "无法从最新 Release 链接解析版本号：{url}",
+        "upd_err_sums": "SHA256SUMS.txt 缺少有效校验条目，已中止更新。",
+        "upd_err_sha": "SHA-256 校验不匹配（期望 {exp}，实际 {got}），已中止更新且未改动本地文件。",
+        "upd_err_verify": "下载的新版脚本校验未通过（{reason}），已中止更新且未改动本地文件。",
     },
     "en": {
         "app_sub": "Antigravity Cleanup",
@@ -405,6 +427,19 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "confirm_nontty": "ERROR: non-interactive --apply requires -y / --yes.",
         "confirm_trash_prompt": "  Move bundled folder to macOS Trash? [y/N]: ",
         "cancelled": "Cancelled. No files changed.",
+        "upd_checking": "Checking latest GitHub release...",
+        "upd_up_to_date": "Already up to date: v{cur} (latest release: v{latest}).",
+        "upd_downloading": "Found v{latest} (current v{cur}); downloading and verifying SHA-256...",
+        "upd_done": "Updated to v{latest}: {path} (SHA-256 verified)",
+        "upd_err_symlink": "Refusing to overwrite symlink ({path}); update via your original install method.",
+        "upd_err_git": "Detected a Git checkout ({path}); run 'git pull' to update instead.",
+        "upd_err_perm": "Target directory is not writable to replace {path} (check permissions).",
+        "upd_err_curl_missing": "curl not found ({bin}); cannot fetch update.",
+        "upd_err_network": "Update failed: {err}",
+        "upd_err_tag": "Could not parse release version from redirect URL: {url}",
+        "upd_err_sums": "SHA256SUMS.txt does not contain a valid checksum entry; update aborted.",
+        "upd_err_sha": "SHA-256 mismatch (expected {exp}, got {got}); update aborted, local file unchanged.",
+        "upd_err_verify": "Downloaded script failed verification ({reason}); update aborted, local file unchanged.",
     },
 }
 
@@ -1627,11 +1662,11 @@ def parse_jetbox_summaries_pb(path: Path) -> List[Tuple[int, str, bytes]]:
     return entries
 
 
-def _write_bytes_atomic(path: Path, data: bytes) -> None:
-    orig_mode = path.stat().st_mode & 0o777
+def _write_bytes_atomic(path: Path, data: bytes, *, min_mode: int = 0) -> None:
+    orig_mode = (path.stat().st_mode & 0o777) | min_mode
     tmp_path: Optional[Path] = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".t3-clean-jetbox-", delete=False) as tf:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".t3-clean-tmp-", delete=False) as tf:
             tmp_path = Path(tf.name)
             tf.write(data)
             tf.flush()
@@ -3262,6 +3297,129 @@ def execute_cleanup(
     return outcome.exit_code
 
 
+# ------------------------- Self-Update (GitHub Releases) -------------------------
+
+
+def curl_bin_path() -> Path:
+    return Path(os.environ.get("T3_CLEAN_CURL_BIN", "/usr/bin/curl"))
+
+
+def _parse_semver(ver: str) -> Tuple[int, int, int]:
+    parts = ver.strip().split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"invalid version: {ver!r}")
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
+def _parse_sha256sums(text: str) -> Optional[str]:
+    matches = {
+        m.group(1).lower()
+        for line in text.splitlines()
+        if (m := SHA256_SUM_RE.match(line.strip()))
+    }
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def _run_curl(curl_bin: Path, args: Sequence[str], *, max_time: int) -> bytes:
+    cmd = [
+        str(curl_bin),
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--tlsv1.2",
+        "--connect-timeout", "10",
+        "--max-time", str(max_time),
+        *args,
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip() or f"curl exited with code {res.returncode}"
+        raise RuntimeError(err)
+    return res.stdout
+
+
+def run_self_update(st: Style, tr: Translator, *, target_path: Optional[Path] = None) -> int:
+    def fail(msg: str) -> int:
+        print(f"{st.bold_red('ERROR: ')}{msg}", file=sys.stderr)
+        return 1
+
+    target = target_path if target_path is not None else Path(os.path.abspath(__file__))
+    if target.is_symlink():
+        return fail(tr("upd_err_symlink", path=str(target)))
+    if (target.parent / ".git").exists():
+        return fail(tr("upd_err_git", path=str(target)))
+
+    curl_bin = curl_bin_path()
+    if not curl_bin.is_file():
+        return fail(tr("upd_err_curl_missing", bin=str(curl_bin)))
+
+    print(st.subtle(tr("upd_checking")))
+    try:
+        eff_url = _run_curl(
+            curl_bin, ("-fsSLI", "-o", os.devnull, "-w", "%{url_effective}", UPDATE_LATEST_URL), max_time=20
+        ).decode("utf-8", errors="replace").strip()
+    except Exception as exc:
+        return fail(tr("upd_err_network", err=str(exc)))
+
+    m_tag = RELEASE_TAG_URL_RE.search(eff_url)
+    if not m_tag:
+        return fail(tr("upd_err_tag", url=eff_url or "(empty)"))
+    latest_ver = m_tag.group(1)
+
+    if _parse_semver(latest_ver) <= _parse_semver(__version__):
+        print(f"{st.green('✓')} {tr('upd_up_to_date', cur=__version__, latest=latest_ver)}")
+        return 0
+
+    if not os.access(target.parent, os.W_OK):
+        return fail(tr("upd_err_perm", path=str(target)))
+
+    print(st.subtle(tr("upd_downloading", latest=latest_ver, cur=__version__)))
+    tag = f"v{latest_ver}"
+    sums_url = f"{UPDATE_DOWNLOAD_BASE}/{tag}/SHA256SUMS.txt"
+    script_url = f"{UPDATE_DOWNLOAD_BASE}/{tag}/t3-session-cleaner"
+    try:
+        sums_raw = _run_curl(
+            curl_bin, ("-fsSL", "--max-filesize", "65536", sums_url), max_time=30
+        ).decode("utf-8", errors="strict")
+        script_bytes = _run_curl(
+            curl_bin, ("-fsSL", "--max-filesize", str(UPDATE_MAX_BYTES), script_url), max_time=60
+        )
+    except Exception as exc:
+        return fail(tr("upd_err_network", err=str(exc)))
+
+    if not script_bytes or len(script_bytes) > UPDATE_MAX_BYTES:
+        return fail(tr("upd_err_verify", reason=f"unexpected size {len(script_bytes)} bytes"))
+
+    expected_sha = _parse_sha256sums(sums_raw)
+    if not expected_sha:
+        return fail(tr("upd_err_sums"))
+    actual_sha = hashlib.sha256(script_bytes).hexdigest()
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        return fail(tr("upd_err_sha", exp=expected_sha[:16], got=actual_sha[:16]))
+
+    try:
+        script_text = script_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return fail(tr("upd_err_verify", reason="non-UTF-8 content"))
+    if not script_text.startswith("#!/usr/bin/env python3\n"):
+        return fail(tr("upd_err_verify", reason="missing python3 shebang"))
+    m_ver = SCRIPT_VERSION_RE.search(script_text)
+    if not m_ver or m_ver.group(1) != latest_ver:
+        found_v = m_ver.group(1) if m_ver else "none"
+        return fail(tr("upd_err_verify", reason=f"version mismatch (expected {latest_ver}, found {found_v})"))
+    try:
+        compile(script_text, "t3-session-cleaner", "exec")
+    except SyntaxError as exc:
+        return fail(tr("upd_err_verify", reason=f"syntax error: {exc.msg}"))
+
+    try:
+        _write_bytes_atomic(target, script_bytes, min_mode=0o755)
+    except OSError as exc:
+        return fail(tr("upd_err_network", err=str(exc)))
+
+    print(f"{st.green('✓')} {tr('upd_done', latest=latest_ver, path=str(target))}")
+    return 0
+
+
 # ------------------------- Entrypoint -------------------------
 
 
@@ -3282,6 +3440,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         epilog="Exit codes: 0 = success, 1 = runtime error, 2 = fail-closed schema/safety check refused.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--update", action="store_true", help="Check GitHub Releases and update this script in place (verifies SHA-256).")
     parser.add_argument("-i", "--interactive", action="store_true", help="Open interactive TUI (default in a TTY without --apply / -n).")
     parser.add_argument("-n", "--dry-run", action="store_true", help="Print a static read-only report without opening the TUI or changing files.")
     parser.add_argument("--apply", action="store_true", help="Execute cleanup directly from the CLI (prompts unless -y is set).")
@@ -3296,11 +3455,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all active protected sessions.")
     args = parser.parse_args(argv)
+    if args.update and (args.dry_run or args.apply or args.interactive):
+        parser.error("--update cannot be combined with -n/--dry-run, --apply, or -i/--interactive.")
     if args.dry_run and (args.apply or args.interactive):
         parser.error("--dry-run (-n) cannot be combined with --apply or --interactive (-i).")
 
     st = make_style(args.no_color)
     tr = Translator(args.lang or load_saved_lang())
+    if args.update:
+        return run_self_update(st, tr)
     t3_home = args.t3_home.expanduser()
 
     try:

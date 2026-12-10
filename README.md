@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/Jerry2003sky/t3-session-cleaner/mai
 chmod +x ~/.local/bin/t3-session-cleaner
 ```
 
-Make sure `~/.local/bin` is in your `$PATH`, then run `t3-session-cleaner`. Re-run the command above to update, or download a pinned release with `SHA256SUMS.txt` from [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases).
+Make sure `~/.local/bin` is in your `$PATH`, then run `t3-session-cleaner`. Run `t3-session-cleaner --update` to upgrade to the latest GitHub Release (verifies `SHA256SUMS.txt`), or download a pinned release from [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases).
 
 ## Usage
 
@@ -67,6 +67,7 @@ t3-session-cleaner -n -v                                     # Preview including
 t3-session-cleaner --apply                                   # Clean deleted sessions older than 24h (to Trash)
 t3-session-cleaner --apply --min-age 0 --include-superseded  # Deep clean via CLI
 t3-session-cleaner --apply --prune-summaries                 # Also prune stale index rows (requires T3 closed)
+t3-session-cleaner --update                                  # Update to the latest GitHub Release (SHA-256 verified)
 t3-session-cleaner --lang en -n                              # Override display language for one run
 ```
 
