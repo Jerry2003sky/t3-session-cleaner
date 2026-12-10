@@ -2642,22 +2642,28 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual((dbl_xdg / "Trash").lstat().st_mode & 0o777, 0o700)
         self.assertEqual((sgl_xdg / "Trash").lstat().st_mode & 0o777, 0o755)
 
-        # Control/ANSI sequences in XDG_DATA_HOME must be stripped and must NOT emit a rewritten chmod command.
-        ansi_xdg = self.root / "xdg_\x1b[31mred"
-        (ansi_xdg / "Trash" / "files").mkdir(parents=True)
-        (ansi_xdg / "Trash" / "info").mkdir(parents=True)
-        (ansi_xdg / "Trash").chmod(0o755)
-        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
-            os.environ, {"XDG_DATA_HOME": str(ansi_xdg), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+        # Control/ANSI/invisible chars in XDG_DATA_HOME must be escaped and must NOT emit a rewritten chmod command.
+        for folder_name, raw_ch, esc_tok in (
+            ("xdg_\x1b[31mred", "\x1b", "\\x1b"),
+            ("xdg_\u202ebidi", "\u202e", "\\u202e"),
+            ("xdg_\u200bzwsp", "\u200b", "\\u200b"),
         ):
-            for lang, kw in (("en", "manually"), ("zh", "手动")):
-                with self.assertRaises(RuntimeError) as ctx_ansi:
-                    mod.trash_profile_bundle(acp, chosen_w, mod.Translator(lang), ts="2026-12-10_120003", multi_profile=False)
-                msg_ansi = str(ctx_ansi.exception)
-                self.assertNotIn("\x1b", msg_ansi)
-                self.assertNotIn("chmod 700", msg_ansi)
-                self.assertIn("0700", msg_ansi)
-                self.assertIn(kw, msg_ansi)
+            unsafe_xdg = self.root / folder_name
+            (unsafe_xdg / "Trash" / "files").mkdir(parents=True)
+            (unsafe_xdg / "Trash" / "info").mkdir(parents=True)
+            (unsafe_xdg / "Trash").chmod(0o755)
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+                os.environ, {"XDG_DATA_HOME": str(unsafe_xdg), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+            ):
+                for lang, kw in (("en", "manually"), ("zh", "手动")):
+                    with self.assertRaises(RuntimeError) as ctx_unsafe:
+                        mod.trash_profile_bundle(acp, chosen_w, mod.Translator(lang), ts="2026-12-10_120003", multi_profile=False)
+                    msg_unsafe = str(ctx_unsafe.exception)
+                    self.assertNotIn(raw_ch, msg_unsafe)
+                    self.assertIn(esc_tok, msg_unsafe)
+                    self.assertNotIn("chmod 700", msg_unsafe)
+                    self.assertIn("0700", msg_unsafe)
+                    self.assertIn(kw, msg_unsafe)
 
         sym_xdg = self.root / "xdg_sym"
         sym_xdg.mkdir()
@@ -3226,42 +3232,75 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertIn(exp_open_sub, ctx_open.exception.reason)
             self.assertEqual(hashlib.sha256(sdb_m.read_bytes()).hexdigest(), sdb_m_hash)
 
-        # (3) ps failing alone (lsof & owner lock clean) still blocks CLI & TUI and reports unverified, not busy.
+        # (3) ps returning non-zero OR failing to start (OSError) still blocks CLI & TUI cleanly without crashing.
         t_ps = self.root / "t_ps_fail"
         acps_ps, _ = make_fixture(t_ps, del_sizes=(), orphan_ids=(u_orphan,), with_owner_lock=True)
         sdb_ps = acps_ps[0] / "conversation_summaries.db"
         sdb_ps_hash = hashlib.sha256(sdb_ps.read_bytes()).hexdigest()
-        ps_bin_dir = self.root / "bad_ps_bin"
-        ps_bin_dir.mkdir()
-        bad_ps = ps_bin_dir / "ps"
-        bad_ps.write_text("#!/bin/sh\necho 'ps failed' >&2\nexit 1\n", encoding="utf-8")
-        bad_ps.chmod(0o755)
 
-        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
-            os.environ, {"PATH": f"{ps_bin_dir}:{os.environ['PATH']}"}, clear=False
-        ), mock.patch.object(
-            mod, "inspect_file_open", return_value=(False, None)
-        ), mock.patch.object(
-            mod, "inspect_open_handles", return_value=(set(), False, None)
-        ):
-            self.assertEqual(mod.is_profile_in_use_by_process(acps_ps[0].parent), (True, "ps failed"))
-            _, reps_ps = mod.build_plan(t_ps, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
-            snap_ps = mod.build_menu_snapshot(reps_ps)
-            self.assertFalse(snap_ps.profiles_in_use)
-            self.assertEqual(snap_ps.profiles_unverified_reason, "ps failed")
-            self.assertTrue(snap_ps.profiles_busy)
-            self.assertEqual(mod.can_prune_summaries_now(reps_ps, snap_ps, [], only_cleaned=False), (False, 1, "unverified"))
+        ps_cases = (
+            ("bad_ps_bin", "#!/bin/sh\necho 'ps failed' >&2\nexit 1\n", "ps failed"),
+            ("broken_ps_bin", "#!/nonexistent-interpreter-for-test\n", None),
+        )
+        for dirname, script_body, exact_err in ps_cases:
+            ps_bin_dir = self.root / dirname
+            ps_bin_dir.mkdir()
+            stub_ps = ps_bin_dir / "ps"
+            stub_ps.write_text(script_body, encoding="utf-8")
+            stub_ps.chmod(0o755)
 
-            for lang, exp_unv, bad_busy in (("zh", "无法确认 T3 是否已退出", "正在使用中"), ("en", "cannot verify T3 is closed", "in use by T3")):
-                out_ps = mod._run_cleanup(
-                    t_ps, reps_ps, [], prune_summaries=True, skip_lsof=False,
-                    st=mod.make_style(True), tr=mod.Translator(lang),
+            with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
+                os.environ, {"PATH": f"{ps_bin_dir}:{os.environ['PATH']}"}, clear=False
+            ), mock.patch.object(
+                mod, "inspect_file_open", return_value=(False, None)
+            ), mock.patch.object(
+                mod, "inspect_open_handles", return_value=(set(), False, None)
+            ):
+                in_use_ps, err_ps = mod.is_profile_in_use_by_process(acps_ps[0].parent)
+                self.assertTrue(in_use_ps)
+                self.assertTrue(err_ps)
+                if exact_err is not None:
+                    self.assertEqual(err_ps, exact_err)
+                _, reps_ps = mod.build_plan(t_ps, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+                snap_ps = mod.build_menu_snapshot(reps_ps)
+                self.assertFalse(snap_ps.profiles_in_use)
+                self.assertTrue(snap_ps.profiles_unverified_reason)
+                self.assertTrue(snap_ps.profiles_busy)
+                self.assertEqual(mod.can_prune_summaries_now(reps_ps, snap_ps, [], only_cleaned=False), (False, 1, "unverified"))
+
+                for lang, exp_unv, bad_busy in (("zh", "无法确认 T3 是否已退出", "正在使用中"), ("en", "cannot verify T3 is closed", "in use by T3")):
+                    out_ps = mod._run_cleanup(
+                        t_ps, reps_ps, [], prune_summaries=True, skip_lsof=False,
+                        st=mod.make_style(True), tr=mod.Translator(lang),
+                    )
+                    joined_ps = "\n".join(out_ps.stdout_lines)
+                    self.assertEqual(out_ps.pruned_rows, 0)
+                    self.assertIn(exp_unv, joined_ps)
+                    self.assertNotIn(bad_busy, joined_ps)
+
+                # Held owner lock with broken/failing ps still reports explicit running without crashing.
+                holder_ps = self._spawn_owner_lock_holder(t_ps / "userdata" / "server-owner.sqlite")
+                try:
+                    _, reps_ps_busy = mod.build_plan(t_ps, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+                    snap_ps_busy = mod.build_menu_snapshot(reps_ps_busy)
+                    self.assertTrue(snap_ps_busy.profiles_in_use)
+                    self.assertEqual(mod.can_prune_summaries_now(reps_ps_busy, snap_ps_busy, [], only_cleaned=False), (False, 1, "busy"))
+                finally:
+                    self._stop_holder(holder_ps)
+
+        if sys.platform == "darwin":
+            broken_dir = self.root / "broken_ps_bin"
+            holder_pty = self._spawn_owner_lock_holder(t_ps / "userdata" / "server-owner.sqlite")
+            try:
+                rc_pty, caps = run_pty(
+                    [str(SCRIPT), "--t3-home", str(t_ps), "--lang", "en", "--no-color", "-i"],
+                    env={**self.env, "PATH": f"{broken_dir}:{self.env['PATH']}"},
+                    steps=[(b"q", None)],
                 )
-                joined_ps = "\n".join(out_ps.stdout_lines)
-                self.assertEqual(out_ps.pruned_rows, 0)
-                self.assertIn(exp_unv, joined_ps)
-                self.assertIn("ps failed", joined_ps)
-                self.assertNotIn(bad_busy, joined_ps)
+                self.assertEqual(rc_pty, 0)
+                self.assertIn("T3 running", "\n".join(strip_ansi(c) for c in caps))
+            finally:
+                self._stop_holder(holder_pty)
         self.assertEqual(hashlib.sha256(sdb_ps.read_bytes()).hexdigest(), sdb_ps_hash)
 
 
