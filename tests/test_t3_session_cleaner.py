@@ -2181,7 +2181,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(r_rest1.returncode, 0, r_rest1.stdout + r_rest1.stderr)
         self.assertIn("Restored 2 missing jetbox_summaries_proto.pb entry(ies).", r_rest1.stdout)
         self.assertIn("Restored 2 missing row(s).", r_rest1.stdout)
-        parsed = mod.parse_jetbox_summaries_pb(jpb)
+        parsed = mod._parse_jetbox_summaries_pb_bytes(jpb.read_bytes())
         self.assertEqual({(fn, k) for fn, k, _ in parsed}, {(1, u_act), (1, u_new), (1, u_orph1), (1, u_orph2), (2, u_act), (2, u_orph1)})
         raw_by_key = {(fn, k): raw for fn, k, raw in parsed}
         self.assertEqual(raw_by_key[(1, u_act)], act_entry)
@@ -2802,7 +2802,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         ids = {row[0] for row in conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
         conn.close()
         self.assertEqual(ids, {u_active, u_orphan})
-        pb_keys = {k for fn, k, _ in mod.parse_jetbox_summaries_pb(jpb) if fn == 1}
+        pb_keys = {k for fn, k, _ in mod._parse_jetbox_summaries_pb_bytes(jpb.read_bytes()) if fn == 1}
         self.assertEqual(pb_keys, {u_active, u_orphan})
 
         r_idem = subprocess.run(
@@ -3413,6 +3413,43 @@ class TestT3SessionCleaner(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(sdb.read_bytes()).hexdigest(), sdb_orig_hash)
                 self.assertEqual(jpb.read_bytes(), jpb_orig)
 
+        # (3) .pb absent before backup but appearing (file or symlink) during backup stops write; absent throughout succeeds.
+        for appear_kind in ("file", "symlink"):
+            t_app = self.root / f"t_pb_appear_{appear_kind}"
+            acps_a, _ = make_fixture(t_app, del_sizes=(), orphan_ids=(u_orphan,))
+            acp_a = acps_a[0]
+            sdb_a = acp_a / "conversation_summaries.db"
+            jpb_a = acp_a / mod.JETBOX_SUMMARIES_FILENAME
+            self.assertFalse(jpb_a.exists())
+            sdb_a_hash = hashlib.sha256(sdb_a.read_bytes()).hexdigest()
+            new_pb_bytes = self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp")
+            real_backup_a = mod.backup_summaries_to_trash
+
+            def backup_then_appear(*a, **kw):
+                bname = real_backup_a(*a, **kw)
+                if appear_kind == "file":
+                    jpb_a.write_bytes(new_pb_bytes)
+                else:
+                    jpb_a.symlink_to(self.root / "dangling_pb_target")
+                return bname
+
+            with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=backup_then_appear):
+                with self.assertRaises(mod.SummariesPruneError) as ctx_app:
+                    mod.prune_summaries_db(acp_a, [u_orphan], skip_lsof=True, tr=mod.Translator("en"))
+            self.assertTrue(ctx_app.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
+            self.assertIn("changed during backup", ctx_app.exception.reason)
+            self.assertEqual(hashlib.sha256(sdb_a.read_bytes()).hexdigest(), sdb_a_hash)
+            if appear_kind == "file":
+                self.assertEqual(jpb_a.read_bytes(), new_pb_bytes)
+            else:
+                self.assertTrue(jpb_a.is_symlink())
+
+        t_no_pb = self.root / "t_no_pb_ok"
+        acps_np, _ = make_fixture(t_no_pb, del_sizes=(), orphan_ids=(u_orphan,))
+        deleted_np, removed_pb_np, bname_np = mod.prune_summaries_db(acps_np[0], [u_orphan], skip_lsof=True)
+        self.assertEqual((deleted_np, removed_pb_np), (1, 0))
+        self.assertTrue(bname_np.startswith("t3-session-cleaner-summaries-backup-"))
+
     def test_managed_dir_symlinks_and_reverify_new_path_blocked(self):
         u_active = "11111111-1111-1111-1111-111111111111"
         u_orphan = "33333333-3333-3333-3333-000000000001"
@@ -3453,6 +3490,29 @@ class TestT3SessionCleaner(unittest.TestCase):
             if target_file is not None:
                 self.assertTrue(target_file.exists())
 
+        # Scan-time symlink on brain/ and annotations/ (internal implicit/ or dangling) also fails closed (exit 2).
+        for sub_name in ("brain", "annotations"):
+            for link_kind in ("implicit", "dangling"):
+                t_sub = self.root / f"t_sym_scan_{sub_name}_{link_kind}"
+                acps_sub, _ = make_fixture(t_sub, del_sizes=(512,), orphan_ids=(u_orphan,))
+                acp_sub = acps_sub[0]
+                sub_dir = acp_sub / sub_name
+                if sub_dir.exists():
+                    shutil.rmtree(sub_dir)
+                if link_kind == "implicit":
+                    tgt = acp_sub / "implicit"
+                    tgt.mkdir(exist_ok=True)
+                else:
+                    tgt = self.root / f"missing_{sub_name}_{link_kind}"
+                sub_dir.symlink_to(tgt)
+                sdb_sub_hash = hashlib.sha256((acp_sub / "conversation_summaries.db").read_bytes()).hexdigest()
+                res_sub = subprocess.run(
+                    [str(SCRIPT), "--t3-home", str(t_sub), "--apply", "-y", "--prune-summaries", "--skip-lsof", "--no-color"],
+                    env=self.env, capture_output=True, text=True,
+                )
+                self.assertEqual(res_sub.returncode, 2, res_sub.stdout + res_sub.stderr)
+                self.assertEqual(hashlib.sha256((acp_sub / "conversation_summaries.db").read_bytes()).hexdigest(), sdb_sub_hash)
+
         # (2) Preview-then-swap (with active session inside target so breaker does not mask symlink check) fails closed (exit 2).
         t_prev = self.root / "t_sym_after_preview"
         acps_p, del_p = make_fixture(t_prev, del_sizes=(512,), orphan_ids=(u_orphan,))
@@ -3471,8 +3531,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(out_p.exit_code, 2)
         self.assertTrue((imp_p / f"{del_p[0]}.db").exists())
 
-        # (3) Pre-manifest swap, post-manifest swap (empty target & same-name target), and mid-move swap never write into implicit/.
-        for swap_mode in ("pre_manifest", "post_manifest_empty", "post_manifest_same", "mid_move"):
+        # (3) Pre-manifest swap, post-manifest swap (empty & same-name), and mid-move swap (empty & same-name) never write into implicit/.
+        for swap_mode in ("pre_manifest", "post_manifest_empty", "post_manifest_same", "mid_move", "mid_move_empty"):
             t_s = self.root / f"t_swap_{swap_mode}"
             acps_s, del_s = make_fixture(t_s, del_sizes=(512, 512), orphan_ids=(u_orphan,))
             acp_s = acps_s[0]
@@ -3529,7 +3589,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                 self.assertTrue((ctx_rb.exception.bundle_dir / "restore.sh").is_file())
                 # First moved session stayed in staging rather than rolling back into implicit/.
                 self.assertEqual(len(list((ctx_rb.exception.bundle_dir / "conversations").glob("*.db"))), 1)
-                self.assertEqual(len(list(imp_s.glob("*.db"))), 2)
+                expected_imp_count = 0 if swap_mode == "mid_move_empty" else 2
+                self.assertEqual(len(list(imp_s.glob("*.db"))), expected_imp_count)
 
         # (4) New sidecar introduced with preserved old mtime after preview is blocked by reverify.
         t_rev = self.root / "t_rev_new_path"
@@ -3779,18 +3840,18 @@ class TestT3SessionCleaner(unittest.TestCase):
         for idx, bad_bytes in enumerate(bad_corpus):
             jpb.write_bytes(bad_bytes)
             with self.assertRaises(mod.ContractError, msg=f"main parser accepted bad corpus #{idx}"):
-                mod.parse_jetbox_summaries_pb(jpb)
+                mod._parse_jetbox_summaries_pb_bytes(jpb.read_bytes())
             r_bad = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
             self.assertNotEqual(r_bad.returncode, 0, f"restore.sh accepted bad corpus #{idx}")
         jpb.write_bytes(good_pb)
 
     def test_display_sanitization_bidi_zwj_paths_and_contract_errors(self):
-        # (1) sanitize_display_text strips bidi overrides/isolates and zero-width spaces while preserving ZWJ emoji.
+        # (1) sanitize_display_text strips bidi overrides/isolates/marks and zero-width spaces while preserving ZWJ emoji.
         zwj_emoji = "👨‍👩‍👧‍👦"
-        raw_title = f"Hi\u202eBad\u2066Iso\u200bZW\ufeff {zwj_emoji}"
+        raw_title = f"Hi\u061c\u202eBad\u2066Iso\u200bZW\ufeff {zwj_emoji}"
         cleaned = mod.sanitize_display_text(raw_title)
         self.assertEqual(cleaned, f"HiBadIsoZW {zwj_emoji}")
-        for ch in ("\u202e", "\u2066", "\u200b", "\ufeff"):
+        for ch in ("\u061c", "\u202e", "\u2066", "\u200b", "\ufeff"):
             self.assertNotIn(ch, cleaned)
         self.assertIn("\u200d", cleaned)
 
@@ -3832,6 +3893,40 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertNotIn("\u202e", details_frame)
         self.assertNotIn("\u2066", details_frame)
         self.assertIn("SafeEvilTitle", strip_ansi(details_frame))
+
+        # (5) Multi-profile backup names escape newline/ANSI/bidi while keeping consecutive spaces in both success and failure outputs.
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        for fail_prune in (False, True):
+            t_mp = self.root / f"t_bak_esc_{'fail' if fail_prune else 'ok'}"
+            acps_mp, _ = make_fixture(t_mp, del_sizes=(), orphan_ids=(u_orphan,), multi_profile=True)
+            prof_root = t_mp / "userdata" / "providers" / "antigravity"
+            ctrl_name = "p\n\x1b[1m\u202e"
+            space_name = "a  b1234"
+            acps_mp[0].parent.rename(prof_root / ctrl_name)
+            acps_mp[1].parent.rename(prof_root / space_name)
+            real_connect = sqlite3.connect
+
+            def maybe_fail_connect(path, *a, **kw):
+                if fail_prune and "mode=rw" in str(path) and "conversation_summaries.db" in str(path):
+                    raise sqlite3.OperationalError("simulated post-backup write fail")
+                return real_connect(path, *a, **kw)
+
+            with mock.patch("sqlite3.connect", side_effect=maybe_fail_connect):
+                out_mp = mod._run_cleanup(
+                    t_mp, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+                )
+            bak_stdout = [line for line in out_mp.stdout_lines if "Pre-prune DB backup" in line]
+            bak_items = [msg for kind, msg in out_mp.display_items if kind == "info" and "Pre-prune DB backup" in msg]
+            self.assertEqual(len(bak_stdout), 2)
+            self.assertEqual(len(bak_items), 2)
+            for line in bak_stdout + bak_items:
+                self.assertNotIn("\n", line)
+                self.assertNotIn("\x1b", line)
+                self.assertNotIn("\u202e", line)
+            self.assertTrue(any("\\n" in line and "\\x1b" in line and "\\u202e" in line for line in bak_stdout))
+            self.assertTrue(any("\\n" in msg and "\\x1b" in msg and "\\u202e" in msg for msg in bak_items))
+            self.assertTrue(any("a  b1234" in line for line in bak_stdout))
+            self.assertTrue(any("a  b1234" in msg for msg in bak_items))
 
     def test_deleted_title_deferred_backfill_and_superseded_subagent_expansion(self):
         # (1) Deferred backfill keeps distinct titles on sibling provider_threads while filling subagent/run_attempt titles.
