@@ -1,7 +1,7 @@
 """Isolated unit and PTY integration tests for t3-session-cleaner.
 
 All tests run inside tempfile.TemporaryDirectory() with isolated XDG_CONFIG_HOME
-and T3_CLEAN_TRASH_BIN — never touching ~/.t3, ~/.config, or macOS Trash.
+and T3_CLEAN_TRASH_BIN — never touching ~/.t3, ~/.config, or system Trash.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import os
 import pty
 import re
 import select
+import shutil
 import signal
 import sqlite3
 import struct
@@ -269,6 +270,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        os.environ.pop("T3CODE_HOME", None)
+        os.environ.pop("T3_CLEAN_PROC_ROOT", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.trash_dir = self.root / "trash"
@@ -764,19 +767,26 @@ class TestT3SessionCleaner(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        # (1) lsof missing -> refused
-        no_lsof_env = {**self.env, "PATH": "/nonexistent_dir_xyz"}
-        r_nolsof = subprocess.run(["/bin/bash", str(restore_sh)], env=no_lsof_env, capture_output=True, text=True)
-        self.assertNotEqual(r_nolsof.returncode, 0)
+        # (1) Missing/failing open-file check -> refused (lsof on macOS, /proc on Linux)
+        if sys.platform == "darwin":
+            no_lsof_env = {**self.env, "PATH": "/nonexistent_dir_xyz"}
+            r_nolsof = subprocess.run(["/bin/bash", str(restore_sh)], env=no_lsof_env, capture_output=True, text=True)
+            self.assertNotEqual(r_nolsof.returncode, 0)
 
-        # (2) lsof returns error (exit 2) -> refused
-        bad_lsof_dir = self.root / "bad_lsof_bin"
-        bad_lsof_dir.mkdir()
-        bad_lsof = bad_lsof_dir / "lsof"
-        bad_lsof.write_text("#!/bin/sh\necho 'permission denied' >&2\nexit 2\n")
-        bad_lsof.chmod(0o755)
-        r_badlsof = subprocess.run(["/bin/bash", str(restore_sh)], env={**self.env, "PATH": f"{bad_lsof_dir}:{os.environ['PATH']}"}, capture_output=True, text=True)
-        self.assertNotEqual(r_badlsof.returncode, 0)
+            bad_lsof_dir = self.root / "bad_lsof_bin"
+            bad_lsof_dir.mkdir()
+            bad_lsof = bad_lsof_dir / "lsof"
+            bad_lsof.write_text("#!/bin/sh\necho 'permission denied' >&2\nexit 2\n")
+            bad_lsof.chmod(0o755)
+            r_badlsof = subprocess.run(["/bin/bash", str(restore_sh)], env={**self.env, "PATH": f"{bad_lsof_dir}:{os.environ['PATH']}"}, capture_output=True, text=True)
+            self.assertNotEqual(r_badlsof.returncode, 0)
+        else:
+            r_noproc = subprocess.run(
+                ["/bin/bash", str(restore_sh)],
+                env={**self.env, "T3_CLEAN_PROC_ROOT": str(self.root / "missing_proc")},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_noproc.returncode, 0)
 
         # (2b) T3 still running (statev2.sqlite open) even though nobody holds the index -> refused
         hold = sqlite3.connect(t / "userdata" / "statev2.sqlite")
@@ -888,15 +898,19 @@ class TestT3SessionCleaner(unittest.TestCase):
             holder.stdout.close()
             holder.stderr.close()
 
-        # Failing lsof must also refuse index prune
-        bad_lsof_dir = self.root / "r07_bad_lsof"
-        bad_lsof_dir.mkdir()
-        bad_lsof = bad_lsof_dir / "lsof"
-        bad_lsof.write_text("#!/bin/sh\necho 'lsof error' >&2\nexit 2\n")
-        bad_lsof.chmod(0o755)
+        # Failing open-file check must also refuse index prune (lsof on macOS, /proc on Linux)
+        if sys.platform == "darwin":
+            bad_lsof_dir = self.root / "r07_bad_lsof"
+            bad_lsof_dir.mkdir()
+            bad_lsof = bad_lsof_dir / "lsof"
+            bad_lsof.write_text("#!/bin/sh\necho 'lsof error' >&2\nexit 2\n")
+            bad_lsof.chmod(0o755)
+            bad_env = {**self.env, "PATH": f"{bad_lsof_dir}:{os.environ['PATH']}"}
+        else:
+            bad_env = {**self.env, "T3_CLEAN_PROC_ROOT": str(self.root / "missing_proc")}
         r_bad = subprocess.run(
             [str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries"],
-            env={**self.env, "PATH": f"{bad_lsof_dir}:{os.environ['PATH']}"},
+            env=bad_env,
             capture_output=True, text=True,
         )
         self.assertEqual(r_bad.returncode, 2)
@@ -1896,15 +1910,28 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("Exited without changing any files.", strip_ansi("".join(caps)))
         self.assertNotIn("Traceback", "".join(caps))
 
-        # Interrupted while scanning (outside the TUI key loop).
-        started = self.root / "lsof_started"
-        slow_lsof = self.root / "slow_bin" / "lsof"
-        slow_lsof.parent.mkdir()
-        slow_lsof.write_text(f"#!/bin/sh\n: > {str(started)!r}\nexec sleep 30\n")
-        slow_lsof.chmod(0o755)
+        # Interrupted outside the TUI key loop (slow lsof on macOS, slow curl --update on Linux).
+        started = self.root / "interrupt_started"
+        slow_dir = self.root / "slow_bin"
+        slow_dir.mkdir()
+        if sys.platform == "darwin":
+            slow_lsof = slow_dir / "lsof"
+            slow_lsof.write_text(f"#!/bin/sh\n: > {str(started)!r}\nexec sleep 30\n")
+            slow_lsof.chmod(0o755)
+            cli_cmd = [sys.executable, str(SCRIPT), "--t3-home", str(t), "-n"]
+            cli_env = {**self.env, "PATH": f"{slow_dir}:{self.env['PATH']}"}
+        else:
+            slow_curl = slow_dir / "curl"
+            slow_curl.write_text(f"#!/bin/sh\n: > {str(started)!r}\nexec sleep 30\n")
+            slow_curl.chmod(0o755)
+            installed_copy = slow_dir / "t3-session-cleaner"
+            installed_copy.write_bytes(SCRIPT.read_bytes())
+            installed_copy.chmod(0o755)
+            cli_cmd = [sys.executable, str(installed_copy), "--update"]
+            cli_env = {**self.env, "T3_CLEAN_CURL_BIN": str(slow_curl)}
         proc = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "--t3-home", str(t), "-n"],
-            env={**self.env, "PATH": f"{slow_lsof.parent}:{self.env['PATH']}"},
+            cli_cmd,
+            env=cli_env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         deadline = time.time() + 10
@@ -2332,6 +2359,258 @@ class TestT3SessionCleaner(unittest.TestCase):
         for conflict in ("-n", "--apply", "-i"):
             r_c = subprocess.run([str(installed), "--update", conflict], env=self.env, capture_output=True, text=True)
             self.assertEqual(r_c.returncode, 2)
+
+    def _make_fake_proc(self, name: str) -> Path:
+        proc = self.root / name
+        (proc / "self" / "fd").mkdir(parents=True)
+        return proc
+
+    def test_linux_proc_inspection_handles_files_deleted_suffix_and_fail_closed(self):
+        t = self.root / "t_linux_proc"
+        acps, _ = make_fixture(t, del_sizes=(512,))
+        acp = acps[0]
+        state_db = t / "userdata" / "statev2.sqlite"
+        u_open = "22222222-2222-2222-2222-000000000001"
+        u_del_fd = "22222222-2222-2222-2222-000000000099"
+        conv_db = acp / "conversations" / f"{u_open}.db"
+        jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
+        jpb.write_bytes(b"")
+
+        fake_proc = self._make_fake_proc("fake_proc_ok")
+        other_pid = str(os.getpid() + 50000)
+        other_fd = fake_proc / other_pid / "fd"
+        other_fd.mkdir(parents=True)
+        (other_fd / "3").symlink_to(conv_db.resolve())
+        (other_fd / "4").symlink_to(f"{(acp / 'brain' / u_del_fd / 'notes.md').resolve()} (deleted)")
+        (other_fd / "5").symlink_to(jpb.resolve())
+        (other_fd / "6").symlink_to(state_db.resolve())
+        (fake_proc / other_pid / "cmdline").write_bytes(b"agy\x00--profile\x00" + str(acp.parent.resolve()).encode() + b"\x00")
+
+        # Self PID entries must be ignored even if pointing at targets.
+        my_fd = fake_proc / str(os.getpid()) / "fd"
+        my_fd.mkdir(parents=True)
+        (my_fd / "3").symlink_to(state_db.resolve())
+        (fake_proc / str(os.getpid()) / "cmdline").write_bytes(str(acp.parent.resolve()).encode())
+
+        open_uuids, summaries_open, err = mod._linux_inspect_open_handles(acp, fake_proc)
+        self.assertIsNone(err)
+        self.assertTrue(summaries_open)
+        self.assertEqual(open_uuids, {u_open, u_del_fd})
+
+        is_open, f_err = mod._linux_inspect_file_open(state_db, fake_proc)
+        self.assertIsNone(f_err)
+        self.assertTrue(is_open)
+        self.assertTrue(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc))
+
+        # Removing other PID's handles clears busy state while self PID still exists.
+        shutil.rmtree(fake_proc / other_pid)
+        open_uuids2, summaries_open2, err2 = mod._linux_inspect_open_handles(acp, fake_proc)
+        self.assertIsNone(err2)
+        self.assertFalse(summaries_open2)
+        self.assertEqual(open_uuids2, set())
+        self.assertEqual(mod._linux_inspect_file_open(state_db, fake_proc), (False, None))
+        self.assertEqual(mod._linux_inspect_file_open(t / "userdata" / "missing.sqlite", fake_proc), (False, None))
+        self.assertFalse(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc))
+
+        # Missing /proc fails closed across all three probes.
+        missing_proc = self.root / "no_such_proc"
+        _, s_open_m, err_m = mod._linux_inspect_open_handles(acp, missing_proc)
+        self.assertTrue(s_open_m)
+        self.assertIsNotNone(err_m)
+        is_open_m, f_err_m = mod._linux_inspect_file_open(state_db, missing_proc)
+        self.assertTrue(is_open_m)
+        self.assertIsNotNone(f_err_m)
+        self.assertTrue(mod._linux_is_profile_in_use_by_process(acp.parent, missing_proc))
+
+    def test_linux_freedesktop_trash_atomic_spec_collision_and_gio_fallback(self):
+        t = self.root / "t_linux_trash"
+        acps, _ = make_fixture(t, del_sizes=(512,))
+        acp = acps[0]
+        xdg_data = self.root / "xdg_data"
+        _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen = [s for s in reps[0].sessions if s.selected]
+        self.assertEqual(len(chosen), 1)
+
+        # (1) Normal same-filesystem FreeDesktop Trash move + collision avoidance.
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+        ):
+            trash_files = xdg_data / "Trash" / "files"
+            trash_info = xdg_data / "Trash" / "info"
+            trash_files.mkdir(parents=True)
+            trash_info.mkdir(parents=True)
+            ts = "2026-12-10_120000"
+            base_name = f"t3-session-cleaner-{ts}"
+            # Pre-occupy base name in info/ and -1 in files/ to exercise collision loop.
+            (trash_info / f"{base_name}.trashinfo").write_text("[Trash Info]\nPath=/existing\n", encoding="utf-8")
+            (trash_files / f"{base_name}-1").mkdir()
+
+            bname = mod.trash_profile_bundle(acp, chosen, mod.Translator("en"), ts=ts, multi_profile=False)
+            self.assertEqual(bname, f"{base_name}-2")
+            trashed = trash_files / bname
+            self.assertTrue((trashed / "manifest.json").is_file())
+            self.assertTrue((trashed / "restore.sh").is_file())
+            info_txt = (trash_info / f"{bname}.trashinfo").read_text(encoding="utf-8")
+            self.assertTrue(info_txt.startswith("[Trash Info]\nPath="))
+            self.assertIn("\nDeletionDate=", info_txt)
+            self.assertFalse((trash_info / f"{base_name}-1.trashinfo").exists())
+
+            # restore.sh brings the trashed session back cleanly.
+            r_rest = subprocess.run(["bash", str(trashed / "restore.sh")], capture_output=True, text=True)
+            self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
+            self.assertTrue((acp / "conversations" / f"{chosen[0].uuid}.db").exists())
+
+        # (2) Cross-device fallback to gio trash when same-fs FreeDesktop Trash is unavailable.
+        gio_dir = self.root / "gio_bin"
+        gio_dir.mkdir()
+        gio_dst = self.root / "gio_trash"
+        gio_dst.mkdir()
+        gio_stub = gio_dir / "gio"
+        gio_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import shutil, sys\n"
+            "from pathlib import Path\n"
+            "assert sys.argv[1:3] == ['trash', '--'], sys.argv\n"
+            "src = Path(sys.argv[3])\n"
+            f"shutil.move(str(src), str(Path({str(gio_dst)!r}) / src.name))\n",
+            encoding="utf-8",
+        )
+        gio_stub.chmod(0o755)
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
+            mod, "_prepare_freedesktop_trash_target", return_value=None
+        ), mock.patch.dict(
+            os.environ, {"T3_CLEAN_TRASH_BIN": "", "PATH": f"{gio_dir}:{os.environ['PATH']}"}, clear=False
+        ):
+            _, reps2 = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+            chosen2 = [s for s in reps2[0].sessions if s.selected]
+            bname2 = mod.trash_profile_bundle(acp, chosen2, mod.Translator("en"), ts="2026-12-10_120001", multi_profile=False)
+            self.assertTrue((gio_dst / bname2 / "restore.sh").is_file())
+            r_rest2 = subprocess.run(["bash", str(gio_dst / bname2 / "restore.sh")], capture_output=True, text=True)
+            self.assertEqual(r_rest2.returncode, 0, r_rest2.stdout + r_rest2.stderr)
+
+        # (3) Neither same-fs Trash nor gio -> fail closed before moving originals.
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
+            mod, "_prepare_freedesktop_trash_target", return_value=None
+        ), mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.dict(
+            os.environ, {"T3_CLEAN_TRASH_BIN": ""}, clear=False
+        ):
+            _, reps3 = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+            chosen3 = [s for s in reps3[0].sessions if s.selected]
+            with self.assertRaises(RuntimeError):
+                mod.trash_profile_bundle(acp, chosen3, mod.Translator("en"), ts="2026-12-10_120002", multi_profile=False)
+            self.assertTrue((acp / "conversations" / f"{chosen3[0].uuid}.db").exists())
+
+    def test_linux_summaries_restore_uses_proc_and_python_sqlite(self):
+        t = self.root / "t_linux_restore"
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orphan,))
+        acp = acps[0]
+        sdb = acp / "conversation_summaries.db"
+        jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
+        jpb.write_bytes(
+            self._pb_summary_entry(u_active, b"act")
+            + self._pb_modtime_entry(u_active, 100)
+            + self._pb_summary_entry(u_orphan, b"orp")
+            + self._pb_modtime_entry(u_orphan, 50)
+        )
+        xdg_data = self.root / "xdg_data_restore"
+
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+        ):
+            deleted, removed_pb, backup_name = mod.prune_summaries_db(acp, [u_orphan])
+        self.assertEqual((deleted, removed_pb), (1, 1))
+        restore_sh = xdg_data / "Trash" / "files" / backup_name / "restore.sh"
+        script_body = restore_sh.read_text(encoding="utf-8")
+        self.assertNotIn("/usr/bin/sqlite3", script_body)
+        self.assertNotIn("lsof ", script_body)
+
+        # (1) Unavailable /proc refuses restore.
+        r_noproc = subprocess.run(
+            ["bash", str(restore_sh)],
+            env={**self.env, "T3_CLEAN_PROC_ROOT": str(self.root / "missing_proc_r")},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_noproc.returncode, 0)
+        self.assertIn("may still be running", r_noproc.stderr)
+
+        # (2) Another PID holding statev2.sqlite in fake /proc refuses restore.
+        fake_proc = self._make_fake_proc("fake_proc_restore")
+        holder_pid = str(os.getpid() + 50001)
+        (fake_proc / holder_pid / "fd").mkdir(parents=True)
+        (fake_proc / holder_pid / "fd" / "3").symlink_to((t / "userdata" / "statev2.sqlite").resolve())
+        r_busy = subprocess.run(
+            ["bash", str(restore_sh)],
+            env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_busy.returncode, 0)
+        self.assertIn("may still be running", r_busy.stderr)
+
+        # (3) Free fake /proc restores both SQLite row and jetbox .pb entry, idempotently.
+        shutil.rmtree(fake_proc / holder_pid)
+        r_ok = subprocess.run(
+            ["bash", str(restore_sh)],
+            env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("Restored 1 missing row(s).", r_ok.stdout)
+        self.assertIn("Restored 1 missing jetbox_summaries_proto.pb entry(ies).", r_ok.stdout)
+        conn = sqlite3.connect(sdb)
+        ids = {row[0] for row in conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+        conn.close()
+        self.assertEqual(ids, {u_active, u_orphan})
+        pb_keys = {k for fn, k, _ in mod.parse_jetbox_summaries_pb(jpb) if fn == 1}
+        self.assertEqual(pb_keys, {u_active, u_orphan})
+
+        r_idem = subprocess.run(
+            ["bash", str(restore_sh)],
+            env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_idem.returncode, 0, r_idem.stdout + r_idem.stderr)
+        self.assertIn("Restored 0 missing row(s).", r_idem.stdout)
+
+    def test_platform_fail_closed_t3code_home_env_and_linux_curl_resolution(self):
+        # Unsupported platform fails closed with exit code 2.
+        with mock.patch.object(sys, "platform", "win32"):
+            with self.assertRaises(mod.ContractError):
+                mod.platform_family()
+            rc = mod.main(["-n", "--skip-lsof"])
+            self.assertEqual(rc, 2)
+
+        # T3CODE_HOME sets default --t3-home when flag is omitted; --t3-home still overrides it.
+        t_env = self.root / "t_env_home"
+        t_cli = self.root / "t_cli_home"
+        make_fixture(t_env, del_sizes=(512,))
+        make_fixture(t_cli, del_sizes=())
+        res_env = subprocess.run(
+            [str(SCRIPT), "-n", "--skip-lsof", "--no-color"],
+            env={**self.env, "T3CODE_HOME": str(t_env)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res_env.returncode, 0, res_env.stdout + res_env.stderr)
+        self.assertIn("Deleted 1", res_env.stdout)
+        res_override = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t_cli), "-n", "--skip-lsof", "--no-color"],
+            env={**self.env, "T3CODE_HOME": str(t_env)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res_override.returncode, 0, res_override.stdout + res_override.stderr)
+        self.assertNotIn("Deleted 1", res_override.stdout)
+
+        # Linux curl_bin_path falls back to PATH when /usr/bin/curl is absent.
+        custom_curl = self.root / "nix_curl"
+        custom_curl.write_text("#!/bin/sh\n", encoding="utf-8")
+        custom_curl.chmod(0o755)
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"T3_CLEAN_CURL_BIN": ""}, clear=False
+        ), mock.patch.object(Path, "is_file", return_value=False), mock.patch.object(
+            mod.shutil, "which", return_value=str(custom_curl)
+        ):
+            self.assertEqual(mod.curl_bin_path(), custom_curl)
 
 
 if __name__ == "__main__":

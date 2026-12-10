@@ -105,6 +105,11 @@ class TestRepoContracts(unittest.TestCase):
             self.script_text,
             "t3-session-cleaner must keep future annotations for system Python 3.9 compatibility",
         )
+        self.assertNotIn(
+            "/usr/bin/sqlite3",
+            self.script_text,
+            "t3-session-cleaner must use Python's stdlib sqlite3 instead of hardcoding /usr/bin/sqlite3",
+        )
 
     def test_messages_i18n_keys_and_placeholders_match(self) -> None:
         messages = self.mod.MESSAGES

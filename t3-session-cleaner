@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Safely preview, interactively select, and clean orphaned Antigravity sessions
-left behind by T3 Code on macOS.
+left behind by T3 Code on macOS and Linux.
 
 Design invariants (fail-closed):
   1. Never clean if a newer T3 state DB (e.g. statev3.sqlite) exists or expected
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import hashlib
 import hmac
 import json
@@ -244,13 +245,13 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_removed": "文件已不存在",
         "rev_active": "已重新变为活跃会话",
         "rev_cat_changed": "类别已变化 ({old} → {new})",
-        "rev_locked": "正被进程占用 (lsof)",
+        "rev_locked": "正被进程占用",
         "rev_modified": "预览后有新写入",
         "rev_cooldown": "已进入冷静期",
         "no_profiles": "未在 ~/.t3/userdata/providers/antigravity/ 下发现任何 Antigravity 数据目录。",
         "no_work": "没有可执行的清理项。",
         "confirm_nontty": "ERROR: 非交互终端下执行 --apply 必须显式传入 -y / --yes。",
-        "confirm_trash_prompt": "  确认打包移入 macOS 废纸篓？[y/N]：",
+        "confirm_trash_prompt": "  确认打包移入废纸篓？[y/N]：",
         "cancelled": "已取消，未改动任何文件。",
         "upd_checking": "正在检查 GitHub 最新版本…",
         "upd_up_to_date": "当前已是最新版本：v{cur}（最新 Release：v{latest}）。",
@@ -407,7 +408,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "done_trash": "Done: moved {n} session(s) to Trash, freed {sz}.",
         "trashed_bundle": "Moved bundle to Trash: {name} (includes manifest.json & restore.sh)",
         "trash_partial_rollback": "Profile {p} trash failed with incomplete rollback; originals kept at: {path} (unrolled: {files})",
-        "trash_uncertain": "Profile {p} trash returned an error and file(s) are no longer at source or staging; check macOS Trash for {name}: {err}",
+        "trash_uncertain": "Profile {p} trash returned an error and file(s) are no longer at source or staging; check Trash for {name}: {err}",
         "trash_profile_failed": "Profile {p} trash failed (this profile rolled back): {err}",
         "pruned_rows": "Removed {n} stale entry(ies) from conversation_summaries.db.",
         "pruned_rows_with_proto": "Removed {n} stale entry(ies) from conversation_summaries.db (and {p} cached entry(ies) from jetbox_summaries_proto.pb).",
@@ -419,13 +420,13 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_removed": "already removed",
         "rev_active": "became active",
         "rev_cat_changed": "category changed ({old} -> {new})",
-        "rev_locked": "open by process (lsof)",
+        "rev_locked": "open by process",
         "rev_modified": "modified after preview",
         "rev_cooldown": "entered cooldown",
         "no_profiles": "No Antigravity profiles found under ~/.t3/userdata/providers/antigravity/.",
         "no_work": "Nothing to clean.",
         "confirm_nontty": "ERROR: non-interactive --apply requires -y / --yes.",
-        "confirm_trash_prompt": "  Move bundled folder to macOS Trash? [y/N]: ",
+        "confirm_trash_prompt": "  Move bundled folder to Trash? [y/N]: ",
         "cancelled": "Cancelled. No files changed.",
         "upd_checking": "Checking latest GitHub release...",
         "upd_up_to_date": "Already up to date: v{cur} (latest release: v{latest}).",
@@ -1268,7 +1269,53 @@ def measure_paths(paths: List[Path]) -> Tuple[int, float]:
     return total_size, latest_mtime
 
 
-def inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optional[str]]:
+# ------------------------- Platform Adapters (macOS / Linux) -------------------------
+
+_PROC_ROOT = Path("/proc")
+
+
+def platform_family() -> str:
+    """Return 'darwin' or 'linux'; fail closed on unsupported operating systems."""
+    plat = sys.platform.lower()
+    if plat == "darwin":
+        return "darwin"
+    if plat.startswith("linux"):
+        return "linux"
+    raise ContractError(f"Unsupported platform {sys.platform!r}; only macOS and Linux are supported.")
+
+
+def default_t3_home() -> Path:
+    """Resolve default T3 home matching upstream T3 Code ($T3CODE_HOME or ~/.t3)."""
+    env_home = os.environ.get("T3CODE_HOME", "").strip()
+    return Path(env_home).expanduser() if env_home else (Path.home() / ".t3")
+
+
+def _proc_root() -> Path:
+    env_proc = os.environ.get("T3_CLEAN_PROC_ROOT", "").strip()
+    return Path(env_proc) if env_proc else _PROC_ROOT
+
+
+def _verify_proc_readable(proc_root: Path) -> Optional[str]:
+    """Fail-closed probe confirming /proc fd inspection works for the current process."""
+    if not proc_root.is_dir():
+        return f"procfs not available at {proc_root}"
+    self_fd = proc_root / "self" / "fd"
+    if not self_fd.is_dir():
+        self_fd = proc_root / str(os.getpid()) / "fd"
+    if not self_fd.is_dir():
+        return f"procfs fd directory unavailable under {proc_root}"
+    try:
+        os.listdir(self_fd)
+    except OSError as exc:
+        return f"cannot read {self_fd}: {exc}"
+    return None
+
+
+def _strip_proc_deleted(target: str) -> str:
+    return target[:-10] if target.endswith(" (deleted)") else target
+
+
+def _darwin_inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optional[str]]:
     lsof_bin = shutil.which("lsof")
     if not lsof_bin:
         return set(), True, "lsof not found in PATH"
@@ -1288,8 +1335,52 @@ def inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optional[str]]:
     return open_uuids, summaries_open, None
 
 
-def inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
-    """Check whether any OTHER process currently holds `path` open via lsof."""
+def _linux_inspect_open_handles(acp_dir: Path, proc_root: Optional[Path] = None) -> Tuple[Set[str], bool, Optional[str]]:
+    root = proc_root if proc_root is not None else _proc_root()
+    err = _verify_proc_readable(root)
+    if err:
+        return set(), True, err
+    acp_resolved = str(acp_dir.resolve()).rstrip("/")
+    prefix = acp_resolved + "/"
+    my_pid = str(os.getpid())
+    open_uuids: Set[str] = set()
+    summaries_open = False
+    try:
+        entries = list(os.scandir(root))
+    except OSError as exc:
+        return set(), True, f"cannot scan {root}: {exc}"
+    for entry in entries:
+        if not entry.name.isdigit() or entry.name == my_pid:
+            continue
+        fd_dir = os.path.join(entry.path, "fd")
+        try:
+            fd_entries = os.scandir(fd_dir)
+        except OSError:
+            continue
+        with fd_entries:
+            for fd_entry in fd_entries:
+                try:
+                    target = _strip_proc_deleted(os.readlink(fd_entry.path))
+                except OSError:
+                    continue
+                if not target.startswith(prefix):
+                    continue
+                rel = target[len(prefix):]
+                if "conversation_summaries.db" in rel or JETBOX_SUMMARIES_FILENAME in rel:
+                    summaries_open = True
+                if rel.startswith(("conversations/", "brain/", "annotations/")):
+                    open_uuids.update(UUID_RE.findall(rel))
+    return open_uuids, summaries_open, None
+
+
+def inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optional[str]]:
+    """Inspect open handles under `acp_dir` (lsof on macOS, /proc on Linux)."""
+    if platform_family() == "linux":
+        return _linux_inspect_open_handles(acp_dir)
+    return _darwin_inspect_open_handles(acp_dir)
+
+
+def _darwin_inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
     lsof_bin = shutil.which("lsof")
     if not lsof_bin:
         return True, "lsof not found in PATH"
@@ -1305,7 +1396,57 @@ def inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
     return False, None
 
 
-def is_profile_in_use_by_process(profile_dir: Path) -> bool:
+def _linux_inspect_file_open(path: Path, proc_root: Optional[Path] = None) -> Tuple[bool, Optional[str]]:
+    root = proc_root if proc_root is not None else _proc_root()
+    err = _verify_proc_readable(root)
+    if err:
+        return True, err
+    try:
+        target_st = os.stat(path)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return True, str(exc)
+    target_key = (target_st.st_dev, target_st.st_ino)
+    target_real = str(path.resolve())
+    my_pid = str(os.getpid())
+    try:
+        entries = list(os.scandir(root))
+    except OSError as exc:
+        return True, f"cannot scan {root}: {exc}"
+    for entry in entries:
+        if not entry.name.isdigit() or entry.name == my_pid:
+            continue
+        fd_dir = os.path.join(entry.path, "fd")
+        try:
+            fd_entries = os.scandir(fd_dir)
+        except OSError:
+            continue
+        with fd_entries:
+            for fd_entry in fd_entries:
+                try:
+                    st = os.stat(fd_entry.path)
+                    if (st.st_dev, st.st_ino) == target_key:
+                        return True, None
+                    continue
+                except OSError:
+                    pass
+                try:
+                    if _strip_proc_deleted(os.readlink(fd_entry.path)) == target_real:
+                        return True, None
+                except OSError:
+                    continue
+    return False, None
+
+
+def inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
+    """Check whether any OTHER process currently holds `path` open."""
+    if platform_family() == "linux":
+        return _linux_inspect_file_open(path)
+    return _darwin_inspect_file_open(path)
+
+
+def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> bool:
     ps_bin = shutil.which("ps")
     if not ps_bin:
         return True
@@ -1329,12 +1470,223 @@ def is_profile_in_use_by_process(profile_dir: Path) -> bool:
     return False
 
 
-# ------------------------- macOS Trash, Summaries Guard & Backup -------------------------
+def _linux_is_profile_in_use_by_process(profile_dir: Path, proc_root: Optional[Path] = None) -> bool:
+    root = proc_root if proc_root is not None else _proc_root()
+    if _verify_proc_readable(root) is not None:
+        return True
+    needle = str(profile_dir.resolve()).encode("utf-8", errors="surrogateescape")
+    my_pid = str(os.getpid())
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return True
+    for entry in entries:
+        if not entry.name.isdigit() or entry.name == my_pid:
+            continue
+        try:
+            raw = Path(entry.path, "cmdline").read_bytes()
+        except OSError:
+            continue
+        if needle in raw:
+            return True
+    return False
+
+
+def is_profile_in_use_by_process(profile_dir: Path) -> bool:
+    """Return True if another process command line references `profile_dir` (fail-closed)."""
+    if platform_family() == "linux":
+        return _linux_is_profile_in_use_by_process(profile_dir)
+    return _darwin_is_profile_in_use_by_process(profile_dir)
+
+
+def trash_bin_override() -> Optional[Path]:
+    raw = os.environ.get("T3_CLEAN_TRASH_BIN", "").strip()
+    return Path(raw) if raw else None
 
 
 def trash_bin_path() -> Path:
     """Use Apple's built-in /usr/bin/trash directly to avoid Homebrew/npm trash flag conflicts."""
-    return Path(os.environ.get("T3_CLEAN_TRASH_BIN", "/usr/bin/trash"))
+    return trash_bin_override() or Path("/usr/bin/trash")
+
+
+def _linux_home_trash_dir() -> Path:
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data) if (xdg_data and os.path.isabs(xdg_data)) else (Path.home() / ".local" / "share")
+    return base / "Trash"
+
+
+def _existing_ancestor(path: Path) -> Path:
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return cur
+
+
+def _find_mount_point(path: Path) -> Path:
+    cur = path.resolve()
+    dev = cur.stat().st_dev
+    while cur.parent != cur:
+        try:
+            if cur.parent.stat().st_dev != dev:
+                break
+        except OSError:
+            break
+        cur = cur.parent
+    return cur
+
+
+def _ensure_trash_subdirs(trash_dir: Path, expected_dev: int) -> bool:
+    if trash_dir.is_symlink():
+        return False
+    try:
+        trash_dir.mkdir(parents=True, exist_ok=True)
+        for sub in ("files", "info"):
+            sub_dir = trash_dir / sub
+            if sub_dir.is_symlink():
+                return False
+            sub_dir.mkdir(mode=0o700, exist_ok=True)
+            if sub_dir.is_symlink() or not sub_dir.is_dir():
+                return False
+            if sub_dir.stat().st_dev != expected_dev or not os.access(sub_dir, os.W_OK | os.X_OK):
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def _prepare_freedesktop_trash_target(path_on_fs: Path) -> Optional[Tuple[Path, Optional[Path]]]:
+    """Locate a writable same-filesystem FreeDesktop Trash dir, returning (trash_dir, topdir_or_none)."""
+    try:
+        src_dev = path_on_fs.resolve().stat().st_dev
+    except OSError:
+        return None
+    home_trash = _linux_home_trash_dir()
+    try:
+        home_dev = _existing_ancestor(home_trash).stat().st_dev
+    except OSError:
+        home_dev = -1
+    if home_dev == src_dev and _ensure_trash_subdirs(home_trash, src_dev):
+        return home_trash, None
+
+    topdir = _find_mount_point(path_on_fs)
+    top_trash = topdir / f".Trash-{os.getuid()}"
+    if _ensure_trash_subdirs(top_trash, src_dev):
+        return top_trash, topdir
+    return None
+
+
+def _write_freedesktop_trash(bundle_dir: Path, trash_dir: Path, topdir: Optional[Path]) -> str:
+    """Move `bundle_dir` into FreeDesktop Trash using O_EXCL .trashinfo reservation and atomic rename."""
+    files_dir = trash_dir / "files"
+    info_dir = trash_dir / "info"
+    orig_resolved = bundle_dir.resolve()
+    path_str = str(orig_resolved) if topdir is None else orig_resolved.relative_to(topdir.resolve()).as_posix()
+    encoded_path = urllib.parse.quote(path_str, safe="/")
+    del_date = dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    info_payload = f"[Trash Info]\nPath={encoded_path}\nDeletionDate={del_date}\n".encode("utf-8")
+
+    for counter in range(10000):
+        cand = bundle_dir.name if counter == 0 else f"{bundle_dir.name}-{counter}"
+        info_path = info_dir / f"{cand}.trashinfo"
+        dst_path = files_dir / cand
+        try:
+            fd = os.open(str(info_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        if dst_path.exists() or dst_path.is_symlink():
+            os.close(fd)
+            try:
+                info_path.unlink()
+            except OSError:
+                pass
+            continue
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(info_payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.rename(bundle_dir, dst_path)
+            return cand
+        except OSError:
+            try:
+                info_path.unlink()
+            except OSError:
+                pass
+            raise
+    raise RuntimeError(f"Unable to allocate unique FreeDesktop Trash name for {bundle_dir.name}")
+
+
+def _linux_send_to_trash(bundle_dir: Path, label: str) -> str:
+    target = _prepare_freedesktop_trash_target(bundle_dir)
+    if target is not None:
+        trash_dir, topdir = target
+        try:
+            return _write_freedesktop_trash(bundle_dir, trash_dir, topdir)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise RuntimeError(f"{label} failed: {exc}") from exc
+
+    gio_bin = shutil.which("gio")
+    if gio_bin:
+        res = subprocess.run([gio_bin, "trash", "--", str(bundle_dir)], capture_output=True, text=True, check=False)
+        if res.returncode == 0 and not bundle_dir.exists():
+            return bundle_dir.name
+        detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        raise RuntimeError(f"{label} failed (gio trash): {detail}")
+
+    raise RuntimeError(
+        f"{label} failed: no writable same-filesystem FreeDesktop Trash directory found and 'gio' is unavailable."
+    )
+
+
+def ensure_trash_available(acp_dir: Path, *, for_backup: bool = False) -> None:
+    """Verify Trash mechanism is ready before mutating any session or index files."""
+    override = trash_bin_override()
+    if override is not None:
+        if not override.is_file():
+            suffix = "; refusing to mutate conversation_summaries.db without backup." if for_backup else "."
+            raise RuntimeError(f"Trash binary {override} not found{suffix}")
+        return
+    if platform_family() == "darwin":
+        trash_bin = trash_bin_path()
+        if not trash_bin.is_file():
+            suffix = "; refusing to mutate conversation_summaries.db without backup." if for_backup else "."
+            raise RuntimeError(f"macOS {trash_bin} (macOS 15+) not found{suffix}")
+        return
+    if _prepare_freedesktop_trash_target(acp_dir.parent) is None and not shutil.which("gio"):
+        suffix = "; refusing to mutate conversation_summaries.db without backup." if for_backup else "."
+        raise RuntimeError(
+            f"No writable same-filesystem FreeDesktop Trash directory found and 'gio' is unavailable{suffix}"
+        )
+
+
+def send_bundle_to_trash(bundle_dir: Path, label: str = "trash") -> str:
+    """Move a staged bundle into Trash and return its final Trash folder name."""
+    override = trash_bin_override()
+    if override is not None or platform_family() == "darwin":
+        trash_bin = override or trash_bin_path()
+        res = subprocess.run([str(trash_bin), "--stopOnError", str(bundle_dir)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+            raise RuntimeError(f"{label} failed: {detail}")
+        return bundle_dir.name
+    return _linux_send_to_trash(bundle_dir, label)
+
+
+def curl_bin_path() -> Path:
+    override = os.environ.get("T3_CLEAN_CURL_BIN", "").strip()
+    if override:
+        return Path(override)
+    if platform_family() == "darwin":
+        return Path("/usr/bin/curl")
+    default_curl = Path("/usr/bin/curl")
+    if default_curl.is_file():
+        return default_curl
+    found = shutil.which("curl")
+    return Path(found) if found else default_curl
+
+
+# ------------------------- Trash Bundles, Summaries Guard & Backup -------------------------
 
 
 def create_staging_bundle(acp_dir: Path, bundle_name: str) -> Tuple[Path, Path]:
@@ -1347,13 +1699,6 @@ def create_staging_bundle(acp_dir: Path, bundle_name: str) -> Tuple[Path, Path]:
         counter += 1
     bundle_dir.mkdir(parents=True, exist_ok=False)
     return staging_parent, bundle_dir
-
-
-def send_bundle_to_trash(bundle_dir: Path, trash_bin: Path, label: str) -> None:
-    res = subprocess.run([str(trash_bin), "--stopOnError", str(bundle_dir)], capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
-        raise RuntimeError(f"{label} failed: {detail}")
 
 
 def cleanup_empty_staging(staging_parent: Path) -> None:
@@ -1458,9 +1803,7 @@ def trash_profile_bundle(
     ts: str,
     multi_profile: bool,
 ) -> str:
-    trash_bin = trash_bin_path()
-    if not trash_bin.is_file():
-        raise RuntimeError(f"macOS {trash_bin} (macOS 15+) not found.")
+    ensure_trash_available(acp_dir, for_backup=False)
 
     suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
     staging_parent, bundle_dir = create_staging_bundle(acp_dir, f"t3-session-cleaner-{ts}{suffix}")
@@ -1510,8 +1853,7 @@ def trash_profile_bundle(
             os.rename(src, dst)
             moved_items.append((uid, src, dst))
 
-        send_bundle_to_trash(bundle_dir, trash_bin, "/usr/bin/trash")
-        return bundle_dir.name
+        return send_bundle_to_trash(bundle_dir, label="trash")
     except Exception as exc:
         if not moved_items:
             shutil.rmtree(bundle_dir, ignore_errors=True)
@@ -1687,9 +2029,7 @@ def backup_summaries_to_trash(
 ) -> str:
     sdb = acp_dir / "conversation_summaries.db"
     jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
-    trash_bin = trash_bin_path()
-    if not trash_bin.is_file():
-        raise RuntimeError(f"macOS {trash_bin} (macOS 15+) not found; refusing to mutate conversation_summaries.db without backup.")
+    ensure_trash_available(acp_dir, for_backup=True)
 
     ts = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
     suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
@@ -1706,6 +2046,7 @@ def backup_summaries_to_trash(
         if include_jetbox:
             shutil.copy2(jpb, bundle_dir / JETBOX_SUMMARIES_FILENAME)
 
+        is_linux = platform_family() == "linux"
         restore_lines = [
             "#!/usr/bin/env bash",
             "# Generated by t3-session-cleaner: restores missing rows into conversation_summaries.db",
@@ -1714,32 +2055,105 @@ def backup_summaries_to_trash(
             "set -euo pipefail",
             'BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"',
             f"TARGET={shlex.quote(str(sdb.resolve()))}",
-            '[ -f "$TARGET" ] || { echo "ERROR: $TARGET not found." >&2; exit 1; }',
+            '[ -f "$TARGET" ] && [ ! -L "$TARGET" ] || { echo "ERROR: $TARGET not found." >&2; exit 1; }',
             # acp_dir = userdata/providers/antigravity/<profile>/antigravity-acp; T3 holds userdata/statev2.sqlite.
             f"STATE={shlex.quote(str((acp_dir.parents[3] / 'statev2.sqlite').resolve()))}",
         ]
         if include_jetbox:
             restore_lines.extend([
+                f"JETBOX_BAK={shlex.quote(JETBOX_SUMMARIES_FILENAME)}",
                 f"JETBOX_TARGET={shlex.quote(str(jpb.resolve()))}",
                 '[ -f "$JETBOX_TARGET" ] && [ ! -L "$JETBOX_TARGET" ] || { echo "ERROR: $JETBOX_TARGET not found." >&2; exit 1; }',
             ])
+        else:
+            restore_lines.extend(['JETBOX_BAK=""', 'JETBOX_TARGET=""'])
+
+        if not is_linux:
+            restore_lines.extend([
+                '# Any lsof output (open handle, error, or lsof missing) on any DB/cache refuses the restore.',
+                'busy="$(lsof -n -P -- "$TARGET" 2>&1 || true)"',
+                'if [ -e "$STATE" ]; then busy="$busy$(lsof -n -P -- "$STATE" 2>&1 || true)"; fi',
+            ])
+            if include_jetbox:
+                restore_lines.append('busy="$busy$(lsof -n -P -- "$JETBOX_TARGET" 2>&1 || true)"')
+            restore_lines.append('[ -z "$busy" ] || { echo "ERROR: T3 Code may still be running: $busy" >&2; exit 1; }')
+
         restore_lines.extend([
-            '# Any lsof output (open handle, error, or lsof missing) on any DB/cache refuses the restore.',
-            'busy="$(lsof -n -P -- "$TARGET" 2>&1 || true)"',
-            'if [ -e "$STATE" ]; then busy="$busy$(lsof -n -P -- "$STATE" 2>&1 || true)"; fi',
-        ])
-        if include_jetbox:
-            restore_lines.append('busy="$busy$(lsof -n -P -- "$JETBOX_TARGET" 2>&1 || true)"')
-        restore_lines.extend([
-            '[ -z "$busy" ] || { echo "ERROR: T3 Code may still be running: $busy" >&2; exit 1; }',
             'cd "$BUNDLE_DIR"',
+            'PYTHON="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"',
+            '"$PYTHON" - "$BUNDLE_DIR/conversation_summaries.db" "$TARGET" "$STATE" "$JETBOX_BAK" "$JETBOX_TARGET" <<\'PY\'',
+            "import os, sqlite3, sys, tempfile, urllib.parse",
+            "from pathlib import Path",
+            "bak_db, dst_db = Path(sys.argv[1]), Path(sys.argv[2])",
+            "state_db = Path(sys.argv[3])",
+            "jb_bak = (bak_db.parent / sys.argv[4]) if sys.argv[4] else None",
+            "jb_dst = Path(sys.argv[5]) if sys.argv[5] else None",
+        ])
+        if is_linux:
+            restore_lines.extend([
+                "def check_proc_busy(paths):",
+                "    root = Path(os.environ.get('T3_CLEAN_PROC_ROOT', '').strip() or '/proc')",
+                "    if not root.is_dir():",
+                "        sys.exit(f'ERROR: T3 Code may still be running: procfs unavailable at {root}')",
+                "    self_fd = root / 'self' / 'fd'",
+                "    if not self_fd.is_dir(): self_fd = root / str(os.getpid()) / 'fd'",
+                "    try: os.listdir(self_fd)",
+                "    except OSError as exc: sys.exit(f'ERROR: T3 Code may still be running: {exc}')",
+                "    targets = []",
+                "    for p in paths:",
+                "        if p is None or not p.exists(): continue",
+                "        st = os.stat(p)",
+                "        targets.append(((st.st_dev, st.st_ino), str(p.resolve())))",
+                "    my_pid = str(os.getpid())",
+                "    for ent in os.scandir(root):",
+                "        if not ent.name.isdigit() or ent.name == my_pid: continue",
+                "        try: fds = os.scandir(os.path.join(ent.path, 'fd'))",
+                "        except OSError: continue",
+                "        with fds:",
+                "            for fd in fds:",
+                "                try:",
+                "                    st = os.stat(fd.path)",
+                "                    for key, real in targets:",
+                "                        if (st.st_dev, st.st_ino) == key:",
+                "                            sys.exit(f'ERROR: T3 Code may still be running: pid {ent.name} holds {real}')",
+                "                    continue",
+                "                except OSError: pass",
+                "                try:",
+                "                    lnk = os.readlink(fd.path)",
+                "                    if lnk.endswith(' (deleted)'): lnk = lnk[:-10]",
+                "                    for _, real in targets:",
+                "                        if lnk == real:",
+                "                            sys.exit(f'ERROR: T3 Code may still be running: pid {ent.name} holds {real}')",
+                "                except OSError: continue",
+                "check_proc_busy([dst_db, state_db if state_db.exists() else None, jb_dst])",
+            ])
+        restore_lines.extend([
+            "if not dst_db.is_file() or dst_db.is_symlink():",
+            "    sys.exit(f'ERROR: {dst_db} not found.')",
+            "uri = 'file:' + urllib.parse.quote(str(dst_db.resolve()), safe='/:') + '?mode=rw'",
+            "conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)",
+            "try:",
+            "    conn.execute('ATTACH DATABASE ? AS bak', (str(bak_db.resolve()),))",
+            "    conn.execute('BEGIN IMMEDIATE')",
+            "    try:",
+            "        cur = conn.execute(",
+            "            'INSERT INTO main.conversation_summaries SELECT * FROM bak.conversation_summaries '",
+            "            'WHERE NOT EXISTS (SELECT 1 FROM main.conversation_summaries m '",
+            "            'WHERE m.conversation_id = bak.conversation_summaries.conversation_id)'",
+            "        )",
+            "        restored = cur.rowcount if cur.rowcount >= 0 else conn.execute('SELECT changes()').fetchone()[0]",
+            "        conn.execute('COMMIT')",
+            "    except Exception:",
+            "        conn.execute('ROLLBACK')",
+            "        raise",
+            "    finally:",
+            "        conn.execute('DETACH DATABASE bak')",
+            "finally:",
+            "    conn.close()",
+            "print(f'Restored {restored} missing row(s).')",
         ])
         if include_jetbox:
             restore_lines.extend([
-                'PYTHON="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"',
-                '"$PYTHON" - "$BUNDLE_DIR/' + JETBOX_SUMMARIES_FILENAME + '" "$JETBOX_TARGET" <<\'PY\'',
-                "import os, sys, tempfile",
-                "from pathlib import Path",
                 "def rv(b, p, e):",
                 "    v = s = 0",
                 "    for c in range(10):",
@@ -1773,42 +2187,32 @@ def backup_summaries_to_trash(
                 "            else: raise ValueError(f'unexpected map field {(efn, ewt2)}')",
                 "        out.append((fn, k, b[st:ve])); p = ve",
                 "    return out",
-                "bak_p, dst_p = Path(sys.argv[1]), Path(sys.argv[2])",
-                "dst_bytes = dst_p.read_bytes()",
+                "dst_bytes = jb_dst.read_bytes()",
                 "dst_entries = parse(dst_bytes)",
-                "bak_entries = parse(bak_p.read_bytes())",
+                "bak_entries = parse(jb_bak.read_bytes())",
                 "seen = {(fn, k) for fn, k, _ in dst_entries}",
                 "add = []",
                 "for fn, k, raw in bak_entries:",
                 "    if (fn, k) not in seen:",
                 "        seen.add((fn, k)); add.append((fn, raw))",
                 "if add:",
-                "    mode = dst_p.stat().st_mode & 0o777",
+                "    mode = jb_dst.stat().st_mode & 0o777",
                 "    tmp = None",
                 "    try:",
-                "        with tempfile.NamedTemporaryFile(dir=dst_p.parent, prefix='.t3-restore-jetbox-', delete=False) as tf:",
+                "        with tempfile.NamedTemporaryFile(dir=jb_dst.parent, prefix='.t3-restore-jetbox-', delete=False) as tf:",
                 "            tmp = Path(tf.name); tf.write(dst_bytes + b''.join(r for _, r in add)); tf.flush(); os.fsync(tf.fileno())",
-                "        os.chmod(tmp, mode); os.replace(tmp, dst_p); tmp = None",
+                "        os.chmod(tmp, mode); os.replace(tmp, jb_dst); tmp = None",
                 "    finally:",
                 "        if tmp is not None: tmp.unlink(missing_ok=True)",
                 "n_sum = sum(1 for fn, _ in add if fn == 1) or len(add)",
                 "print(f'Restored {n_sum} missing jetbox_summaries_proto.pb entry(ies).')",
-                "PY",
             ])
-        restore_lines.extend([
-            """/usr/bin/sqlite3 -bail "$TARGET" "ATTACH 'conversation_summaries.db' AS bak;""",
-            "INSERT INTO main.conversation_summaries SELECT * FROM bak.conversation_summaries",
-            "WHERE NOT EXISTS (SELECT 1 FROM main.conversation_summaries m",
-            "WHERE m.conversation_id = bak.conversation_summaries.conversation_id);",
-            """SELECT 'Restored ' || changes() || ' missing row(s).';" """,
-            "",
-        ])
+        restore_lines.extend(["PY", ""])
         restore_sh = "\n".join(restore_lines)
         restore_path = bundle_dir / "restore.sh"
         restore_path.write_text(restore_sh, encoding="utf-8")
         restore_path.chmod(0o755)
-        send_bundle_to_trash(bundle_dir, trash_bin, "backup trash")
-        return bundle_dir.name
+        return send_bundle_to_trash(bundle_dir, label="backup trash")
     except Exception:
         shutil.rmtree(bundle_dir, ignore_errors=True)
         raise
@@ -1913,6 +2317,7 @@ def build_plan(
     min_age_hours: float,
     skip_lsof: bool,
 ) -> Tuple[T3State, List[ProfileReport]]:
+    platform_family()
     userdata_dir = t3_home / "userdata"
     state_db = verify_t3_contract(userdata_dir)
     state = load_t3_state(state_db)
@@ -2023,7 +2428,7 @@ def reverify_before_execute(
     for s in chosen:
         err = lsof_errors.get(s.acp_dir)
         if err and not skip_lsof:
-            blocked.append((s, f"lsof ({err})"))
+            blocked.append((s, f"open-file check ({err})"))
             continue
         cur = fresh_by_key.get((s.acp_dir, s.uuid))
         if cur is None:
@@ -2160,7 +2565,7 @@ def print_report(reports: List[ProfileReport], args: argparse.Namespace, st: Sty
 
         print(f"\n  {st.hi('Profile')} {st.accent(rep.profile_name[:12])}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
         if rep.lsof_error:
-            print(f"  {st.yellow('⚠ lsof: ' + rep.lsof_error)}")
+            print(f"  {st.yellow('⚠ open-file check: ' + rep.lsof_error)}")
         if rep.staging_leftovers:
             for warn in format_staging_warnings(rep.staging_leftovers, tr):
                 print(f"  {st.yellow('⚠ ' + warn)}")
@@ -3300,10 +3705,6 @@ def execute_cleanup(
 # ------------------------- Self-Update (GitHub Releases) -------------------------
 
 
-def curl_bin_path() -> Path:
-    return Path(os.environ.get("T3_CLEAN_CURL_BIN", "/usr/bin/curl"))
-
-
 def _parse_semver(ver: str) -> Tuple[int, int, int]:
     parts = ver.strip().split(".")
     if len(parts) != 3 or not all(p.isdigit() for p in parts):
@@ -3436,7 +3837,7 @@ def parse_min_age(raw: str) -> float:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="t3-session-cleaner",
-        description="Safely preview, select, and clean orphaned Antigravity sessions left by T3 Code (macOS).",
+        description="Safely preview, select, and clean orphaned Antigravity sessions left by T3 Code (macOS & Linux).",
         epilog="Exit codes: 0 = success, 1 = runtime error, 2 = fail-closed schema/safety check refused.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -3450,8 +3851,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--min-age", type=parse_min_age, default=24.0, metavar="HOURS", help="Cooldown window in hours (default: 24).")
     parser.add_argument("--prune-summaries", action="store_true", help="Also prune stale rows in conversation_summaries.db (requires T3 closed; backs up to Trash first).")
     parser.add_argument("--lang", choices=("zh", "en"), default=None, help="Override display language for this run (zh or en); defaults to saved preference or system locale.")
-    parser.add_argument("--t3-home", type=Path, default=Path.home() / ".t3", help="Override T3 data root directory (default: ~/.t3).")
-    parser.add_argument("--skip-lsof", action="store_true", help="Bypass lsof open-file check.")
+    parser.add_argument("--t3-home", type=Path, default=None, help="Override T3 data root directory (default: $T3CODE_HOME or ~/.t3).")
+    parser.add_argument("--skip-lsof", action="store_true", help="Bypass open-file process check (lsof on macOS, /proc on Linux).")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all active protected sessions.")
     args = parser.parse_args(argv)
@@ -3462,9 +3863,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     st = make_style(args.no_color)
     tr = Translator(args.lang or load_saved_lang())
+    try:
+        platform_family()
+    except ContractError as exc:
+        print(f"{st.bold_red('ERROR (fail-closed): ')}{exc}", file=sys.stderr)
+        return 2
     if args.update:
         return run_self_update(st, tr)
-    t3_home = args.t3_home.expanduser()
+    t3_home = (args.t3_home if args.t3_home is not None else default_t3_home()).expanduser()
 
     try:
         _, reports = build_plan(
@@ -3487,7 +3893,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for rep in reports:
         if rep.lsof_error and not args.skip_lsof:
-            print(f"\n{st.bold_red('ERROR: ')}lsof check failed ({rep.lsof_error}); refusing --apply.", file=sys.stderr)
+            print(f"\n{st.bold_red('ERROR: ')}open-file check failed ({rep.lsof_error}); refusing --apply.", file=sys.stderr)
             return 2
 
     chosen = [s for rep in reports for s in rep.sessions if s.selected]
