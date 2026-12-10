@@ -102,8 +102,8 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 3. **宽白名单 + 窄删除** — 保护活跃及已归档对话、BFS 递归展开的嵌套子代理与 `/swarm` worker（综合 `conversation_summaries.db`、`.system_generated/subagents/*.json` 与 `.system_generated/swarm/members.json`）、未结束的 handoff/transfer/outbox、`ANTIGRAVITY_CONVERSATION_ID`、文件占用句柄（macOS 用 `lsof`，Linux 用 `/proc`）与默认 24 小时冷静期（取 T3 `deleted_at` 与文件 `mtime` 中较晚者）。
 4. **动手前实时复检** — 落盘前重新核对 T3 状态、类别变化、文件 `mtime`、冷静期与文件占用，避免竞争条件（TOCTOU）。
 5. **单包废纸篓与安全索引同步**：
-   - **文件清理**：打包成单个带时间戳目录移入废纸篓（macOS 经 `/usr/bin/trash`；Linux 按 FreeDesktop Trash v1.0 规范原子落盘，跨分区回退 `gio trash`），内含 `manifest.json` 与按 UUID 整组防冲突的 `restore.sh`（失败自动回滚；回滚受阻时保留暂存目录与 `restore.sh`，绝不删原件）。
-   - **索引保护**：只要 T3 主进程（`statev2.sqlite`）或 `agy` 仍在运行，或存在 `.t3-clean-staging` 残留，绝不修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`。CLI 模式需显式传入 `--prune-summaries`；TUI 清理会话在确认 T3 已完全退出时，默认仅同步删除本次清理会话对应的条目（可按 `p` 关闭，既有失效索引交由「清理索引」单独处理）。改写前会校验 SQLite 单表/无触发器/无外键契约以及 `.pb` 顶层 wire 结构（保留条目逐字节原样原子替换），并先将完整 WAL 合并备份（同步改写时含原 `.pb` 与增量 `restore.sh`，且 T3/`agy` 占用任一文件时拒绝执行）送入废纸篓。
+   - **文件清理**：打包成单个带时间戳目录移入废纸篓（macOS 经 `/usr/bin/trash`；Linux 同分区使用归属当前用户的私有 `0700` FreeDesktop Trash v1.0 目录原子落盘，跨分区仅用 `gio trash`；无 `gio` 或挂载点拒收时可将 `XDG_DATA_HOME` 指到数据所在分区的私有目录），内含 `manifest.json` 与按 UUID 整组防冲突的 `restore.sh`（失败自动回滚；回滚受阻时保留暂存目录与 `restore.sh`，绝不删原件）。
+   - **索引保护**：只要 T3 主进程（只读检查 `server-owner.sqlite` 独占锁且不受 `--skip-lsof` 影响，辅以 `statev2.sqlite` 句柄检测）或 `agy` 仍在运行，或存在 `.t3-clean-staging` 残留，绝不修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`（Linux 缺少 `server-owner.sqlite` 时同样拒改索引；脱离 T3 独立运行且 `/proc` 不可见的 `agy` 不在 `server-owner.sqlite` 覆盖范围内）。CLI 模式需显式传入 `--prune-summaries`；TUI 清理会话在确认 T3 已完全退出时，默认仅同步删除本次清理会话对应的条目（可按 `p` 关闭，既有失效索引交由「清理索引」单独处理）。改写前会校验 SQLite 单表/无触发器/无外键契约以及 `.pb` 顶层 wire 结构（保留条目逐字节原样原子替换），将完整 WAL 合并备份（同步改写时含原 `.pb` 与增量 `restore.sh`，还原前先校验 `.pb` 并复查所有权锁与文件占用）送入废纸篓，并在写入前再次复查所有权锁。
    - **索引清理条件**：仅清理不活跃、磁盘无对应文件、**且**满足以下之一的索引行：
      - T3 中标记为已删或旧版会话（含已删会话递归展开的子代理与 `/swarm` worker）；
      - 空壳行（`step_count = 0` 且 `title` 为空，例如 T3 探测产生的 `t3-antigravity-setup-*` 记录）；
@@ -116,9 +116,9 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 **相关路径**
 
-- 管理数据目录：`$T3CODE_HOME` 或 `~/.t3/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）
+- 管理数据目录：`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）
 - 语言偏好配置：`~/.config/t3-session-cleaner/config.json`（首次运行按系统 locale 自动判断）
-- Linux 废纸篓目录：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区原子移动；跨分区尝试挂载点 `.Trash-$uid` 或回退 `gio trash`）
+- Linux 废纸篓目录：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区校验属主与私有 `0700` 权限后原子移动；跨分区仅用 `gio trash`，或将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）
 
 **退出码**
 

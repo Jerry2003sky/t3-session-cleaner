@@ -8,7 +8,7 @@ Design invariants (fail-closed):
   2. Never clean if live Antigravity threads exist in T3 yet 0 disk sessions match
      the parsed active whitelist (guards against T3 schema/format drift).
   3. Wide whitelist (live + archived threads, nested native subagents, pending
-     handoffs/transfers/outbox, open lsof handles, cooldown window) + narrow
+     handoffs/transfers/outbox, open file handles, cooldown window) + narrow
      evidence-based deletion.
   4. Real-time re-verification right before touching disk (prevents TOCTOU races).
   5. Default CLI cleanup is pure file-only bundled Trash (manifest.json +
@@ -35,6 +35,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,7 @@ TERMINAL_TRANSFER_STATUSES = {"consumed", "resolved_portable", "cancelled", "fai
 TERMINAL_OUTBOX_STATUSES = {"succeeded", "cancelled"}
 PURGED_THREAD_TITLE = "Deleted thread"
 JETBOX_SUMMARIES_FILENAME = "jetbox_summaries_proto.pb"
+OWNER_LOCK_FILENAME = "server-owner.sqlite"
 UPDATE_REPO = "Jerry2003sky/t3-session-cleaner"
 UPDATE_LATEST_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
 UPDATE_DOWNLOAD_BASE = f"https://github.com/{UPDATE_REPO}/releases/download"
@@ -239,6 +241,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "pruned_rows_with_proto": "已移除 conversation_summaries.db 中 {n} 条失效记录（同步清理 jetbox_summaries_proto.pb 中 {p} 条缓存）。",
         "backup_saved": "改库前原件已备份至废纸篓：{name}（内含 restore.sh）",
         "skip_idx_busy": "已跳过索引清理：Profile {p} 正被运行中的 T3/agy 使用，请先退出 T3 Code。",
+        "skip_idx_unverified": "已跳过索引清理：无法确认 T3 是否已退出（{err}）。",
         "skip_idx_staging": "已跳过索引清理：Profile {p} 存在残留暂存目录 {path}，请先处理。",
         "skip_idx_after_err": "已跳过全部索引清理：本次文件清理存在失败项，为保护未完成数据暂不改库。",
         "reverify_blocked": "复检已拦截：{uid} ({title}) — {reason}",
@@ -248,7 +251,16 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_locked": "正被进程占用",
         "rev_modified": "预览后有新写入",
         "rev_cooldown": "已进入冷静期",
-        "no_profiles": "未在 ~/.t3/userdata/providers/antigravity/ 下发现任何 Antigravity 数据目录。",
+        "rev_open_check": "文件占用检测失败 ({err})",
+        "open_check_warn": "文件占用检测异常：{err}",
+        "err_open_check_apply": "文件占用检测失败（{err}），已拒绝执行 --apply。",
+        "no_profiles": "未在 {path} 下发现任何 Antigravity 数据目录。",
+        "trash_err_home_owner": "同分区废纸篓目录 {path} 不属于当前用户，已拒绝写入（不回退 gio）。",
+        "trash_err_home_mode": "同分区废纸篓目录 {path} 权限过宽或不可写（当前 {mode}），已拒绝写入；请先执行 chmod 700 {qpath} 后重试。",
+        "trash_err_home_invalid": "同分区废纸篓目录 {path} 无效或不可用，已拒绝写入：{err}",
+        "trash_err_cross_no_gio": "数据目录与家目录废纸篓不在同一分区且未找到 gio，已拒绝移动原件。解决办法：① 安装 gio（Debian/Ubuntu 为 libglib2.0-bin）；② 将 XDG_DATA_HOME 指向数据所在分区的私有目录后重跑。",
+        "trash_err_cross_gio_failed": "跨分区调用 gio trash 失败（{detail}），已保留原件。解决办法：① 检查或安装 gio（Debian/Ubuntu 为 libglib2.0-bin，注意 gio 不支持部分 bind mount）；② 将 XDG_DATA_HOME 指向数据所在分区的私有目录后重跑。",
+        "backup_refuse_suffix": "（拒绝在无备份情况下修改 conversation_summaries.db）",
         "no_work": "没有可执行的清理项。",
         "confirm_nontty": "ERROR: 非交互终端下执行 --apply 必须显式传入 -y / --yes。",
         "confirm_trash_prompt": "  确认打包移入废纸篓？[y/N]：",
@@ -414,6 +426,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "pruned_rows_with_proto": "Removed {n} stale entry(ies) from conversation_summaries.db (and {p} cached entry(ies) from jetbox_summaries_proto.pb).",
         "backup_saved": "Pre-prune DB backup moved to Trash: {name} (includes restore.sh)",
         "skip_idx_busy": "Skipped index prune: profile {p} is in use by T3/agy. Quit T3 Code first.",
+        "skip_idx_unverified": "Skipped index prune: cannot verify T3 is closed ({err}).",
         "skip_idx_staging": "Skipped index prune: profile {p} has leftover staging dir {path}.",
         "skip_idx_after_err": "Skipped all index pruning because file cleanup had failure(s).",
         "reverify_blocked": "Blocked by live re-check: {uid} ({title}) — {reason}",
@@ -423,7 +436,16 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_locked": "open by process",
         "rev_modified": "modified after preview",
         "rev_cooldown": "entered cooldown",
-        "no_profiles": "No Antigravity profiles found under ~/.t3/userdata/providers/antigravity/.",
+        "rev_open_check": "open-file check failed ({err})",
+        "open_check_warn": "Open-file check: {err}",
+        "err_open_check_apply": "Open-file check failed ({err}); refusing --apply.",
+        "no_profiles": "No Antigravity profiles found under {path}.",
+        "trash_err_home_owner": "Same-filesystem Trash directory {path} is not owned by the current user; refusing to write (not falling back to gio).",
+        "trash_err_home_mode": "Same-filesystem Trash directory {path} has unsafe or non-writable permissions ({mode}); refusing to write. Run: chmod 700 {qpath}",
+        "trash_err_home_invalid": "Same-filesystem Trash directory {path} is invalid or inaccessible; refusing to write: {err}",
+        "trash_err_cross_no_gio": "Data directory and home Trash are on different filesystems and 'gio' is not installed; refusing to move files. Options: (1) install 'gio' (libglib2.0-bin on Debian/Ubuntu); or (2) point XDG_DATA_HOME to a private directory on the same filesystem as your data and retry.",
+        "trash_err_cross_gio_failed": "Cross-filesystem 'gio trash' failed ({detail}); originals preserved. Options: (1) check/install 'gio' (libglib2.0-bin on Debian/Ubuntu; note gio rejects some bind mounts); or (2) point XDG_DATA_HOME to a private directory on the same filesystem as your data and retry.",
+        "backup_refuse_suffix": " (refusing to mutate conversation_summaries.db without backup)",
         "no_work": "Nothing to clean.",
         "confirm_nontty": "ERROR: non-interactive --apply requires -y / --yes.",
         "confirm_trash_prompt": "  Move bundled folder to Trash? [y/N]: ",
@@ -1242,19 +1264,26 @@ def scan_disk_sessions(acp_dir: Path) -> Dict[str, List[Path]]:
     return found
 
 
-def measure_paths(paths: List[Path]) -> Tuple[int, float]:
+def measure_paths(
+    paths: List[Path], inode_sink: Optional[Set[Tuple[int, int]]] = None
+) -> Tuple[int, float]:
     total_size = 0
     latest_mtime = 0.0
     for p in paths:
         try:
             st = p.lstat()
+            if inode_sink is not None:
+                inode_sink.add((st.st_dev, st.st_ino))
             latest_mtime = max(latest_mtime, st.st_mtime)
-            if p.is_file():
+            if stat.S_ISREG(st.st_mode):
                 total_size += st.st_size
-            elif p.is_dir() and not p.is_symlink():
+            elif stat.S_ISDIR(st.st_mode):
                 for root, _dirs, files in os.walk(p):
                     try:
-                        latest_mtime = max(latest_mtime, os.lstat(root).st_mtime)
+                        rst = os.lstat(root)
+                        latest_mtime = max(latest_mtime, rst.st_mtime)
+                        if inode_sink is not None:
+                            inode_sink.add((rst.st_dev, rst.st_ino))
                     except OSError:
                         pass
                     for fn in files:
@@ -1262,6 +1291,8 @@ def measure_paths(paths: List[Path]) -> Tuple[int, float]:
                             fst = os.lstat(os.path.join(root, fn))
                             total_size += fst.st_size
                             latest_mtime = max(latest_mtime, fst.st_mtime)
+                            if inode_sink is not None:
+                                inode_sink.add((fst.st_dev, fst.st_ino))
                         except OSError:
                             pass
         except OSError:
@@ -1315,6 +1346,67 @@ def _strip_proc_deleted(target: str) -> str:
     return target[:-10] if target.endswith(" (deleted)") else target
 
 
+def inspect_t3_owner_lock(userdata_dir: Path) -> Tuple[bool, Optional[str]]:
+    """Read-only probe of T3's server-owner.sqlite exclusive lock (never bypassed by --skip-lsof)."""
+    owner_db = userdata_dir / OWNER_LOCK_FILENAME
+    if owner_db.is_symlink():
+        return False, f"{OWNER_LOCK_FILENAME} is a symlink"
+    if not owner_db.exists():
+        if platform_family() == "linux":
+            return False, f"{OWNER_LOCK_FILENAME} not found"
+        return False, None
+    if not owner_db.is_file():
+        return False, f"{OWNER_LOCK_FILENAME} is not a regular file"
+    encoded = urllib.parse.quote(owner_db.resolve().as_posix(), safe="/")
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=0.0)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return False, None
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return True, None
+        return False, f"{OWNER_LOCK_FILENAME}: {exc}"
+    except (sqlite3.Error, OSError) as exc:
+        return False, f"{OWNER_LOCK_FILENAME}: {exc}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _collect_acp_summary_inodes(acp_dir: Path) -> Set[Tuple[int, int]]:
+    inodes: Set[Tuple[int, int]] = set()
+    for name in (
+        "conversation_summaries.db",
+        "conversation_summaries.db-wal",
+        "conversation_summaries.db-shm",
+        "conversation_summaries.db-journal",
+        JETBOX_SUMMARIES_FILENAME,
+    ):
+        p = acp_dir / name
+        try:
+            st = p.lstat()
+            if not stat.S_ISLNK(st.st_mode):
+                inodes.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+    return inodes
+
+
+def _collect_acp_session_inodes(
+    acp_dir: Path, disk_map: Optional[Dict[str, List[Path]]] = None
+) -> Dict[Tuple[int, int], Set[str]]:
+    sessions_map = disk_map if disk_map is not None else scan_disk_sessions(acp_dir)
+    out: Dict[Tuple[int, int], Set[str]] = {}
+    for uid, paths in sessions_map.items():
+        keys: Set[Tuple[int, int]] = set()
+        measure_paths(paths, inode_sink=keys)
+        for key in keys:
+            out.setdefault(key, set()).add(uid)
+    return out
+
+
 def _darwin_inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optional[str]]:
     lsof_bin = shutil.which("lsof")
     if not lsof_bin:
@@ -1335,13 +1427,19 @@ def _darwin_inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optiona
     return open_uuids, summaries_open, None
 
 
-def _linux_inspect_open_handles(acp_dir: Path, proc_root: Optional[Path] = None) -> Tuple[Set[str], bool, Optional[str]]:
+def _linux_inspect_open_handles(
+    acp_dir: Path,
+    proc_root: Optional[Path] = None,
+    session_inodes: Optional[Dict[Tuple[int, int], Set[str]]] = None,
+) -> Tuple[Set[str], bool, Optional[str]]:
     root = proc_root if proc_root is not None else _proc_root()
     err = _verify_proc_readable(root)
     if err:
         return set(), True, err
     acp_resolved = str(acp_dir.resolve()).rstrip("/")
     prefix = acp_resolved + "/"
+    sess_inodes = session_inodes if session_inodes is not None else _collect_acp_session_inodes(acp_dir)
+    summary_inodes = _collect_acp_summary_inodes(acp_dir)
     my_pid = str(os.getpid())
     open_uuids: Set[str] = set()
     summaries_open = False
@@ -1349,9 +1447,35 @@ def _linux_inspect_open_handles(acp_dir: Path, proc_root: Optional[Path] = None)
         entries = list(os.scandir(root))
     except OSError as exc:
         return set(), True, f"cannot scan {root}: {exc}"
+
+    def inspect_proc_link(link_path: str) -> None:
+        nonlocal summaries_open
+        try:
+            st = os.stat(link_path)
+            key = (st.st_dev, st.st_ino)
+            if key in summary_inodes:
+                summaries_open = True
+            matched = sess_inodes.get(key)
+            if matched:
+                open_uuids.update(matched)
+        except OSError:
+            pass
+        try:
+            target = _strip_proc_deleted(os.readlink(link_path))
+        except OSError:
+            return
+        if not target.startswith(prefix):
+            return
+        rel = target[len(prefix):]
+        if "conversation_summaries.db" in rel or JETBOX_SUMMARIES_FILENAME in rel:
+            summaries_open = True
+        if rel.startswith(("conversations/", "brain/", "annotations/")):
+            open_uuids.update(UUID_RE.findall(rel))
+
     for entry in entries:
         if not entry.name.isdigit() or entry.name == my_pid:
             continue
+        inspect_proc_link(os.path.join(entry.path, "cwd"))
         fd_dir = os.path.join(entry.path, "fd")
         try:
             fd_entries = os.scandir(fd_dir)
@@ -1359,24 +1483,16 @@ def _linux_inspect_open_handles(acp_dir: Path, proc_root: Optional[Path] = None)
             continue
         with fd_entries:
             for fd_entry in fd_entries:
-                try:
-                    target = _strip_proc_deleted(os.readlink(fd_entry.path))
-                except OSError:
-                    continue
-                if not target.startswith(prefix):
-                    continue
-                rel = target[len(prefix):]
-                if "conversation_summaries.db" in rel or JETBOX_SUMMARIES_FILENAME in rel:
-                    summaries_open = True
-                if rel.startswith(("conversations/", "brain/", "annotations/")):
-                    open_uuids.update(UUID_RE.findall(rel))
+                inspect_proc_link(fd_entry.path)
     return open_uuids, summaries_open, None
 
 
-def inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optional[str]]:
-    """Inspect open handles under `acp_dir` (lsof on macOS, /proc on Linux)."""
+def inspect_open_handles(
+    acp_dir: Path, session_inodes: Optional[Dict[Tuple[int, int], Set[str]]] = None
+) -> Tuple[Set[str], bool, Optional[str]]:
+    """Inspect open handles under `acp_dir` (lsof on macOS, /proc fd+cwd on Linux)."""
     if platform_family() == "linux":
-        return _linux_inspect_open_handles(acp_dir)
+        return _linux_inspect_open_handles(acp_dir, session_inodes=session_inodes)
     return _darwin_inspect_open_handles(acp_dir)
 
 
@@ -1408,7 +1524,6 @@ def _linux_inspect_file_open(path: Path, proc_root: Optional[Path] = None) -> Tu
     except OSError as exc:
         return True, str(exc)
     target_key = (target_st.st_dev, target_st.st_ino)
-    target_real = str(path.resolve())
     my_pid = str(os.getpid())
     try:
         entries = list(os.scandir(root))
@@ -1427,12 +1542,6 @@ def _linux_inspect_file_open(path: Path, proc_root: Optional[Path] = None) -> Tu
                 try:
                     st = os.stat(fd_entry.path)
                     if (st.st_dev, st.st_ino) == target_key:
-                        return True, None
-                    continue
-                except OSError:
-                    pass
-                try:
-                    if _strip_proc_deleted(os.readlink(fd_entry.path)) == target_real:
                         return True, None
                 except OSError:
                     continue
@@ -1522,66 +1631,75 @@ def _existing_ancestor(path: Path) -> Path:
     return cur
 
 
-def _find_mount_point(path: Path) -> Path:
-    cur = path.resolve()
-    dev = cur.stat().st_dev
-    while cur.parent != cur:
+def _validate_private_trash_dir(path: Path, expected_dev: int, uid: int, tr: Translator) -> None:
+    clean_p = sanitize_display_text(str(path))
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise RuntimeError(tr("trash_err_home_invalid", path=clean_p, err=str(exc))) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(tr("trash_err_home_invalid", path=clean_p, err="symlink"))
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(tr("trash_err_home_invalid", path=clean_p, err="not a directory"))
+    if st.st_dev != expected_dev:
+        raise RuntimeError(tr("trash_err_home_invalid", path=clean_p, err="filesystem mismatch"))
+    if st.st_uid != uid:
+        raise RuntimeError(tr("trash_err_home_owner", path=clean_p))
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0 or not os.access(path, os.W_OK | os.X_OK):
+        raise RuntimeError(
+            tr("trash_err_home_mode", path=clean_p, mode=f"{mode:04o}", qpath=shlex.quote(str(path)))
+        )
+
+
+def _ensure_linux_home_trash(home_trash: Path, expected_dev: int, tr: Translator) -> Path:
+    uid = os.getuid()
+    clean_p = sanitize_display_text(str(home_trash))
+    if home_trash.is_symlink():
+        raise RuntimeError(tr("trash_err_home_invalid", path=clean_p, err="symlink"))
+    try:
+        if not home_trash.exists():
+            home_trash.parent.mkdir(parents=True, exist_ok=True)
+            home_trash.mkdir(mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(tr("trash_err_home_invalid", path=clean_p, err=str(exc))) from exc
+    _validate_private_trash_dir(home_trash, expected_dev, uid, tr)
+    for sub in ("files", "info"):
+        sub_dir = home_trash / sub
+        clean_sub = sanitize_display_text(str(sub_dir))
+        if sub_dir.is_symlink():
+            raise RuntimeError(tr("trash_err_home_invalid", path=clean_sub, err="symlink"))
         try:
-            if cur.parent.stat().st_dev != dev:
-                break
-        except OSError:
-            break
-        cur = cur.parent
-    return cur
+            if not sub_dir.exists():
+                sub_dir.mkdir(mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(tr("trash_err_home_invalid", path=clean_sub, err=str(exc))) from exc
+        _validate_private_trash_dir(sub_dir, expected_dev, uid, tr)
+    return home_trash
 
 
-def _ensure_trash_subdirs(trash_dir: Path, expected_dev: int) -> bool:
-    if trash_dir.is_symlink():
-        return False
-    try:
-        trash_dir.mkdir(parents=True, exist_ok=True)
-        for sub in ("files", "info"):
-            sub_dir = trash_dir / sub
-            if sub_dir.is_symlink():
-                return False
-            sub_dir.mkdir(mode=0o700, exist_ok=True)
-            if sub_dir.is_symlink() or not sub_dir.is_dir():
-                return False
-            if sub_dir.stat().st_dev != expected_dev or not os.access(sub_dir, os.W_OK | os.X_OK):
-                return False
-        return True
-    except OSError:
-        return False
-
-
-def _prepare_freedesktop_trash_target(path_on_fs: Path) -> Optional[Tuple[Path, Optional[Path]]]:
-    """Locate a writable same-filesystem FreeDesktop Trash dir, returning (trash_dir, topdir_or_none)."""
-    try:
-        src_dev = path_on_fs.resolve().stat().st_dev
-    except OSError:
-        return None
+def _linux_trash_route(path_on_fs: Path, tr: Translator) -> Tuple[str, Optional[Path]]:
+    """Route Linux Trash to private same-fs home Trash (fail-closed, no gio fallback) or cross-fs gio."""
+    src_dev = path_on_fs.resolve().stat().st_dev
     home_trash = _linux_home_trash_dir()
+    if home_trash.is_symlink():
+        raise RuntimeError(tr("trash_err_home_invalid", path=sanitize_display_text(str(home_trash)), err="symlink"))
     try:
         home_dev = _existing_ancestor(home_trash).stat().st_dev
-    except OSError:
-        home_dev = -1
-    if home_dev == src_dev and _ensure_trash_subdirs(home_trash, src_dev):
-        return home_trash, None
-
-    topdir = _find_mount_point(path_on_fs)
-    top_trash = topdir / f".Trash-{os.getuid()}"
-    if _ensure_trash_subdirs(top_trash, src_dev):
-        return top_trash, topdir
-    return None
+    except OSError as exc:
+        raise RuntimeError(
+            tr("trash_err_home_invalid", path=sanitize_display_text(str(home_trash)), err=str(exc))
+        ) from exc
+    if home_dev == src_dev:
+        return "home", _ensure_linux_home_trash(home_trash, src_dev, tr)
+    return "cross", None
 
 
-def _write_freedesktop_trash(bundle_dir: Path, trash_dir: Path, topdir: Optional[Path]) -> str:
-    """Move `bundle_dir` into FreeDesktop Trash using O_EXCL .trashinfo reservation and atomic rename."""
+def _write_freedesktop_trash(bundle_dir: Path, trash_dir: Path) -> str:
+    """Move `bundle_dir` into home FreeDesktop Trash using O_EXCL .trashinfo reservation and atomic rename."""
     files_dir = trash_dir / "files"
     info_dir = trash_dir / "info"
-    orig_resolved = bundle_dir.resolve()
-    path_str = str(orig_resolved) if topdir is None else orig_resolved.relative_to(topdir.resolve()).as_posix()
-    encoded_path = urllib.parse.quote(path_str, safe="/")
+    encoded_path = urllib.parse.quote(str(bundle_dir.resolve()), safe="/")
     del_date = dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     info_payload = f"[Trash Info]\nPath={encoded_path}\nDeletionDate={del_date}\n".encode("utf-8")
 
@@ -1616,30 +1734,33 @@ def _write_freedesktop_trash(bundle_dir: Path, trash_dir: Path, topdir: Optional
     raise RuntimeError(f"Unable to allocate unique FreeDesktop Trash name for {bundle_dir.name}")
 
 
-def _linux_send_to_trash(bundle_dir: Path, label: str) -> str:
-    target = _prepare_freedesktop_trash_target(bundle_dir)
-    if target is not None:
-        trash_dir, topdir = target
-        try:
-            return _write_freedesktop_trash(bundle_dir, trash_dir, topdir)
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise RuntimeError(f"{label} failed: {exc}") from exc
-
+def _linux_run_gio_trash(bundle_dir: Path, tr: Translator) -> str:
     gio_bin = shutil.which("gio")
-    if gio_bin:
-        res = subprocess.run([gio_bin, "trash", "--", str(bundle_dir)], capture_output=True, text=True, check=False)
-        if res.returncode == 0 and not bundle_dir.exists():
-            return bundle_dir.name
-        detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
-        raise RuntimeError(f"{label} failed (gio trash): {detail}")
-
-    raise RuntimeError(
-        f"{label} failed: no writable same-filesystem FreeDesktop Trash directory found and 'gio' is unavailable."
-    )
+    if not gio_bin:
+        raise RuntimeError(tr("trash_err_cross_no_gio"))
+    res = subprocess.run([gio_bin, "trash", "--", str(bundle_dir)], capture_output=True, text=True, check=False)
+    if res.returncode == 0 and not bundle_dir.exists():
+        return bundle_dir.name
+    detail = sanitize_display_text(res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}")
+    raise RuntimeError(tr("trash_err_cross_gio_failed", detail=detail))
 
 
-def ensure_trash_available(acp_dir: Path, *, for_backup: bool = False) -> None:
+def _linux_send_to_trash(bundle_dir: Path, label: str, tr: Optional[Translator] = None) -> str:
+    t = tr or Translator("en")
+    route, home_trash = _linux_trash_route(bundle_dir, t)
+    if route == "home" and home_trash is not None:
+        try:
+            return _write_freedesktop_trash(bundle_dir, home_trash)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                return _linux_run_gio_trash(bundle_dir, t)
+            raise RuntimeError(f"{label} failed: {exc}") from exc
+    return _linux_run_gio_trash(bundle_dir, t)
+
+
+def ensure_trash_available(
+    acp_dir: Path, *, for_backup: bool = False, tr: Optional[Translator] = None
+) -> None:
     """Verify Trash mechanism is ready before mutating any session or index files."""
     override = trash_bin_override()
     if override is not None:
@@ -1653,14 +1774,19 @@ def ensure_trash_available(acp_dir: Path, *, for_backup: bool = False) -> None:
             suffix = "; refusing to mutate conversation_summaries.db without backup." if for_backup else "."
             raise RuntimeError(f"macOS {trash_bin} (macOS 15+) not found{suffix}")
         return
-    if _prepare_freedesktop_trash_target(acp_dir.parent) is None and not shutil.which("gio"):
-        suffix = "; refusing to mutate conversation_summaries.db without backup." if for_backup else "."
-        raise RuntimeError(
-            f"No writable same-filesystem FreeDesktop Trash directory found and 'gio' is unavailable{suffix}"
-        )
+    t = tr or Translator("en")
+    suffix = t("backup_refuse_suffix") if for_backup else ""
+    try:
+        route, _ = _linux_trash_route(acp_dir.parent, t)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}{suffix}") from exc
+    if route == "cross" and not shutil.which("gio"):
+        raise RuntimeError(f"{t('trash_err_cross_no_gio')}{suffix}")
 
 
-def send_bundle_to_trash(bundle_dir: Path, label: str = "trash") -> str:
+def send_bundle_to_trash(
+    bundle_dir: Path, label: str = "trash", tr: Optional[Translator] = None
+) -> str:
     """Move a staged bundle into Trash and return its final Trash folder name."""
     override = trash_bin_override()
     if override is not None or platform_family() == "darwin":
@@ -1670,7 +1796,7 @@ def send_bundle_to_trash(bundle_dir: Path, label: str = "trash") -> str:
             detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
             raise RuntimeError(f"{label} failed: {detail}")
         return bundle_dir.name
-    return _linux_send_to_trash(bundle_dir, label)
+    return _linux_send_to_trash(bundle_dir, label, tr=tr)
 
 
 def curl_bin_path() -> Path:
@@ -1803,7 +1929,7 @@ def trash_profile_bundle(
     ts: str,
     multi_profile: bool,
 ) -> str:
-    ensure_trash_available(acp_dir, for_backup=False)
+    ensure_trash_available(acp_dir, for_backup=False, tr=tr)
 
     suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
     staging_parent, bundle_dir = create_staging_bundle(acp_dir, f"t3-session-cleaner-{ts}{suffix}")
@@ -1853,7 +1979,7 @@ def trash_profile_bundle(
             os.rename(src, dst)
             moved_items.append((uid, src, dst))
 
-        return send_bundle_to_trash(bundle_dir, label="trash")
+        return send_bundle_to_trash(bundle_dir, label="trash", tr=tr)
     except Exception as exc:
         if not moved_items:
             shutil.rmtree(bundle_dir, ignore_errors=True)
@@ -2025,11 +2151,11 @@ def _write_bytes_atomic(path: Path, data: bytes, *, min_mode: int = 0) -> None:
 
 
 def backup_summaries_to_trash(
-    acp_dir: Path, *, multi_profile: bool = False, include_jetbox: bool = False
+    acp_dir: Path, *, multi_profile: bool = False, include_jetbox: bool = False, tr: Optional[Translator] = None
 ) -> str:
     sdb = acp_dir / "conversation_summaries.db"
     jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
-    ensure_trash_available(acp_dir, for_backup=True)
+    ensure_trash_available(acp_dir, for_backup=True, tr=tr)
 
     ts = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
     suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
@@ -2047,6 +2173,7 @@ def backup_summaries_to_trash(
             shutil.copy2(jpb, bundle_dir / JETBOX_SUMMARIES_FILENAME)
 
         is_linux = platform_family() == "linux"
+        userdata_resolved = acp_dir.parents[3].resolve()
         restore_lines = [
             "#!/usr/bin/env bash",
             "# Generated by t3-session-cleaner: restores missing rows into conversation_summaries.db",
@@ -2056,8 +2183,9 @@ def backup_summaries_to_trash(
             'BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"',
             f"TARGET={shlex.quote(str(sdb.resolve()))}",
             '[ -f "$TARGET" ] && [ ! -L "$TARGET" ] || { echo "ERROR: $TARGET not found." >&2; exit 1; }',
-            # acp_dir = userdata/providers/antigravity/<profile>/antigravity-acp; T3 holds userdata/statev2.sqlite.
-            f"STATE={shlex.quote(str((acp_dir.parents[3] / 'statev2.sqlite').resolve()))}",
+            # acp_dir = userdata/providers/antigravity/<profile>/antigravity-acp; T3 holds userdata/statev2.sqlite & server-owner.sqlite.
+            f"STATE={shlex.quote(str(userdata_resolved / 'statev2.sqlite'))}",
+            f"OWNER_LOCK={shlex.quote(str(userdata_resolved / OWNER_LOCK_FILENAME))}",
         ]
         if include_jetbox:
             restore_lines.extend([
@@ -2081,79 +2209,24 @@ def backup_summaries_to_trash(
         restore_lines.extend([
             'cd "$BUNDLE_DIR"',
             'PYTHON="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"',
-            '"$PYTHON" - "$BUNDLE_DIR/conversation_summaries.db" "$TARGET" "$STATE" "$JETBOX_BAK" "$JETBOX_TARGET" <<\'PY\'',
+            '"$PYTHON" - "$BUNDLE_DIR/conversation_summaries.db" "$TARGET" "$STATE" "$OWNER_LOCK" "$JETBOX_BAK" "$JETBOX_TARGET" <<\'PY\'',
             "import os, sqlite3, sys, tempfile, urllib.parse",
             "from pathlib import Path",
             "bak_db, dst_db = Path(sys.argv[1]), Path(sys.argv[2])",
-            "state_db = Path(sys.argv[3])",
-            "jb_bak = (bak_db.parent / sys.argv[4]) if sys.argv[4] else None",
-            "jb_dst = Path(sys.argv[5]) if sys.argv[5] else None",
-        ])
-        if is_linux:
-            restore_lines.extend([
-                "def check_proc_busy(paths):",
-                "    root = Path(os.environ.get('T3_CLEAN_PROC_ROOT', '').strip() or '/proc')",
-                "    if not root.is_dir():",
-                "        sys.exit(f'ERROR: T3 Code may still be running: procfs unavailable at {root}')",
-                "    self_fd = root / 'self' / 'fd'",
-                "    if not self_fd.is_dir(): self_fd = root / str(os.getpid()) / 'fd'",
-                "    try: os.listdir(self_fd)",
-                "    except OSError as exc: sys.exit(f'ERROR: T3 Code may still be running: {exc}')",
-                "    targets = []",
-                "    for p in paths:",
-                "        if p is None or not p.exists(): continue",
-                "        st = os.stat(p)",
-                "        targets.append(((st.st_dev, st.st_ino), str(p.resolve())))",
-                "    my_pid = str(os.getpid())",
-                "    for ent in os.scandir(root):",
-                "        if not ent.name.isdigit() or ent.name == my_pid: continue",
-                "        try: fds = os.scandir(os.path.join(ent.path, 'fd'))",
-                "        except OSError: continue",
-                "        with fds:",
-                "            for fd in fds:",
-                "                try:",
-                "                    st = os.stat(fd.path)",
-                "                    for key, real in targets:",
-                "                        if (st.st_dev, st.st_ino) == key:",
-                "                            sys.exit(f'ERROR: T3 Code may still be running: pid {ent.name} holds {real}')",
-                "                    continue",
-                "                except OSError: pass",
-                "                try:",
-                "                    lnk = os.readlink(fd.path)",
-                "                    if lnk.endswith(' (deleted)'): lnk = lnk[:-10]",
-                "                    for _, real in targets:",
-                "                        if lnk == real:",
-                "                            sys.exit(f'ERROR: T3 Code may still be running: pid {ent.name} holds {real}')",
-                "                except OSError: continue",
-                "check_proc_busy([dst_db, state_db if state_db.exists() else None, jb_dst])",
-            ])
-        restore_lines.extend([
+            "state_db, owner_db = Path(sys.argv[3]), Path(sys.argv[4])",
+            "jb_bak = (bak_db.parent / sys.argv[5]) if sys.argv[5] else None",
+            "jb_dst = Path(sys.argv[6]) if sys.argv[6] else None",
             "if not dst_db.is_file() or dst_db.is_symlink():",
             "    sys.exit(f'ERROR: {dst_db} not found.')",
-            "uri = 'file:' + urllib.parse.quote(str(dst_db.resolve()), safe='/:') + '?mode=rw'",
-            "conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)",
-            "try:",
-            "    conn.execute('ATTACH DATABASE ? AS bak', (str(bak_db.resolve()),))",
-            "    conn.execute('BEGIN IMMEDIATE')",
-            "    try:",
-            "        cur = conn.execute(",
-            "            'INSERT INTO main.conversation_summaries SELECT * FROM bak.conversation_summaries '",
-            "            'WHERE NOT EXISTS (SELECT 1 FROM main.conversation_summaries m '",
-            "            'WHERE m.conversation_id = bak.conversation_summaries.conversation_id)'",
-            "        )",
-            "        restored = cur.rowcount if cur.rowcount >= 0 else conn.execute('SELECT changes()').fetchone()[0]",
-            "        conn.execute('COMMIT')",
-            "    except Exception:",
-            "        conn.execute('ROLLBACK')",
-            "        raise",
-            "    finally:",
-            "        conn.execute('DETACH DATABASE bak')",
-            "finally:",
-            "    conn.close()",
-            "print(f'Restored {restored} missing row(s).')",
+            "if not bak_db.is_file() or bak_db.is_symlink():",
+            "    sys.exit(f'ERROR: {bak_db} not found.')",
         ])
         if include_jetbox:
             restore_lines.extend([
+                "if not jb_dst.is_file() or jb_dst.is_symlink():",
+                "    sys.exit(f'ERROR: {jb_dst} not found.')",
+                "if not jb_bak.is_file() or jb_bak.is_symlink():",
+                "    sys.exit(f'ERROR: {jb_bak} not found.')",
                 "def rv(b, p, e):",
                 "    v = s = 0",
                 "    for c in range(10):",
@@ -2187,6 +2260,7 @@ def backup_summaries_to_trash(
                 "            else: raise ValueError(f'unexpected map field {(efn, ewt2)}')",
                 "        out.append((fn, k, b[st:ve])); p = ve",
                 "    return out",
+                "# Validate both .pb files before opening or mutating SQLite.",
                 "dst_bytes = jb_dst.read_bytes()",
                 "dst_entries = parse(dst_bytes)",
                 "bak_entries = parse(jb_bak.read_bytes())",
@@ -2195,6 +2269,90 @@ def backup_summaries_to_trash(
                 "for fn, k, raw in bak_entries:",
                 "    if (fn, k) not in seen:",
                 "        seen.add((fn, k)); add.append((fn, raw))",
+            ])
+        restore_lines.extend([
+            "def check_owner_lock(path, require_exists):",
+            "    if path.is_symlink():",
+            "        sys.exit(f'ERROR: cannot verify T3 is closed: {path} is a symlink.')",
+            "    if not path.exists():",
+            "        if require_exists:",
+            "            sys.exit(f'ERROR: cannot verify T3 is closed: {path} not found.')",
+            "        return",
+            "    if not path.is_file():",
+            "        sys.exit(f'ERROR: cannot verify T3 is closed: {path} is not a regular file.')",
+            "    uri = 'file:' + urllib.parse.quote(str(path.resolve()), safe='/:') + '?mode=ro'",
+            "    c = None",
+            "    try:",
+            "        c = sqlite3.connect(uri, uri=True, timeout=0.0)",
+            "        c.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchall()",
+            "    except sqlite3.OperationalError as exc:",
+            "        msg = str(exc).lower()",
+            "        if 'locked' in msg or 'busy' in msg:",
+            "            sys.exit('ERROR: T3 Code may still be running: server-owner.sqlite is locked.')",
+            "        sys.exit(f'ERROR: cannot verify T3 is closed ({exc}).')",
+            "    except (sqlite3.Error, OSError) as exc:",
+            "        sys.exit(f'ERROR: cannot verify T3 is closed ({exc}).')",
+            "    finally:",
+            "        if c is not None: c.close()",
+        ])
+        if is_linux:
+            restore_lines.extend([
+                "def check_proc_busy(paths):",
+                "    root = Path(os.environ.get('T3_CLEAN_PROC_ROOT', '').strip() or '/proc')",
+                "    if not root.is_dir():",
+                "        sys.exit(f'ERROR: T3 Code may still be running: procfs unavailable at {root}')",
+                "    self_fd = root / 'self' / 'fd'",
+                "    if not self_fd.is_dir(): self_fd = root / str(os.getpid()) / 'fd'",
+                "    try: os.listdir(self_fd)",
+                "    except OSError as exc: sys.exit(f'ERROR: T3 Code may still be running: {exc}')",
+                "    targets = []",
+                "    for p in paths:",
+                "        if p is None or not p.exists(): continue",
+                "        st = os.stat(p)",
+                "        targets.append(((st.st_dev, st.st_ino), str(p.resolve())))",
+                "    my_pid = str(os.getpid())",
+                "    for ent in os.scandir(root):",
+                "        if not ent.name.isdigit() or ent.name == my_pid: continue",
+                "        try: fds = os.scandir(os.path.join(ent.path, 'fd'))",
+                "        except OSError: continue",
+                "        with fds:",
+                "            for fd in fds:",
+                "                try:",
+                "                    st = os.stat(fd.path)",
+                "                    for key, real in targets:",
+                "                        if (st.st_dev, st.st_ino) == key:",
+                "                            sys.exit(f'ERROR: T3 Code may still be running: pid {ent.name} holds {real}')",
+                "                except OSError: continue",
+                "check_proc_busy([dst_db, state_db if state_db.exists() else None, jb_dst])",
+                "check_owner_lock(owner_db, require_exists=True)",
+            ])
+        else:
+            restore_lines.append("check_owner_lock(owner_db, require_exists=False)")
+        restore_lines.extend([
+            "uri = 'file:' + urllib.parse.quote(str(dst_db.resolve()), safe='/:') + '?mode=rw'",
+            "conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)",
+            "try:",
+            "    conn.execute('ATTACH DATABASE ? AS bak', (str(bak_db.resolve()),))",
+            "    conn.execute('BEGIN IMMEDIATE')",
+            "    try:",
+            "        cur = conn.execute(",
+            "            'INSERT INTO main.conversation_summaries SELECT * FROM bak.conversation_summaries '",
+            "            'WHERE NOT EXISTS (SELECT 1 FROM main.conversation_summaries m '",
+            "            'WHERE m.conversation_id = bak.conversation_summaries.conversation_id)'",
+            "        )",
+            "        restored = cur.rowcount if cur.rowcount >= 0 else conn.execute('SELECT changes()').fetchone()[0]",
+            "        conn.execute('COMMIT')",
+            "    except Exception:",
+            "        conn.execute('ROLLBACK')",
+            "        raise",
+            "    finally:",
+            "        conn.execute('DETACH DATABASE bak')",
+            "finally:",
+            "    conn.close()",
+            "print(f'Restored {restored} missing row(s).')",
+        ])
+        if include_jetbox:
+            restore_lines.extend([
                 "if add:",
                 "    mode = jb_dst.stat().st_mode & 0o777",
                 "    tmp = None",
@@ -2212,7 +2370,7 @@ def backup_summaries_to_trash(
         restore_path = bundle_dir / "restore.sh"
         restore_path.write_text(restore_sh, encoding="utf-8")
         restore_path.chmod(0o755)
-        return send_bundle_to_trash(bundle_dir, label="backup trash")
+        return send_bundle_to_trash(bundle_dir, label="backup trash", tr=tr)
     except Exception:
         shutil.rmtree(bundle_dir, ignore_errors=True)
         raise
@@ -2221,7 +2379,12 @@ def backup_summaries_to_trash(
 
 
 def prune_summaries_db(
-    acp_dir: Path, remove_ids: List[str], *, multi_profile: bool = False
+    acp_dir: Path,
+    remove_ids: List[str],
+    *,
+    multi_profile: bool = False,
+    skip_lsof: bool = False,
+    tr: Optional[Translator] = None,
 ) -> Tuple[int, int, str]:
     sdb = acp_dir / "conversation_summaries.db"
     if not sdb.is_file() or not remove_ids:
@@ -2245,8 +2408,21 @@ def prune_summaries_db(
             removed_pb_count = removed_pb_summaries or (len(pb_entries) - len(kept_chunks))
 
     backup_name = backup_summaries_to_trash(
-        acp_dir, multi_profile=multi_profile, include_jetbox=(kept_pb_bytes is not None)
+        acp_dir, multi_profile=multi_profile, include_jetbox=(kept_pb_bytes is not None), tr=tr
     )
+    # Re-check T3 ownership right after backup so a T3 start during backup blocks writes cleanly.
+    userdata_dir = acp_dir.parents[3]
+    owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
+    if owner_busy:
+        raise SummariesPruneError("T3 Code started during backup (server-owner.sqlite is locked)", backup_name)
+    if owner_err:
+        raise SummariesPruneError(f"cannot verify T3 is closed ({owner_err})", backup_name)
+    if platform_family() == "darwin" and not (userdata_dir / OWNER_LOCK_FILENAME).exists() and not skip_lsof:
+        state_open, state_err = inspect_file_open(userdata_dir / "statev2.sqlite")
+        if state_open or state_err:
+            raise SummariesPruneError(
+                f"T3 Code started during backup ({state_err or 'statev2.sqlite is open'})", backup_name
+            )
     conn = sqlite3.connect(str(sdb), timeout=5.0)
     try:
         cur = conn.cursor()
@@ -2317,11 +2493,13 @@ def build_plan(
     min_age_hours: float,
     skip_lsof: bool,
 ) -> Tuple[T3State, List[ProfileReport]]:
-    platform_family()
     userdata_dir = t3_home / "userdata"
     state_db = verify_t3_contract(userdata_dir)
     state = load_t3_state(state_db)
-    t3_db_open, t3_lsof_err = (False, None) if skip_lsof else inspect_file_open(state_db)
+    owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
+    state_open, state_err = (False, None) if skip_lsof else inspect_file_open(state_db)
+    t3_db_open = owner_busy or state_open
+    t3_lsof_err = owner_err or state_err
     profiles = discover_antigravity_profiles(userdata_dir)
 
     now = time.time()
@@ -2329,6 +2507,7 @@ def build_plan(
     reports: List[ProfileReport] = []
     total_disk_sessions = 0
     total_active_matches = 0
+    collect_inodes = (not skip_lsof) and platform_family() == "linux"
 
     for profile_name, acp_dir in profiles:
         summaries_exists, summaries = read_summary_index(acp_dir)
@@ -2347,12 +2526,22 @@ def build_plan(
 
         disk_map = scan_disk_sessions(acp_dir)
         total_disk_sessions += len(disk_map)
-        open_uuids, summaries_open, lsof_err = (set(), False, None) if skip_lsof else inspect_open_handles(acp_dir)
+        measured: Dict[str, Tuple[int, float]] = {}
+        session_inodes: Optional[Dict[Tuple[int, int], Set[str]]] = {} if collect_inodes else None
+        for uid, paths in disk_map.items():
+            inode_sink: Optional[Set[Tuple[int, int]]] = set() if collect_inodes else None
+            measured[uid] = measure_paths(paths, inode_sink=inode_sink)
+            if session_inodes is not None and inode_sink:
+                for key in inode_sink:
+                    session_inodes.setdefault(key, set()).add(uid)
+        open_uuids, summaries_open, lsof_err = (
+            (set(), False, None) if skip_lsof else inspect_open_handles(acp_dir, session_inodes=session_inodes)
+        )
         staging_leftovers = scan_staging_leftovers(acp_dir)
 
         sessions: List[SessionRecord] = []
         for uid, paths in disk_map.items():
-            size_bytes, latest_mtime = measure_paths(paths)
+            size_bytes, latest_mtime = measured[uid]
             agy_row = summaries.get(uid)
             agy_title = agy_row.title if agy_row else ""
             if uid in active_map:
@@ -2428,7 +2617,7 @@ def reverify_before_execute(
     for s in chosen:
         err = lsof_errors.get(s.acp_dir)
         if err and not skip_lsof:
-            blocked.append((s, f"open-file check ({err})"))
+            blocked.append((s, tr("rev_open_check", err=sanitize_display_text(err))))
             continue
         cur = fresh_by_key.get((s.acp_dir, s.uuid))
         if cur is None:
@@ -2535,7 +2724,9 @@ def format_plain_session_row(
 # ------------------------- CLI Static Report -------------------------
 
 
-def print_report(reports: List[ProfileReport], args: argparse.Namespace, st: Style, tr: Translator) -> None:
+def print_report(
+    reports: List[ProfileReport], args: argparse.Namespace, st: Style, tr: Translator, t3_home: Path
+) -> None:
     now = time.time()
     width = term_width()
     inner_w = width - 6
@@ -2551,7 +2742,8 @@ def print_report(reports: List[ProfileReport], args: argparse.Namespace, st: Sty
     print(box_bottom(st, inner_w))
 
     if not reports:
-        print(f"\n  {st.subtle(tr('no_profiles'))}")
+        profiles_path = sanitize_display_text(str(t3_home / "userdata" / "providers" / "antigravity"))
+        print(f"\n  {st.subtle(tr('no_profiles', path=profiles_path))}")
         return
 
     for rep in reports:
@@ -2565,7 +2757,7 @@ def print_report(reports: List[ProfileReport], args: argparse.Namespace, st: Sty
 
         print(f"\n  {st.hi('Profile')} {st.accent(rep.profile_name[:12])}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
         if rep.lsof_error:
-            print(f"  {st.yellow('⚠ open-file check: ' + rep.lsof_error)}")
+            print(f"  {st.yellow('⚠ ' + tr('open_check_warn', err=sanitize_display_text(rep.lsof_error)))}")
         if rep.staging_leftovers:
             for warn in format_staging_warnings(rep.staging_leftovers, tr):
                 print(f"  {st.yellow('⚠ ' + warn)}")
@@ -3654,13 +3846,14 @@ def _run_cleanup(
                         add_warn(tr("skip_idx_staging", p=rep.profile_name[:12], path=str(rep.acp_dir.parent / ".t3-clean-staging")))
                         continue
 
-                    if (rep.t3_db_open or rep.t3_lsof_error or rep.lsof_error or rep.summaries_open
-                            or is_profile_in_use_by_process(rep.acp_dir.parent)):
+                    if rep.t3_db_open or rep.summaries_open or is_profile_in_use_by_process(rep.acp_dir.parent):
                         add_warn(tr("skip_idx_busy", p=rep.profile_name[:12]))
+                    elif rep.t3_lsof_error or rep.lsof_error:
+                        add_warn(tr("skip_idx_unverified", err=sanitize_display_text(rep.t3_lsof_error or rep.lsof_error)))
                     else:
                         try:
                             removed_rows, removed_proto, backup_name = prune_summaries_db(
-                                rep.acp_dir, safe_ids, multi_profile=multi_profile
+                                rep.acp_dir, safe_ids, multi_profile=multi_profile, skip_lsof=skip_lsof, tr=tr
                             )
                             out.pruned_rows += removed_rows
                             if removed_proto > 0:
@@ -3887,13 +4080,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty()):
         return run_interactive_menu(t3_home, reports, args, st, tr)
 
-    print_report(reports, args, st, tr)
+    print_report(reports, args, st, tr, t3_home)
     if not args.apply:
         return 0
 
     for rep in reports:
         if rep.lsof_error and not args.skip_lsof:
-            print(f"\n{st.bold_red('ERROR: ')}open-file check failed ({rep.lsof_error}); refusing --apply.", file=sys.stderr)
+            print(
+                f"\n{st.bold_red('ERROR: ')}{tr('err_open_check_apply', err=sanitize_display_text(rep.lsof_error))}",
+                file=sys.stderr,
+            )
             return 2
 
     chosen = [s for rep in reports for s in rep.sessions if s.selected]
