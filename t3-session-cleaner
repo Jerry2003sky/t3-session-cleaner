@@ -55,9 +55,12 @@ STRICT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 STATE_DB_RE = re.compile(r"^statev(\d+)\.sqlite$")
 CONV_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".meta", ".pb")
 SQLITE_SIDECAR_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal")
+MANAGED_SESSION_DIRS = ("conversations", "brain", "annotations")
 ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ANSI_ESC_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Directional overrides/isolates and zero-width space/BOM chars (keeps U+200D ZWJ for emoji sequences).
+BIDI_ZW_RE = re.compile(r"[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
 
 REQUIRED_SCHEMA: Dict[str, Set[str]] = {
     "orchestration_v2_projection_threads": {
@@ -216,6 +219,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_transfer": "上下文待传",
         "note_outbox": "待执行任务",
         "note_super": "历史旧版",
+        "note_super_subagent": "旧版子代理",
         "note_unknown": "无线程关联",
         "note_locked": "占用中",
         "note_cooldown": "冷静期内",
@@ -270,9 +274,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_started_lock": "备份期间检测到 T3 Code 已启动（server-owner.sqlite 已被锁定）",
         "prune_err_unverified": "备份后无法确认 T3 是否已退出（{err}）",
         "prune_err_started_open": "备份期间检测到 T3 Code 已启动或文件被占用（{err}）",
+        "prune_err_sdb_changed": "备份期间 conversation_summaries.db 已被替换或移除",
+        "prune_err_pb_changed": "备份期间 jetbox_summaries_proto.pb 已被修改或移除",
         "no_work": "没有可执行的清理项。",
         "confirm_nontty": "ERROR: 非交互终端下执行 --apply 必须显式传入 -y / --yes。",
         "confirm_trash_prompt": "  确认打包移入废纸篓？[y/N]：",
+        "confirm_prune_prompt": "  确认备份后清理失效索引？[y/N]：",
         "cancelled": "已取消，未改动任何文件。",
         "upd_checking": "正在检查 GitHub 最新版本…",
         "upd_up_to_date": "当前已是最新版本：v{cur}（最新 Release：v{latest}）。",
@@ -410,6 +417,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_transfer": "Transfer",
         "note_outbox": "Queued task",
         "note_super": "Superseded",
+        "note_super_subagent": "Old subagent",
         "note_unknown": "Unlinked",
         "note_locked": "In use",
         "note_cooldown": "Cooldown",
@@ -464,9 +472,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_started_lock": "T3 Code started during backup (server-owner.sqlite is locked)",
         "prune_err_unverified": "cannot verify T3 is closed after backup ({err})",
         "prune_err_started_open": "T3 Code started during backup ({err})",
+        "prune_err_sdb_changed": "conversation_summaries.db was replaced or removed during backup",
+        "prune_err_pb_changed": "jetbox_summaries_proto.pb was modified or removed during backup",
         "no_work": "Nothing to clean.",
         "confirm_nontty": "ERROR: non-interactive --apply requires -y / --yes.",
         "confirm_trash_prompt": "  Move bundled folder to Trash? [y/N]: ",
+        "confirm_prune_prompt": "  Back up and prune stale index entries? [y/N]: ",
         "cancelled": "Cancelled. No files changed.",
         "upd_checking": "Checking latest GitHub release...",
         "upd_up_to_date": "Already up to date: v{cur} (latest release: v{latest}).",
@@ -863,13 +874,39 @@ def open_readonly_sqlite(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=5.0)
 
 
-def sanitize_display_text(text: Optional[str]) -> str:
+def sanitize_message_text(text: Optional[str]) -> str:
+    """Strip terminal control/ANSI/bidi chars and flatten newlines without collapsing literal spaces."""
     if not text:
         return ""
     cleaned = re.sub(r"[\t\r\n]+", " ", text)
     cleaned = ANSI_ESC_RE.sub("", cleaned)
     cleaned = CTRL_CHAR_RE.sub("", cleaned)
-    return " ".join(cleaned.split())
+    return BIDI_ZW_RE.sub("", cleaned)
+
+
+def sanitize_display_text(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    return " ".join(sanitize_message_text(text).split())
+
+
+def is_safe_literal_path(raw: str) -> bool:
+    return (
+        raw.isprintable()
+        and not CTRL_CHAR_RE.search(raw)
+        and not ANSI_ESC_RE.search(raw)
+        and not BIDI_ZW_RE.search(raw)
+    )
+
+
+def escape_display_path(raw: str) -> str:
+    """Keep literal consecutive spaces while escaping control, non-printable, or bidi/zero-width chars."""
+    if is_safe_literal_path(raw):
+        return raw
+    return "".join(
+        ch if (ch.isprintable() and not CTRL_CHAR_RE.match(ch) and not BIDI_ZW_RE.match(ch)) else repr(ch)[1:-1]
+        for ch in raw
+    )
 
 
 def pick_best_title(t3_title: str, agy_title: str) -> str:
@@ -1015,6 +1052,7 @@ def load_t3_state(db_path: Path) -> T3State:
                 del_title = "" if (title or "").strip() == PURGED_THREAD_TITLE else (title or "")
                 deleted_threads[tid] = (del_title, str(deleted_at))
 
+        recovered_deleted_titles: Dict[str, str] = {}
         for tid, provider, ptid, pjson in cur.execute(
             "SELECT thread_id, provider, provider_thread_id, payload_json "
             "FROM orchestration_v2_projection_provider_threads"
@@ -1038,13 +1076,20 @@ def load_t3_state(db_path: Path) -> T3State:
                 if not title:
                     native_meta = payload.get("nativeMetadata")
                     meta_title = native_meta.get("title") if isinstance(native_meta, dict) else None
-                    if isinstance(meta_title, str) and meta_title.strip() != PURGED_THREAD_TITLE:
+                    if isinstance(meta_title, str) and meta_title.strip() and meta_title.strip() != PURGED_THREAD_TITLE:
                         title = meta_title
+                        # Defer backfill until all provider_threads rows are read so sibling sessions keep their own titles.
+                        recovered_deleted_titles.setdefault(tid, meta_title)
                 detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
                 if is_uuid(native_id):
                     mark_deleted(native_id, detail, title, deleted_at)
                 elif m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
                     mark_deleted(m.group(1), detail, title, deleted_at)
+
+        for tid, recovered_title in recovered_deleted_titles.items():
+            cur_title, deleted_at = deleted_threads[tid]
+            if not cur_title:
+                deleted_threads[tid] = (recovered_title, deleted_at)
 
         for tid, provider, pjson in cur.execute(
             "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
@@ -1253,11 +1298,19 @@ def expand_deleted_descendants(
 
 
 def scan_disk_sessions(acp_dir: Path) -> Dict[str, List[Path]]:
+    for sub_name in MANAGED_SESSION_DIRS:
+        sub_dir = acp_dir / sub_name
+        if sub_dir.is_symlink():
+            raise ContractError(
+                f"Managed session directory '{sub_name}' under {escape_display_path(str(acp_dir))} "
+                "is a symlink; refusing to run."
+            )
+
     found: Dict[str, List[Path]] = {}
     conv_dir = acp_dir / "conversations"
     if conv_dir.is_dir():
         for entry in conv_dir.iterdir():
-            if entry.is_symlink():
+            if entry.is_symlink() or not entry.is_file():
                 continue
             for suf in CONV_SUFFIXES:
                 if entry.name.endswith(suf):
@@ -1429,7 +1482,10 @@ def _darwin_inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optiona
     lsof_bin = shutil.which("lsof")
     if not lsof_bin:
         return set(), True, "lsof not found in PATH"
-    res = subprocess.run([lsof_bin, "-n", "-P", "-F", "n", "+D", str(acp_dir)], capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run([lsof_bin, "-n", "-P", "-F", "n", "+D", str(acp_dir)], capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return set(), True, str(exc) or "failed to start lsof"
     if res.returncode not in (0, 1) or (res.returncode == 1 and res.stderr.strip()):
         return set(), True, res.stderr.strip() or f"lsof exited with code {res.returncode}"
     open_uuids: Set[str] = set()
@@ -1518,7 +1574,10 @@ def _darwin_inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
     lsof_bin = shutil.which("lsof")
     if not lsof_bin:
         return True, "lsof not found in PATH"
-    res = subprocess.run([lsof_bin, "-n", "-P", "-F", "p", "--", str(path)], capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run([lsof_bin, "-n", "-P", "-F", "p", "--", str(path)], capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return True, str(exc) or "failed to start lsof"
     if res.returncode == 1 and not res.stderr.strip():
         return False, None
     if res.returncode != 0:
@@ -1573,17 +1632,32 @@ def inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
     return _darwin_inspect_file_open(path)
 
 
+def _profile_proc_needles(profile_dir: Path) -> List[str]:
+    """Match either the resolved full profile path or its logical /providers/antigravity/<name> segment."""
+    resolved = str(profile_dir.resolve()).rstrip("/")
+    logical = f"/providers/antigravity/{profile_dir.name}"
+    needles = [resolved]
+    if logical not in needles:
+        needles.append(logical)
+    return needles
+
+
 def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optional[str]]:
     ps_bin = shutil.which("ps")
     if not ps_bin:
         return True, "ps not found in PATH"
+    # Force UTF-8 locale on ps alone so non-ASCII paths are not escaped under LC_ALL=C, and tolerate bad bytes.
+    ps_env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
     try:
-        res = subprocess.run([ps_bin, "-e", "-o", "pid=,args="], capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            [ps_bin, "-e", "-o", "pid=,args="],
+            capture_output=True, encoding="utf-8", errors="replace", env=ps_env, check=False,
+        )
     except OSError as exc:
         return True, str(exc) or "failed to start ps"
     if res.returncode != 0:
         return True, res.stderr.strip() or f"ps exited with code {res.returncode}"
-    needle = str(profile_dir.resolve())
+    patterns = [re.compile(re.escape(n) + r"(?![A-Za-z0-9_.-])") for n in _profile_proc_needles(profile_dir)]
     my_pid = os.getpid()
     for line in res.stdout.splitlines():
         parts = line.strip().split(None, 1)
@@ -1595,7 +1669,7 @@ def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optio
             continue
         if pid == my_pid:
             continue
-        if needle in parts[1]:
+        if any(pat.search(parts[1]) for pat in patterns):
             return True, None
     return False, None
 
@@ -1607,7 +1681,10 @@ def _linux_is_profile_in_use_by_process(
     err = _verify_proc_readable(root)
     if err is not None:
         return True, err
-    needle = str(profile_dir.resolve()).encode("utf-8", errors="surrogateescape")
+    patterns = [
+        re.compile(re.escape(n.encode("utf-8", errors="surrogateescape")) + rb"(?![A-Za-z0-9_.-])")
+        for n in _profile_proc_needles(profile_dir)
+    ]
     my_pid = str(os.getpid())
     try:
         entries = list(os.scandir(root))
@@ -1620,7 +1697,7 @@ def _linux_is_profile_in_use_by_process(
             raw = Path(entry.path, "cmdline").read_bytes()
         except OSError:
             continue
-        if needle in raw:
+        if any(pat.search(raw) for pat in patterns):
             return True, None
     return False, None
 
@@ -1673,15 +1750,11 @@ def _validate_private_trash_dir(path: Path, expected_dev: int, uid: int, tr: Tra
     mode = stat.S_IMODE(st.st_mode)
     if (mode & 0o077) != 0 or not os.access(path, os.W_OK | os.X_OK):
         # Preserve literal consecutive spaces for copy-pasteable chmod; omit command if path has control/non-printable chars.
-        if raw_p.isprintable() and not CTRL_CHAR_RE.search(raw_p) and not ANSI_ESC_RE.search(raw_p):
+        if is_safe_literal_path(raw_p):
             raise RuntimeError(
                 tr("trash_err_home_mode", path=raw_p, mode=f"{mode:04o}", qpath=shlex.quote(raw_p))
             )
-        escaped_p = "".join(
-            ch if (ch.isprintable() and not CTRL_CHAR_RE.match(ch)) else repr(ch)[1:-1]
-            for ch in raw_p
-        )
-        raise RuntimeError(tr("trash_err_home_mode_manual", path=escaped_p, mode=f"{mode:04o}"))
+        raise RuntimeError(tr("trash_err_home_mode_manual", path=escape_display_path(raw_p), mode=f"{mode:04o}"))
 
 
 def _ensure_linux_home_trash(home_trash: Path, expected_dev: int, tr: Translator) -> Path:
@@ -1776,7 +1849,11 @@ def _linux_run_gio_trash(bundle_dir: Path, tr: Translator) -> str:
     gio_bin = shutil.which("gio")
     if not gio_bin:
         raise RuntimeError(tr("trash_err_cross_no_gio"))
-    res = subprocess.run([gio_bin, "trash", "--", str(bundle_dir)], capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run([gio_bin, "trash", "--", str(bundle_dir)], capture_output=True, text=True, check=False)
+    except OSError as exc:
+        detail = sanitize_display_text(str(exc)) or "failed to start gio"
+        raise RuntimeError(tr("trash_err_cross_gio_failed", detail=detail)) from exc
     if res.returncode == 0 and not bundle_dir.exists():
         return bundle_dir.name
     detail = sanitize_display_text(res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}")
@@ -1829,10 +1906,15 @@ def send_bundle_to_trash(
     override = trash_bin_override()
     if override is not None or platform_family() == "darwin":
         trash_bin = override or trash_bin_path()
-        res = subprocess.run([str(trash_bin), "--stopOnError", str(bundle_dir)], capture_output=True, text=True, check=False)
+        try:
+            res = subprocess.run([str(trash_bin), "--stopOnError", str(bundle_dir)], capture_output=True, text=True, check=False)
+        except OSError as exc:
+            raise RuntimeError(f"{label} failed: {sanitize_display_text(str(exc)) or 'failed to start trash'}") from exc
         if res.returncode != 0:
-            detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+            detail = sanitize_display_text(res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}")
             raise RuntimeError(f"{label} failed: {detail}")
+        if bundle_dir.exists() or bundle_dir.is_symlink():
+            raise RuntimeError(f"{label} failed: bundle still exists in staging after exit 0")
         return bundle_dir.name
     return _linux_send_to_trash(bundle_dir, label, tr=tr)
 
@@ -1890,7 +1972,7 @@ def format_staging_warnings(leftovers: Sequence[Path], tr: Translator) -> List[s
     warnings: List[str] = []
     for entry in leftovers:
         key = "staging_warn_restore" if (entry.is_dir() and (entry / "restore.sh").is_file()) else "staging_warn_plain"
-        warnings.append(tr(key, path=str(entry)))
+        warnings.append(tr(key, path=escape_display_path(str(entry))))
     return warnings
 
 
@@ -1959,6 +2041,28 @@ def build_restore_script(entries: List[dict], acp_resolved: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _check_managed_session_path(acp_resolved: Path, rel: Path) -> Optional[str]:
+    """Verify managed parent directories and target under acp_resolved have not been swapped to symlinks."""
+    if not rel.parts or rel.parts[0] not in MANAGED_SESSION_DIRS:
+        return f"path {escape_display_path(rel.as_posix())} is outside managed session directories"
+    cur = acp_resolved
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return f"managed directory {escape_display_path(str(cur))} became a symlink"
+        if cur.exists() and not cur.is_dir():
+            return f"managed directory {escape_display_path(str(cur))} is not a directory"
+    expected_parent = acp_resolved / rel.parent
+    if expected_parent.exists() and expected_parent.resolve() != expected_parent:
+        return f"managed parent {escape_display_path(str(expected_parent))} resolved outside managed directory"
+    target = acp_resolved / rel
+    if target.is_symlink():
+        return f"session path {escape_display_path(str(target))} became a symlink"
+    if target.exists() and target.resolve() != target:
+        return f"session path {escape_display_path(str(target))} resolved outside managed directory"
+    return None
+
+
 def trash_profile_bundle(
     acp_dir: Path,
     sessions: List[SessionRecord],
@@ -1972,11 +2076,11 @@ def trash_profile_bundle(
     suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
     staging_parent, bundle_dir = create_staging_bundle(acp_dir, f"t3-session-cleaner-{ts}{suffix}")
     acp_resolved = acp_dir.resolve()
-    moved_items: List[Tuple[str, Path, Path]] = []
+    moved_items: List[Tuple[str, Path, Path, Path]] = []
     manifest_dsts_by_uid: Dict[str, Set[Path]] = {}
 
     try:
-        planned_moves: List[Tuple[str, Path, Path]] = []
+        planned_moves: List[Tuple[str, Path, Path, Path]] = []
         manifest_files: List[dict] = []
         manifest_sessions: List[dict] = []
         for s in sessions:
@@ -1985,16 +2089,22 @@ def trash_profile_bundle(
                 "detail": resolve_note(s.detail, tr), "size_bytes": s.size_bytes,
             })
             for src in s.paths:
-                if not src.exists() and not src.is_symlink():
+                try:
+                    rel = src.relative_to(acp_dir)
+                except ValueError:
+                    rel = src.relative_to(acp_resolved)
+                # Validate managed parent directories before checking file existence so empty-target symlink swaps fail closed.
+                path_err = _check_managed_session_path(acp_resolved, rel)
+                if path_err is not None:
+                    raise RuntimeError(path_err)
+                orig_path = acp_resolved / rel
+                if not orig_path.exists():
                     continue
-                orig_resolved = src.resolve()
-                rel = orig_resolved.relative_to(acp_resolved)
                 dst = bundle_dir / rel
-                planned_moves.append((s.uuid, src, dst))
-                manifest_dsts_by_uid.setdefault(s.uuid, set()).add(orig_resolved)
-                rel_posix = rel.as_posix()
+                planned_moves.append((s.uuid, rel, orig_path, dst))
+                manifest_dsts_by_uid.setdefault(s.uuid, set()).add(orig_path)
                 manifest_files.append({
-                    "uuid": s.uuid, "bundle_relpath": rel_posix, "original_path": str(orig_resolved),
+                    "uuid": s.uuid, "bundle_relpath": rel.as_posix(), "original_path": str(orig_path),
                 })
 
         # Write manifest.json and restore.sh inside try BEFORE moving any files so failures stay recoverable.
@@ -2010,12 +2120,15 @@ def trash_profile_bundle(
         restore_path.write_text(build_restore_script(manifest_files, acp_resolved), encoding="utf-8")
         restore_path.chmod(0o755)
 
-        for uid, src, dst in planned_moves:
-            if not src.exists() and not src.is_symlink():
+        for uid, rel, orig_path, dst in planned_moves:
+            path_err = _check_managed_session_path(acp_resolved, rel)
+            if path_err is not None:
+                raise RuntimeError(path_err)
+            if not orig_path.exists():
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(src, dst)
-            moved_items.append((uid, src, dst))
+            os.rename(orig_path, dst)
+            moved_items.append((uid, rel, orig_path, dst))
 
         return send_bundle_to_trash(bundle_dir, label="trash", tr=tr)
     except Exception as exc:
@@ -2023,24 +2136,25 @@ def trash_profile_bundle(
             shutil.rmtree(bundle_dir, ignore_errors=True)
             raise
 
-        moved_by_uid: Dict[str, List[Tuple[Path, Path]]] = {}
-        for uid, src, dst in moved_items:
-            moved_by_uid.setdefault(uid, []).append((src, dst))
+        moved_by_uid: Dict[str, List[Tuple[Path, Path, Path]]] = {}
+        for uid, rel, src, dst in moved_items:
+            moved_by_uid.setdefault(uid, []).append((rel, src, dst))
 
         failed_rollback: List[Path] = []
         missing_paths: List[Path] = []
         for uid, pairs in moved_by_uid.items():
             # Detect files gone from both staging and original location (e.g. trash moved bundle then exited non-zero).
-            for src, dst in pairs:
+            for _rel, src, dst in pairs:
                 dst_here = dst.exists() or dst.is_symlink()
                 src_here = src.exists() or src.is_symlink()
                 if not dst_here and not src_here:
                     missing_paths.append(src)
 
-            # Mirror restore.sh UUID-group conflict rules so rollback never mixes old WAL sidecars with recreated DBs.
+            # Never roll back across a swapped symlink or mix old WAL sidecars with recreated DBs.
             conflict = any(
-                (dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink())
-                for src, dst in pairs
+                _check_managed_session_path(acp_resolved, rel) is not None
+                or ((dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink()))
+                for rel, src, dst in pairs
             )
             if not conflict:
                 known = manifest_dsts_by_uid.get(uid, set())
@@ -2051,12 +2165,12 @@ def trash_profile_bundle(
                         break
 
             if conflict:
-                for _src, dst in pairs:
+                for _rel, _src, dst in pairs:
                     if dst.exists() or dst.is_symlink():
                         failed_rollback.append(dst)
                 continue
 
-            for src, dst in reversed(pairs):
+            for _rel, src, dst in reversed(pairs):
                 if not dst.exists() and not dst.is_symlink():
                     continue
                 try:
@@ -2080,13 +2194,15 @@ def trash_profile_bundle(
 def verify_summaries_contract(conn: sqlite3.Connection) -> None:
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
     if tables != ["conversation_summaries"]:
+        clean_tables = ", ".join(sanitize_display_text(t) for t in tables) or "none"
         raise ContractError(
-            f"conversation_summaries.db has unexpected tables ({', '.join(tables) or 'none'}); "
+            f"conversation_summaries.db has unexpected tables ({clean_tables}); "
             "skipped index prune to protect data integrity."
         )
     triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()]
     if triggers:
-        raise ContractError(f"conversation_summaries.db contains trigger(s) ({', '.join(triggers)}); skipped index prune.")
+        clean_triggers = ", ".join(sanitize_display_text(t) for t in triggers)
+        raise ContractError(f"conversation_summaries.db contains trigger(s) ({clean_triggers}); skipped index prune.")
     if conn.execute("PRAGMA foreign_key_list(conversation_summaries)").fetchall():
         raise ContractError("conversation_summaries.db has foreign key constraints; skipped index prune.")
 
@@ -2138,15 +2254,7 @@ def _parse_pb_map_entry_key(buf: bytes, start: int, end: int, expected_val_wt: i
     return key
 
 
-def parse_jetbox_summaries_pb(path: Path) -> List[Tuple[int, str, bytes]]:
-    """Fail-closed wire-level parser for jetbox_summaries_pb.SummariesState.
-
-    Preserves each top-level map entry's exact raw bytes so kept CascadeTrajectorySummary
-    messages are never re-encoded; rejects unknown top-level fields or malformed wire data.
-    """
-    if path.is_symlink() or not path.is_file():
-        raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} is not a regular file; skipped index prune.")
-    buf = path.read_bytes()
+def _parse_jetbox_summaries_pb_bytes(buf: bytes) -> List[Tuple[int, str, bytes]]:
     entries: List[Tuple[int, str, bytes]] = []
     pos = 0
     end = len(buf)
@@ -2166,6 +2274,17 @@ def parse_jetbox_summaries_pb(path: Path) -> List[Tuple[int, str, bytes]]:
         entries.append((fn, key, buf[entry_start:val_end]))
         pos = val_end
     return entries
+
+
+def parse_jetbox_summaries_pb(path: Path) -> List[Tuple[int, str, bytes]]:
+    """Fail-closed wire-level parser for jetbox_summaries_pb.SummariesState.
+
+    Preserves each top-level map entry's exact raw bytes so kept CascadeTrajectorySummary
+    messages are never re-encoded; rejects unknown top-level fields or malformed wire data.
+    """
+    if path.is_symlink() or not path.is_file():
+        raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} is not a regular file; skipped index prune.")
+    return _parse_jetbox_summaries_pb_bytes(path.read_bytes())
 
 
 def _write_bytes_atomic(path: Path, data: bytes, *, min_mode: int = 0) -> None:
@@ -2356,18 +2475,28 @@ def _build_summaries_restore_script(
         "conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)",
         "try:",
         "    conn.execute('ATTACH DATABASE ? AS bak', (str(bak_db.resolve()),))",
-        "    conn.execute('BEGIN IMMEDIATE')",
         "    try:",
-        "        cur = conn.execute(",
-        "            'INSERT INTO main.conversation_summaries SELECT * FROM bak.conversation_summaries '",
-        "            'WHERE NOT EXISTS (SELECT 1 FROM main.conversation_summaries m '",
-        "            'WHERE m.conversation_id = bak.conversation_summaries.conversation_id)'",
-        "        )",
-        "        restored = cur.rowcount if cur.rowcount >= 0 else conn.execute('SELECT changes()').fetchone()[0]",
-        "        conn.execute('COMMIT')",
-        "    except Exception:",
-        "        conn.execute('ROLLBACK')",
-        "        raise",
+        "        main_cols = [r[1] for r in conn.execute('PRAGMA main.table_info(conversation_summaries)').fetchall()]",
+        "        bak_cols = [r[1] for r in conn.execute('PRAGMA bak.table_info(conversation_summaries)').fetchall()]",
+        "        if 'conversation_id' not in main_cols or 'conversation_id' not in bak_cols:",
+        "            sys.exit('ERROR: conversation_summaries schema missing conversation_id column.')",
+        "        missing_cols = [c for c in bak_cols if c not in main_cols]",
+        "        if missing_cols:",
+        "            sys.exit('ERROR: target conversation_summaries schema missing backup column(s): ' + ', '.join(missing_cols))",
+        "        col_sql = ', '.join('\"' + c.replace('\"', '\"\"') + '\"' for c in bak_cols)",
+        "        conn.execute('BEGIN IMMEDIATE')",
+        "        try:",
+        "            cur = conn.execute(",
+        "                f'INSERT INTO main.conversation_summaries ({col_sql}) SELECT {col_sql} FROM bak.conversation_summaries '",
+        "                'WHERE NOT EXISTS (SELECT 1 FROM main.conversation_summaries m '",
+        "                'WHERE m.conversation_id = bak.conversation_summaries.conversation_id)'",
+        "            )",
+        "            restored = cur.rowcount if cur.rowcount >= 0 else conn.execute('SELECT changes()').fetchone()[0]",
+        "            conn.execute('COMMIT')",
+        "        except Exception:",
+        "            if conn.in_transaction:",
+        "                conn.execute('ROLLBACK')",
+        "            raise",
         "    finally:",
         "        conn.execute('DETACH DATABASE bak')",
         "finally:",
@@ -2438,8 +2567,20 @@ def prune_summaries_db(
     tr: Optional[Translator] = None,
 ) -> Tuple[int, int, str]:
     sdb = acp_dir / "conversation_summaries.db"
-    if not sdb.is_file() or not remove_ids:
+    if not remove_ids:
         return 0, 0, ""
+    try:
+        sdb_st = sdb.lstat()
+    except FileNotFoundError:
+        return 0, 0, ""
+    except OSError as exc:
+        raise ContractError(
+            f"conversation_summaries.db cannot be inspected ({sanitize_display_text(str(exc))}); skipped index prune."
+        ) from exc
+    if stat.S_ISLNK(sdb_st.st_mode) or not stat.S_ISREG(sdb_st.st_mode):
+        raise ContractError("conversation_summaries.db is not a regular file; skipped index prune.")
+    sdb_ident = (sdb_st.st_dev, sdb_st.st_ino)
+
     ro_conn = open_readonly_sqlite(sdb)
     try:
         verify_summaries_contract(ro_conn)
@@ -2448,10 +2589,14 @@ def prune_summaries_db(
 
     jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
     remove_set = set(remove_ids)
+    orig_pb_bytes: Optional[bytes] = None
     kept_pb_bytes: Optional[bytes] = None
     removed_pb_count = 0
     if jpb.exists() or jpb.is_symlink():
-        pb_entries = parse_jetbox_summaries_pb(jpb)
+        if jpb.is_symlink() or not jpb.is_file():
+            raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} is not a regular file; skipped index prune.")
+        orig_pb_bytes = jpb.read_bytes()
+        pb_entries = _parse_jetbox_summaries_pb_bytes(orig_pb_bytes)
         kept_chunks = [raw for _fn, k, raw in pb_entries if k not in remove_set]
         if len(kept_chunks) < len(pb_entries):
             kept_pb_bytes = b"".join(kept_chunks)
@@ -2461,7 +2606,7 @@ def prune_summaries_db(
     backup_name = backup_summaries_to_trash(
         acp_dir, multi_profile=multi_profile, include_jetbox=(kept_pb_bytes is not None), tr=tr
     )
-    # Re-check T3 ownership right after backup so a T3 start during backup blocks writes cleanly.
+    # Re-check T3/agy ownership and target file identities right after backup so concurrent changes block writes cleanly.
     t = tr or Translator("en")
     userdata_dir = acp_dir.parents[3]
     owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
@@ -2475,23 +2620,54 @@ def prune_summaries_db(
             raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(state_err)), backup_name)
         if state_open:
             raise SummariesPruneError(t("prune_err_started_open", err="statev2.sqlite"), backup_name)
-    conn = sqlite3.connect(str(sdb), timeout=5.0)
+    proc_open, proc_err = is_profile_in_use_by_process(acp_dir.parent)
+    if proc_err:
+        raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(proc_err)), backup_name)
+    if proc_open:
+        raise SummariesPruneError(t("prune_err_started_open", err="agy"), backup_name)
+    if orig_pb_bytes is not None:
+        try:
+            jpb_st = jpb.lstat()
+            if stat.S_ISLNK(jpb_st.st_mode) or not stat.S_ISREG(jpb_st.st_mode):
+                raise SummariesPruneError(t("prune_err_pb_changed"), backup_name)
+            if jpb.read_bytes() != orig_pb_bytes:
+                raise SummariesPruneError(t("prune_err_pb_changed"), backup_name)
+        except SummariesPruneError:
+            raise
+        except OSError as exc:
+            raise SummariesPruneError(
+                f"{t('prune_err_pb_changed')} ({sanitize_display_text(str(exc))})", backup_name
+            ) from exc
     try:
+        sdb_st_after = sdb.lstat()
+    except OSError as exc:
+        raise SummariesPruneError(t("prune_err_sdb_changed"), backup_name) from exc
+    if (
+        stat.S_ISLNK(sdb_st_after.st_mode)
+        or not stat.S_ISREG(sdb_st_after.st_mode)
+        or (sdb_st_after.st_dev, sdb_st_after.st_ino) != sdb_ident
+    ):
+        raise SummariesPruneError(t("prune_err_sdb_changed"), backup_name)
+
+    sdb_uri = f"file:{urllib.parse.quote(sdb.resolve().as_posix(), safe='/')}?mode=rw"
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(sdb_uri, uri=True, timeout=5.0)
         cur = conn.cursor()
         deleted = 0
-        try:
-            for i in range(0, len(remove_ids), 400):
-                batch = remove_ids[i : i + 400]
-                cur.execute(
-                    f"DELETE FROM conversation_summaries WHERE conversation_id IN ({','.join('?' for _ in batch)})",
-                    batch,
-                )
-                deleted += cur.rowcount
-            conn.commit()
-        except Exception as exc:
-            raise SummariesPruneError(str(exc), backup_name) from exc
+        for i in range(0, len(remove_ids), 400):
+            batch = remove_ids[i : i + 400]
+            cur.execute(
+                f"DELETE FROM conversation_summaries WHERE conversation_id IN ({','.join('?' for _ in batch)})",
+                batch,
+            )
+            deleted += cur.rowcount
+        conn.commit()
+    except Exception as exc:
+        raise SummariesPruneError(str(exc), backup_name) from exc
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     if kept_pb_bytes is not None:
         try:
@@ -2575,6 +2751,11 @@ def build_plan(
         for u in active_map:
             deleted_map.pop(u, None)
             deleted_ts_map.pop(u, None)
+        superseded_map = expand_descendants(state.superseded_uuids, subagent_graph, "@note_super_subagent")
+        for u in active_map:
+            superseded_map.pop(u, None)
+        for u in deleted_map:
+            superseded_map.pop(u, None)
 
         disk_map = scan_disk_sessions(acp_dir)
         total_disk_sessions += len(disk_map)
@@ -2603,8 +2784,8 @@ def build_plan(
                     total_active_matches += 1
             elif uid in deleted_map:
                 cat, (detail, t3_title) = "DELETED", deleted_map[uid]
-            elif uid in state.superseded_uuids:
-                cat, (detail, t3_title) = "SUPERSEDED", state.superseded_uuids[uid]
+            elif uid in superseded_map:
+                cat, (detail, t3_title) = "SUPERSEDED", superseded_map[uid]
             else:
                 cat, detail, t3_title = "UNKNOWN", "@note_unknown", ""
 
@@ -2637,7 +2818,7 @@ def build_plan(
             active_ids=set(active_map),
             disk_ids=set(disk_map),
             deleted_ids=set(deleted_map),
-            superseded_ids=set(state.superseded_uuids),
+            superseded_ids=set(superseded_map),
         )
 
         reports.append(ProfileReport(
@@ -2681,7 +2862,7 @@ def reverify_before_execute(
             blocked.append((s, tr("rev_cat_changed", old=s.category, new=cur.category)))
         elif cur.locked:
             blocked.append((s, tr("rev_locked")))
-        elif cur.latest_mtime > s.latest_mtime:
+        elif cur.latest_mtime > s.latest_mtime or bool(set(cur.paths) - set(s.paths)):
             blocked.append((s, tr("rev_modified")))
         elif not s.too_recent and cur.too_recent:
             blocked.append((s, tr("rev_cooldown")))
@@ -2795,7 +2976,7 @@ def print_report(
     print(box_bottom(st, inner_w))
 
     if not reports:
-        profiles_path = sanitize_display_text(str(t3_home / "userdata" / "providers" / "antigravity"))
+        profiles_path = escape_display_path(str(t3_home / "userdata" / "providers" / "antigravity"))
         print(f"\n  {st.subtle(tr('no_profiles', path=profiles_path))}")
         return
 
@@ -2808,7 +2989,7 @@ def print_report(
         active = [s for s in all_s if s.category == "ACTIVE"]
         sel_bytes = sum(s.size_bytes for s in to_clean)
 
-        print(f"\n  {st.hi('Profile')} {st.accent(rep.profile_name[:12])}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
+        print(f"\n  {st.hi('Profile')} {st.accent(sanitize_display_text(rep.profile_name)[:12])}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
         if rep.lsof_error:
             print(f"  {st.yellow('⚠ ' + tr('open_check_warn', err=sanitize_display_text(rep.lsof_error)))}")
         if rep.staging_leftovers:
@@ -3019,11 +3200,13 @@ def tui_per_session_selector(
         start = max(0, min(cursor - max_list_lines // 2, len(rows) - max_list_lines)) if len(rows) > max_list_lines else 0
         end = min(len(rows), start + max_list_lines)
 
-        if snap.profiles_in_use and snap.any_summaries_db:
+        if not snap.any_summaries_db:
+            idx_badge = ""
+        elif snap.profiles_in_use:
             idx_badge = st.subtle(tr("v_custom_idx_busy"))
-        elif snap.profiles_unverified_reason and snap.any_summaries_db:
+        elif snap.profiles_unverified_reason:
             idx_badge = st.subtle(tr("v_custom_idx_unverified"))
-        elif not can_prune_any and snap.any_summaries_db:
+        elif not can_prune_any:
             idx_badge = st.subtle(tr("v_custom_idx_staging"))
         elif prune_summaries:
             idx_badge = st.yellow(tr("v_custom_idx_on", n=est_idx))
@@ -3623,10 +3806,10 @@ def run_interactive_menu(
             if cursor >= len(refreshed) or not refreshed[cursor][4]:
                 cursor = next((i for i, item in enumerate(refreshed[:3]) if item[4]), 4)
         except ContractError as exc:
-            session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{exc}")
+            session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}")
             return None, 2
         except Exception as exc:
-            status_notice = ("warn", tr("notice_refresh_err", err=str(exc)))
+            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
         show_res = outcome if (outcome.has_warnings or outcome.has_errors or outcome.exit_code != 0) else None
         return show_res, None
 
@@ -3698,8 +3881,12 @@ def run_interactive_menu(
                 try:
                     reload_plan()
                     status_notice = ("info", tr("notice_refreshed"))
+                except ContractError as exc:
+                    session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}")
+                    fatal_rc = 2
+                    break
                 except Exception as exc:
-                    status_notice = ("warn", tr("notice_refresh_err", err=str(exc)))
+                    status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
                 continue
             if k in ("up", "k"):
                 cursor = (cursor - 1) % len(menu_items)
@@ -3822,8 +4009,9 @@ def confirm_execution(
     if prune_summaries:
         print("  " + tr("v_confirm_idx", n=orphan_summary_count))
 
+    prompt_key = "confirm_prune_prompt" if (not chosen and prune_summaries) else "confirm_trash_prompt"
     try:
-        return "yes" if input(st.accent_bold(tr("confirm_trash_prompt"))).strip().lower() in ("y", "yes") else "no"
+        return "yes" if input(st.accent_bold(tr(prompt_key))).strip().lower() in ("y", "yes") else "no"
     except (EOFError, KeyboardInterrupt):
         print()
         return "no"
@@ -3841,14 +4029,16 @@ def _run_cleanup(
         out.display_items.append(("ok", plain))
 
     def add_warn(msg: str, *, full_yellow: bool = False) -> None:
-        out.stdout_lines.append(f"  {st.yellow('⚠ ' + msg) if full_yellow else st.yellow('⚠') + ' ' + msg}")
-        out.display_items.append(("warn", msg))
+        clean = sanitize_message_text(msg)
+        out.stdout_lines.append(f"  {st.yellow('⚠ ' + clean) if full_yellow else st.yellow('⚠') + ' ' + clean}")
+        out.display_items.append(("warn", clean))
         out.has_warnings = True
 
     def add_err(msg: str, *, code: int = 1, prefix: Optional[str] = None) -> None:
-        line = f"{prefix}{msg}" if prefix is not None else f"  {st.bold_red('[ERROR]')} {msg}"
+        clean = sanitize_message_text(msg)
+        line = f"{prefix}{clean}" if prefix is not None else f"  {st.bold_red('[ERROR]')} {clean}"
         out.stderr_lines.append(line)
-        out.display_items.append(("err", msg))
+        out.display_items.append(("err", clean))
         out.exit_code = code
         out.has_errors = True
 
@@ -3876,22 +4066,24 @@ def _run_cleanup(
         ts = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
         multi_profile = len(by_profile) > 1
         for acp_dir, prof_sessions in by_profile.items():
-            prof_tag = acp_dir.parent.name[:12]
+            prof_tag = sanitize_display_text(acp_dir.parent.name)[:12]
             try:
                 bname = trash_profile_bundle(acp_dir, prof_sessions, tr, ts=ts, multi_profile=multi_profile)
+                clean_bname = escape_display_path(bname)
                 out.cleaned_count += len(prof_sessions)
                 out.cleaned_bytes += sum(s.size_bytes for s in prof_sessions)
                 cleaned_uuids_by_acp.setdefault(acp_dir, set()).update(s.uuid for s in prof_sessions)
-                add_ok(tr("trashed_bundle", name=bname), tr("trashed_bundle", name=st.hi(bname)))
+                add_ok(tr("trashed_bundle", name=clean_bname), tr("trashed_bundle", name=st.hi(clean_bname)))
             except UncertainTrashError as exc:
-                add_err(tr("trash_uncertain", p=prof_tag, name=exc.bundle_name, err=exc.reason))
+                add_err(tr("trash_uncertain", p=prof_tag, name=escape_display_path(exc.bundle_name), err=exc.reason))
                 if exc.bundle_dir is not None:
-                    out.stderr_lines.append(f"    {st.subtle(str(exc.bundle_dir))}")
-                    out.display_items.append(("info", str(exc.bundle_dir)))
+                    safe_bdir = escape_display_path(str(exc.bundle_dir))
+                    out.stderr_lines.append(f"    {st.subtle(safe_bdir)}")
+                    out.display_items.append(("info", safe_bdir))
                 any_file_error = True
             except PartialRollbackError as exc:
-                unrolled = ", ".join(p.name for p in exc.failed_paths)
-                add_err(tr("trash_partial_rollback", p=prof_tag, path=str(exc.bundle_dir), files=unrolled))
+                unrolled = ", ".join(escape_display_path(p.name) for p in exc.failed_paths)
+                add_err(tr("trash_partial_rollback", p=prof_tag, path=escape_display_path(str(exc.bundle_dir)), files=unrolled))
                 any_file_error = True
             except Exception as exc:
                 add_err(tr("trash_profile_failed", p=prof_tag, err=str(exc)))
@@ -3928,12 +4120,18 @@ def _run_cleanup(
                         continue
 
                     if rep.staging_leftovers:
-                        add_warn(tr("skip_idx_staging", p=rep.profile_name[:12], path=str(rep.acp_dir.parent / ".t3-clean-staging")))
+                        add_warn(
+                            tr(
+                                "skip_idx_staging",
+                                p=sanitize_display_text(rep.profile_name)[:12],
+                                path=escape_display_path(str(rep.acp_dir.parent / ".t3-clean-staging")),
+                            )
+                        )
                         continue
 
                     proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
                     if rep.t3_db_open or rep.summaries_open or (proc_open and not proc_err):
-                        add_warn(tr("skip_idx_busy", p=rep.profile_name[:12]))
+                        add_warn(tr("skip_idx_busy", p=sanitize_display_text(rep.profile_name)[:12]))
                     elif rep.t3_lsof_error or rep.lsof_error or proc_err:
                         raw_err = rep.t3_lsof_error or rep.lsof_error or proc_err
                         add_warn(
@@ -4022,18 +4220,18 @@ def _run_curl(curl_bin: Path, args: Sequence[str], *, max_time: int) -> bytes:
 
 def run_self_update(st: Style, tr: Translator, *, target_path: Optional[Path] = None) -> int:
     def fail(msg: str) -> int:
-        print(f"{st.bold_red('ERROR: ')}{msg}", file=sys.stderr)
+        print(f"{st.bold_red('ERROR: ')}{sanitize_message_text(msg)}", file=sys.stderr)
         return 1
 
     target = target_path if target_path is not None else Path(os.path.abspath(__file__))
     if target.is_symlink():
-        return fail(tr("upd_err_symlink", path=str(target)))
+        return fail(tr("upd_err_symlink", path=escape_display_path(str(target))))
     if (target.parent / ".git").exists():
-        return fail(tr("upd_err_git", path=str(target)))
+        return fail(tr("upd_err_git", path=escape_display_path(str(target))))
 
     curl_bin = curl_bin_path()
     if not curl_bin.is_file():
-        return fail(tr("upd_err_curl_missing", bin=str(curl_bin)))
+        return fail(tr("upd_err_curl_missing", bin=escape_display_path(str(curl_bin))))
 
     print(st.subtle(tr("upd_checking")))
     try:
@@ -4095,11 +4293,11 @@ def run_self_update(st: Style, tr: Translator, *, target_path: Optional[Path] = 
         return fail(tr("upd_err_verify", reason=f"syntax error: {exc.msg}"))
 
     try:
-        _write_bytes_atomic(target, script_bytes, min_mode=0o755)
+        _write_bytes_atomic(target, script_bytes, min_mode=0o700)
     except OSError as exc:
         return fail(tr("upd_err_network", err=str(exc)))
 
-    print(f"{st.green('✓')} {tr('upd_done', latest=latest_ver, path=str(target))}")
+    print(f"{st.green('✓')} {tr('upd_done', latest=latest_ver, path=escape_display_path(str(target)))}")
     return 0
 
 
@@ -4160,10 +4358,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_unknown=args.include_unknown, min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
         )
     except ContractError as exc:
-        print(f"{st.bold_red('ERROR (fail-closed): ')}{exc}", file=sys.stderr)
+        print(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}", file=sys.stderr)
         return 2
     except Exception as exc:
-        print(f"{st.bold_red('ERROR: ')}{exc}", file=sys.stderr)
+        print(f"{st.bold_red('ERROR: ')}{sanitize_message_text(str(exc))}", file=sys.stderr)
         return 1
 
     if args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty()):
@@ -4190,7 +4388,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if rep.staging_leftovers and rep.orphan_summary_ids:
                     print(
                         f"\n  {st.yellow('⚠')} "
-                        + tr("skip_idx_staging", p=rep.profile_name[:12], path=str(rep.acp_dir.parent / ".t3-clean-staging"))
+                        + tr(
+                            "skip_idx_staging",
+                            p=sanitize_display_text(rep.profile_name)[:12],
+                            path=escape_display_path(str(rep.acp_dir.parent / ".t3-clean-staging")),
+                        )
                     )
                     printed_staging_skip = True
         if not printed_staging_skip:

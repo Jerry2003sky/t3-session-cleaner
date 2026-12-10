@@ -123,6 +123,26 @@ class TestRepoContracts(unittest.TestCase):
                 mismatches.append(f"{key}: zh={sorted(zf)} vs en={sorted(ef)}")
         self.assertEqual(mismatches, [], f"i18n format placeholder mismatch: {mismatches}")
 
+        # Verify every MESSAGES key is referenced in runtime code (directly or via @note_* token).
+        tree = ast.parse(self.script_text, filename=str(SCRIPT))
+        msg_lines: Set[int] = set()
+        for node in tree.body:
+            if (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "MESSAGES"
+            ):
+                msg_lines.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+        code_body = "\n".join(
+            line for lineno, line in enumerate(self.script_text.splitlines(), 1) if lineno not in msg_lines
+        )
+        unused_keys = [
+            key
+            for key in sorted(en)
+            if not re.search(rf"""['"]@?{re.escape(key)}(?:['":])""", code_body)
+        ]
+        self.assertEqual(unused_keys, [], f"unused MESSAGES keys in t3-session-cleaner: {unused_keys}")
+
     def test_tracked_files_hygiene_and_no_local_paths(self) -> None:
         try:
             proc = subprocess.run(["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)

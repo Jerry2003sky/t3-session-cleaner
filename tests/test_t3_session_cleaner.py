@@ -870,9 +870,21 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(cc.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
         cc.close()
 
-        # (5) Schema mismatch -> refused without altering target
+        # (5) Target DB with extra column still restores via explicit column mapping; missing backup column is refused.
         conn = sqlite3.connect(sdb)
+        conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (orphans[0],))
         conn.execute("ALTER TABLE conversation_summaries ADD COLUMN extra_col TEXT")
+        conn.commit()
+        conn.close()
+        r_addcol = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_addcol.returncode, 0, r_addcol.stdout + r_addcol.stderr)
+        conn = sqlite3.connect(sdb)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM conversation_summaries WHERE conversation_id = ?", (orphans[0],)).fetchone()[0],
+            1,
+        )
+        conn.execute("DROP TABLE conversation_summaries")
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
         conn.commit()
         conn.close()
         r_mismatch = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
@@ -1193,7 +1205,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         def connect_del_fail(path, *a, **kw):
             c = real_connect(path, *a, **kw)
-            if not kw.get("uri") and str(path).endswith("conversation_summaries.db") and ".t3-clean-staging" not in str(path):
+            if "mode=rw" in str(path) and "conversation_summaries.db" in str(path) and ".t3-clean-staging" not in str(path):
                 return DeleteFailConn(c)
             return c
 
@@ -2741,9 +2753,12 @@ class TestT3SessionCleaner(unittest.TestCase):
             + self._pb_modtime_entry(u_orphan, 50)
         )
         xdg_data = self.root / "xdg_data_restore"
+        fake_proc = self._make_fake_proc("fake_proc_restore")
 
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
-            os.environ, {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+            os.environ,
+            {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": "", "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+            clear=False,
         ):
             deleted, removed_pb, backup_name = mod.prune_summaries_db(acp, [u_orphan])
         self.assertEqual((deleted, removed_pb), (1, 1))
@@ -2762,7 +2777,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("may still be running", r_noproc.stderr)
 
         # (2) Another PID holding statev2.sqlite in fake /proc refuses restore.
-        fake_proc = self._make_fake_proc("fake_proc_restore")
         holder_pid = str(os.getpid() + 50001)
         (fake_proc / holder_pid / "fd").mkdir(parents=True)
         (fake_proc / holder_pid / "fd" / "3").symlink_to((t / "userdata" / "statev2.sqlite").resolve())
@@ -2879,7 +2893,9 @@ class TestT3SessionCleaner(unittest.TestCase):
         # (2) After release, prune succeeds; locking again blocks both Linux and macOS restore.sh.
         xdg_data = self.root / "xdg_owner_restore"
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
-            os.environ, {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+            os.environ,
+            {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": "", "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+            clear=False,
         ):
             deleted, removed_pb, backup_name = mod.prune_summaries_db(acp, [u_orphan])
         self.assertEqual((deleted, removed_pb), (1, 1))
@@ -3013,7 +3029,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                 + self._pb_summary_entry(u_orphan, b"orp")
             )
             with mock.patch.object(sys, "platform", plat), mock.patch.dict(
-                os.environ, {"T3_CLEAN_TRASH_BIN": str(plat_stub)}, clear=False
+                os.environ,
+                {"T3_CLEAN_TRASH_BIN": str(plat_stub), "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+                clear=False,
             ):
                 deleted, removed_pb, backup_name = mod.prune_summaries_db(acp, [u_orphan], skip_lsof=True)
             self.assertEqual((deleted, removed_pb), (1, 1))
@@ -3302,6 +3320,748 @@ class TestT3SessionCleaner(unittest.TestCase):
             finally:
                 self._stop_holder(holder_pty)
         self.assertEqual(hashlib.sha256(sdb_ps.read_bytes()).hexdigest(), sdb_ps_hash)
+
+    def test_prune_summaries_guards_symlink_identity_pb_drift_and_agy_after_backup(self):
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        u_new = "33333333-3333-3333-3333-000000000002"
+
+        # (1) Entry-time symlink on conversation_summaries.db raises ContractError without touching external DB.
+        t_sym = self.root / "t_sdb_sym"
+        acps_sym, _ = make_fixture(t_sym, del_sizes=(), orphan_ids=(u_orphan,))
+        acp_sym = acps_sym[0]
+        sdb_sym = acp_sym / "conversation_summaries.db"
+        ext_db = self.root / "external_summaries.db"
+        shutil.copy2(sdb_sym, ext_db)
+        for suf in ("", "-wal", "-shm", "-journal"):
+            p = Path(str(sdb_sym) + suf)
+            if p.exists():
+                p.unlink()
+        sdb_sym.symlink_to(ext_db)
+        ext_hash = hashlib.sha256(ext_db.read_bytes()).hexdigest()
+        with self.assertRaises(mod.ContractError):
+            mod.prune_summaries_db(acp_sym, [u_orphan], skip_lsof=True)
+        self.assertEqual(hashlib.sha256(ext_db.read_bytes()).hexdigest(), ext_hash)
+
+        # (2) Post-backup drift: .pb modified, agy started, sdb removed/replaced/symlinked, or connect failure.
+        for scenario in ("pb_modified", "agy_started", "sdb_removed", "sdb_replaced", "sdb_symlinked", "connect_fail"):
+            t = self.root / f"t_post_bak_{scenario}"
+            acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orphan,))
+            acp = acps[0]
+            sdb = acp / "conversation_summaries.db"
+            jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
+            jpb_orig = self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp")
+            jpb.write_bytes(jpb_orig)
+            sdb_orig_hash = hashlib.sha256(sdb.read_bytes()).hexdigest()
+            other_db = self.root / f"other_{scenario}.db"
+            shutil.copy2(sdb, other_db)
+            other_hash = hashlib.sha256(other_db.read_bytes()).hexdigest()
+            real_backup = mod.backup_summaries_to_trash
+            real_connect = sqlite3.connect
+            agy_flag = {"on": False}
+
+            def backup_and_mutate(*a, **kw):
+                bname = real_backup(*a, **kw)
+                if scenario == "pb_modified":
+                    jpb.write_bytes(jpb_orig + self._pb_summary_entry(u_new, b"new"))
+                elif scenario == "agy_started":
+                    agy_flag["on"] = True
+                elif scenario == "sdb_removed":
+                    for suf in ("", "-wal", "-shm", "-journal"):
+                        p = Path(str(sdb) + suf)
+                        if p.exists():
+                            p.unlink()
+                elif scenario == "sdb_replaced":
+                    # Move original aside first so the replacement gets a distinct inode.
+                    moved_orig = acp / "orig_moved_aside.db"
+                    sdb.rename(moved_orig)
+                    shutil.copy2(other_db, sdb)
+                elif scenario == "sdb_symlinked":
+                    moved_orig = acp / "orig_moved_aside.db"
+                    sdb.rename(moved_orig)
+                    sdb.symlink_to(other_db)
+                return bname
+
+            def fake_connect(path, *a, **kw):
+                if scenario == "connect_fail" and "mode=rw" in str(path):
+                    raise sqlite3.OperationalError("simulated connect failure")
+                return real_connect(path, *a, **kw)
+
+            def fake_proc(_pdir):
+                return (True, None) if agy_flag["on"] else (False, None)
+
+            with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=backup_and_mutate), mock.patch.object(
+                mod, "is_profile_in_use_by_process", side_effect=fake_proc
+            ), mock.patch("sqlite3.connect", side_effect=fake_connect):
+                with self.assertRaises(mod.SummariesPruneError) as ctx:
+                    mod.prune_summaries_db(acp, [u_orphan], skip_lsof=True, tr=mod.Translator("en"))
+
+            self.assertTrue(ctx.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
+            if scenario == "pb_modified":
+                self.assertEqual(jpb.read_bytes(), jpb_orig + self._pb_summary_entry(u_new, b"new"))
+                self.assertEqual(hashlib.sha256(sdb.read_bytes()).hexdigest(), sdb_orig_hash)
+            elif scenario == "sdb_removed":
+                self.assertFalse(sdb.exists())
+                self.assertEqual(jpb.read_bytes(), jpb_orig)
+            elif scenario == "sdb_replaced":
+                self.assertEqual(hashlib.sha256(sdb.read_bytes()).hexdigest(), other_hash)
+                self.assertEqual(jpb.read_bytes(), jpb_orig)
+            elif scenario == "sdb_symlinked":
+                self.assertEqual(hashlib.sha256(other_db.read_bytes()).hexdigest(), other_hash)
+                self.assertEqual(jpb.read_bytes(), jpb_orig)
+            else:
+                self.assertEqual(hashlib.sha256(sdb.read_bytes()).hexdigest(), sdb_orig_hash)
+                self.assertEqual(jpb.read_bytes(), jpb_orig)
+
+    def test_managed_dir_symlinks_and_reverify_new_path_blocked(self):
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+
+        # (1) Scan-time symlink on conversations/ (internal implicit/, external, dangling) with multi-profile fails closed (exit 2).
+        for kind in ("implicit", "external", "dangling"):
+            t = self.root / f"t_sym_scan_{kind}"
+            acps, del_ids = make_fixture(t, del_sizes=(512,), orphan_ids=(u_orphan,), multi_profile=True)
+            acp0, acp1 = acps
+            conv0 = acp0 / "conversations"
+            if kind == "implicit":
+                target_dir = acp0 / "implicit"
+                target_dir.mkdir()
+                shutil.copy2(conv0 / f"{u_active}.db", target_dir / f"{u_active}.db")
+                shutil.copy2(conv0 / f"{del_ids[0]}.db", target_dir / f"{del_ids[0]}.db")
+                target_file = target_dir / f"{del_ids[0]}.db"
+            elif kind == "external":
+                target_dir = self.root / f"ext_conv_{kind}"
+                target_dir.mkdir()
+                shutil.copy2(conv0 / f"{u_active}.db", target_dir / f"{u_active}.db")
+                shutil.copy2(conv0 / f"{del_ids[0]}.db", target_dir / f"{del_ids[0]}.db")
+                target_file = target_dir / f"{del_ids[0]}.db"
+            else:
+                target_dir = self.root / f"missing_target_{kind}"
+                target_file = None
+            shutil.rmtree(conv0)
+            conv0.symlink_to(target_dir)
+            sdb0_hash = hashlib.sha256((acp0 / "conversation_summaries.db").read_bytes()).hexdigest()
+            sdb1_hash = hashlib.sha256((acp1 / "conversation_summaries.db").read_bytes()).hexdigest()
+
+            res = subprocess.run(
+                [str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries", "--skip-lsof", "--no-color"],
+                env=self.env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertEqual(hashlib.sha256((acp0 / "conversation_summaries.db").read_bytes()).hexdigest(), sdb0_hash)
+            self.assertEqual(hashlib.sha256((acp1 / "conversation_summaries.db").read_bytes()).hexdigest(), sdb1_hash)
+            if target_file is not None:
+                self.assertTrue(target_file.exists())
+
+        # (2) Preview-then-swap (with active session inside target so breaker does not mask symlink check) fails closed (exit 2).
+        t_prev = self.root / "t_sym_after_preview"
+        acps_p, del_p = make_fixture(t_prev, del_sizes=(512,), orphan_ids=(u_orphan,))
+        acp_p = acps_p[0]
+        _, reps_p = mod.build_plan(t_prev, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_p = [s for s in reps_p[0].sessions if s.selected]
+        imp_p = acp_p / "implicit"
+        imp_p.mkdir()
+        shutil.copy2(acp_p / "conversations" / f"{u_active}.db", imp_p / f"{u_active}.db")
+        shutil.copy2(acp_p / "conversations" / f"{del_p[0]}.db", imp_p / f"{del_p[0]}.db")
+        shutil.rmtree(acp_p / "conversations")
+        (acp_p / "conversations").symlink_to(imp_p)
+        out_p = mod._run_cleanup(
+            t_prev, reps_p, chosen_p, prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+        )
+        self.assertEqual(out_p.exit_code, 2)
+        self.assertTrue((imp_p / f"{del_p[0]}.db").exists())
+
+        # (3) Pre-manifest swap, post-manifest swap (empty target & same-name target), and mid-move swap never write into implicit/.
+        for swap_mode in ("pre_manifest", "post_manifest_empty", "post_manifest_same", "mid_move"):
+            t_s = self.root / f"t_swap_{swap_mode}"
+            acps_s, del_s = make_fixture(t_s, del_sizes=(512, 512), orphan_ids=(u_orphan,))
+            acp_s = acps_s[0]
+            conv_s = acp_s / "conversations"
+            imp_s = acp_s / "implicit"
+            imp_s.mkdir()
+            if swap_mode in ("post_manifest_same", "mid_move"):
+                shutil.copy2(conv_s / f"{del_s[0]}.db", imp_s / f"{del_s[0]}.db")
+                shutil.copy2(conv_s / f"{del_s[1]}.db", imp_s / f"{del_s[1]}.db")
+            _, reps_s = mod.build_plan(t_s, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+            chosen_s = [s for s in reps_s[0].sessions if s.selected]
+            self.assertEqual(len(chosen_s), 2)
+            orig_bak_dir = self.root / f"orig_conv_{swap_mode}"
+
+            def swap_conv_to_implicit():
+                if not conv_s.is_symlink():
+                    conv_s.rename(orig_bak_dir)
+                    conv_s.symlink_to(imp_s)
+
+            if swap_mode == "pre_manifest":
+                swap_conv_to_implicit()
+                with self.assertRaises(RuntimeError):
+                    mod.trash_profile_bundle(acp_s, chosen_s, mod.Translator("en"), ts="2026-12-10_000001", multi_profile=False)
+                self.assertEqual(len(list(orig_bak_dir.glob("22222222-*.db"))), 2)
+            elif swap_mode in ("post_manifest_empty", "post_manifest_same"):
+                real_build_restore = mod.build_restore_script
+
+                def build_then_swap(*a, **kw):
+                    script = real_build_restore(*a, **kw)
+                    swap_conv_to_implicit()
+                    return script
+
+                with mock.patch.object(mod, "build_restore_script", side_effect=build_then_swap):
+                    with self.assertRaises(RuntimeError):
+                        mod.trash_profile_bundle(acp_s, chosen_s, mod.Translator("en"), ts="2026-12-10_000002", multi_profile=False)
+                if swap_mode == "post_manifest_same":
+                    self.assertTrue((imp_s / f"{del_s[0]}.db").exists())
+                    self.assertTrue((imp_s / f"{del_s[1]}.db").exists())
+                self.assertEqual(len(list(orig_bak_dir.glob("22222222-*.db"))), 2)
+            else:
+                real_rename = os.rename
+                move_count = {"n": 0}
+
+                def rename_then_swap(src, dst):
+                    real_rename(src, dst)
+                    move_count["n"] += 1
+                    if move_count["n"] == 1:
+                        swap_conv_to_implicit()
+
+                with mock.patch.object(os, "rename", side_effect=rename_then_swap):
+                    with self.assertRaises(mod.PartialRollbackError) as ctx_rb:
+                        mod.trash_profile_bundle(acp_s, chosen_s, mod.Translator("en"), ts="2026-12-10_000003", multi_profile=False)
+                self.assertTrue(ctx_rb.exception.bundle_dir.exists())
+                self.assertTrue((ctx_rb.exception.bundle_dir / "restore.sh").is_file())
+                # First moved session stayed in staging rather than rolling back into implicit/.
+                self.assertEqual(len(list((ctx_rb.exception.bundle_dir / "conversations").glob("*.db"))), 1)
+                self.assertEqual(len(list(imp_s.glob("*.db"))), 2)
+
+        # (4) New sidecar introduced with preserved old mtime after preview is blocked by reverify.
+        t_rev = self.root / "t_rev_new_path"
+        acps_r, del_r = make_fixture(t_rev, del_sizes=(512,))
+        acp_r = acps_r[0]
+        _, reps_r = mod.build_plan(t_rev, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_r = [s for s in reps_r[0].sessions if s.selected]
+        orig_db = acp_r / "conversations" / f"{del_r[0]}.db"
+        old_st = orig_db.stat()
+        wal = acp_r / "conversations" / f"{del_r[0]}.db-wal"
+        wal.write_bytes(b"WAL")
+        os.utime(wal, (old_st.st_atime, old_st.st_mtime - 60))
+        approved, blocked = mod.reverify_before_execute(t_rev, mod.Translator("en"), chosen_r, skip_lsof=True)
+        self.assertEqual(approved, [])
+        self.assertEqual(len(blocked), 1)
+        self.assertIn("modified", blocked[0][1])
+
+    def test_process_probe_symlink_locale_boundary_and_bad_utf8_ps(self):
+        # (1) Symlinked data root, symlinked providers/antigravity, and shared-prefix sibling profiles.
+        real_root = self.root / "real_storage_中文_🚀"
+        acps_real, _ = make_fixture(real_root, del_sizes=())
+        link_root = self.root / "linked_t3_home"
+        link_root.symlink_to(real_root)
+        pdir_via_link = link_root / "userdata" / "providers" / "antigravity" / "aaaa1111bbbb2222"
+        pdir_real = acps_real[0].parent
+
+        # Direct symlinked providers/antigravity pointing to external storage directory.
+        t_p_sym = self.root / "t_prov_sym"
+        (t_p_sym / "userdata" / "providers").mkdir(parents=True)
+        ext_agy_root = self.root / "ext_agy_中文"
+        ext_prof = ext_agy_root / "aaaa1111bbbb2222" / "antigravity-acp"
+        ext_prof.mkdir(parents=True)
+        (t_p_sym / "userdata" / "providers" / "antigravity").symlink_to(ext_agy_root)
+        pdir_prov_sym = t_p_sym / "userdata" / "providers" / "antigravity" / "aaaa1111bbbb2222"
+
+        # Linux /proc fixture: symlinked path, resolved path under symlinked providers/, and prefix boundary.
+        fake_proc = self._make_fake_proc("fake_proc_proc_boundary")
+        p_prefix = fake_proc / str(os.getpid() + 61001)
+        p_prefix.mkdir()
+        (p_prefix / "cmdline").write_bytes(
+            b"agy\x00--gemini-dir\x00" + str(pdir_via_link).encode("utf-8") + b"extra\x00"
+        )
+        p_prefix2 = fake_proc / str(os.getpid() + 61002)
+        p_prefix2.mkdir()
+        (p_prefix2 / "cmdline").write_bytes(
+            b"agy\x00--gemini-dir\x00" + str(pdir_via_link).encode("utf-8") + b"_2\x00"
+        )
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False
+        ):
+            self.assertEqual(mod.is_profile_in_use_by_process(pdir_via_link), (False, None))
+            p_hit_link = fake_proc / str(os.getpid() + 61003)
+            p_hit_link.mkdir()
+            (p_hit_link / "cmdline").write_bytes(
+                b"agy\x00--gemini-dir\x00" + str(pdir_via_link).encode("utf-8") + b"\x00"
+            )
+            self.assertEqual(mod.is_profile_in_use_by_process(pdir_real), (True, None))
+            shutil.rmtree(p_hit_link)
+
+            p_hit_ext = fake_proc / str(os.getpid() + 61004)
+            p_hit_ext.mkdir()
+            (p_hit_ext / "cmdline").write_bytes(
+                b"agy\x00--gemini-dir\x00" + str(ext_prof.parent.resolve()).encode("utf-8") + b"\x00"
+            )
+            self.assertEqual(mod.is_profile_in_use_by_process(pdir_prov_sym), (True, None))
+
+        # (2) macOS real ps under LC_ALL=C detects non-ASCII resolved paths and symlinked roots without prefix false positives.
+        if sys.platform == "darwin":
+            dummy_prefix = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(10)", f"--gemini-dir={pdir_prov_sym.resolve()}extra"]
+            )
+            try:
+                with mock.patch.dict(os.environ, {"LC_ALL": "C"}, clear=False):
+                    self.assertEqual(mod.is_profile_in_use_by_process(pdir_prov_sym), (False, None))
+            finally:
+                self._stop_holder(dummy_prefix)
+
+            dummy_real = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(10)", f"--gemini-dir={pdir_prov_sym.resolve()}"]
+            )
+            try:
+                with mock.patch.dict(os.environ, {"LC_ALL": "C"}, clear=False):
+                    self.assertEqual(mod.is_profile_in_use_by_process(pdir_prov_sym), (True, None))
+            finally:
+                self._stop_holder(dummy_real)
+
+            dummy_link = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(10)", f"--gemini-dir={pdir_via_link}"]
+            )
+            try:
+                with mock.patch.dict(os.environ, {"LC_ALL": "C"}, clear=False):
+                    self.assertEqual(mod.is_profile_in_use_by_process(pdir_real), (True, None))
+            finally:
+                self._stop_holder(dummy_link)
+
+        # (3) macOS ps emitting invalid UTF-8 bytes does not crash and still detects valid agy lines.
+        ps_bad_dir = self.root / "ps_bad_utf8"
+        ps_bad_dir.mkdir()
+        stub_ps = ps_bad_dir / "ps"
+        stub_ps.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "sys.stdout.buffer.write(b'  99998 unrelated \\xff\\xfe arg\\n')\n"
+            "hit = os.environ.get('TEST_PS_HIT', '')\n"
+            "if hit:\n"
+            "    sys.stdout.buffer.write(f'  99999 agy --gemini-dir {hit}\\n'.encode('utf-8'))\n",
+            encoding="utf-8",
+        )
+        stub_ps.chmod(0o755)
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"PATH": f"{ps_bad_dir}:{os.environ['PATH']}", "TEST_PS_HIT": ""}, clear=False
+        ):
+            self.assertEqual(mod.is_profile_in_use_by_process(pdir_real), (False, None))
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"PATH": f"{ps_bad_dir}:{os.environ['PATH']}", "TEST_PS_HIT": str(pdir_via_link)}, clear=False
+        ):
+            self.assertEqual(mod.is_profile_in_use_by_process(pdir_real), (True, None))
+
+    def test_probe_oserror_trash_still_exists_and_self_update_keeps_0700(self):
+        # (1) Broken lsof and gio binaries return structured errors instead of raw OSError crashes.
+        t = self.root / "t_oserr_bins"
+        acps, del_ids = make_fixture(t, del_sizes=(512,))
+        acp = acps[0]
+        bad_bin_dir = self.root / "bad_bins_oserr"
+        bad_bin_dir.mkdir()
+        for name in ("lsof", "gio"):
+            b = bad_bin_dir / name
+            b.write_text("#!/nonexistent-interpreter-for-test\n", encoding="utf-8")
+            b.chmod(0o755)
+
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"PATH": f"{bad_bin_dir}:{os.environ['PATH']}"}, clear=False
+        ):
+            uuids, s_open, err1 = mod.inspect_open_handles(acp)
+            self.assertEqual(uuids, set())
+            self.assertTrue(s_open)
+            self.assertTrue(err1)
+            f_open, err2 = mod.inspect_file_open(t / "userdata" / "statev2.sqlite")
+            self.assertTrue(f_open)
+            self.assertTrue(err2)
+
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"PATH": f"{bad_bin_dir}:{os.environ['PATH']}"}, clear=False
+        ):
+            with self.assertRaises(RuntimeError) as ctx_gio:
+                mod._linux_run_gio_trash(self.root / "nonexistent_bundle", mod.Translator("zh"))
+            self.assertIn("跨分区调用 gio trash 失败", str(ctx_gio.exception))
+
+        # (2) macOS/override trash exiting 0 without moving bundle fails and rolls back originals.
+        noop_trash = self.root / "noop_trash"
+        noop_trash.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        noop_trash.chmod(0o755)
+        _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen = [s for s in reps[0].sessions if s.selected]
+        with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(noop_trash)}, clear=False):
+            with self.assertRaises(RuntimeError) as ctx_noop:
+                mod.trash_profile_bundle(acp, chosen, mod.Translator("en"), ts="2026-12-10_000010", multi_profile=False)
+        self.assertIn("still exists", str(ctx_noop.exception))
+        self.assertTrue((acp / "conversations" / f"{del_ids[0]}.db").exists())
+
+        # (3) --update preserves 0700 and 0755 permissions without broadening 0700 to 0755.
+        for initial_mode in (0o700, 0o755):
+            upd_dir = self.root / f"upd_mode_{initial_mode:o}"
+            upd_dir.mkdir()
+            target = upd_dir / "t3-session-cleaner"
+            target.write_text('#!/usr/bin/env python3\n__version__ = "0.2.3"\n', encoding="utf-8")
+            target.chmod(initial_mode)
+            new_bytes = b'#!/usr/bin/env python3\n__version__ = "9.9.9"\nprint("ok")\n'
+            sha = hashlib.sha256(new_bytes).hexdigest()
+            curl_stub = self._make_stub_curl(
+                f"curl_mode_{initial_mode:o}",
+                redirect_url="https://github.com/Jerry2003sky/t3-session-cleaner/releases/tag/v9.9.9",
+                sums_text=f"{sha}  t3-session-cleaner\n",
+                script_bytes=new_bytes,
+            )
+            with mock.patch.dict(os.environ, {"T3_CLEAN_CURL_BIN": str(curl_stub)}, clear=False):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc = mod.run_self_update(mod.Style(False), mod.Translator("en"), target_path=target)
+            self.assertEqual(rc, 0)
+            self.assertEqual(target.stat().st_mode & 0o777, initial_mode)
+
+    def test_summaries_restore_explicit_columns_and_shared_bad_pb_corpus(self):
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        t = self.root / "t_restore_cols"
+        acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orphan,))
+        acp = acps[0]
+        sdb = acp / "conversation_summaries.db"
+        jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
+        jpb.write_bytes(self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp"))
+
+        # Give orphan a distinct title and timestamp so column transposition is observable.
+        conn = sqlite3.connect(sdb)
+        conn.execute(
+            "UPDATE conversation_summaries SET title = ?, last_modified_time = ? WHERE conversation_id = ?",
+            ("Orphan Title", "2026-11-19", u_orphan),
+        )
+        conn.commit()
+        conn.close()
+
+        trash_dir = self.root / "trash_restore_cols"
+        stub = make_stub_trash(self.root / "bin_restore_cols", trash_dir)
+        fake_proc = self._make_fake_proc("fake_proc_restore_cols")
+        with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(stub), "T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False):
+            deleted, removed_pb, bname = mod.prune_summaries_db(acp, [u_orphan], skip_lsof=True)
+        self.assertEqual((deleted, removed_pb), (1, 1))
+        restore_sh = trash_dir / bname / "restore.sh"
+        run_env = {**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)}
+
+        # (1) Reordered columns in target table restore into matching columns rather than swapping title/time.
+        sdb.unlink()
+        for suf in ("-wal", "-shm", "-journal"):
+            p = Path(str(sdb) + suf)
+            if p.exists():
+                p.unlink()
+        conn = sqlite3.connect(sdb)
+        conn.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id TEXT PRIMARY KEY, last_modified_time TEXT, title TEXT, parent_conversation_id TEXT, step_count INT, extra_col TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)",
+            (u_active, "2026-11-25", "Active", "", 5, "keep"),
+        )
+        conn.commit()
+        conn.close()
+        r_ok = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        conn = sqlite3.connect(sdb)
+        row = conn.execute(
+            "SELECT title, last_modified_time, step_count FROM conversation_summaries WHERE conversation_id = ?",
+            (u_orphan,),
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row, ("Orphan Title", "2026-11-19", 0))
+
+        # (2) Both main parser and restore.sh embedded parser reject the same invalid .pb corpus.
+        bad_corpus = [
+            b"\x08\x01",  # unexpected top-level wire type
+            b"\x1a\x02ab",  # unexpected top-level field 3
+            b"\x0a\x10abc",  # truncated length-delimited entry
+            b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",  # unterminated varint
+            b"\x0a\x04\x0a\x02\xff\xfe",  # non-UTF-8 map key
+            b"\x0a\x04\x18\x01\x0a\x00",  # unexpected field 3 inside map entry
+        ]
+        good_pb = jpb.read_bytes()
+        for idx, bad_bytes in enumerate(bad_corpus):
+            jpb.write_bytes(bad_bytes)
+            with self.assertRaises(mod.ContractError, msg=f"main parser accepted bad corpus #{idx}"):
+                mod.parse_jetbox_summaries_pb(jpb)
+            r_bad = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+            self.assertNotEqual(r_bad.returncode, 0, f"restore.sh accepted bad corpus #{idx}")
+        jpb.write_bytes(good_pb)
+
+    def test_display_sanitization_bidi_zwj_paths_and_contract_errors(self):
+        # (1) sanitize_display_text strips bidi overrides/isolates and zero-width spaces while preserving ZWJ emoji.
+        zwj_emoji = "👨‍👩‍👧‍👦"
+        raw_title = f"Hi\u202eBad\u2066Iso\u200bZW\ufeff {zwj_emoji}"
+        cleaned = mod.sanitize_display_text(raw_title)
+        self.assertEqual(cleaned, f"HiBadIsoZW {zwj_emoji}")
+        for ch in ("\u202e", "\u2066", "\u200b", "\ufeff"):
+            self.assertNotIn(ch, cleaned)
+        self.assertIn("\u200d", cleaned)
+
+        # (2) Staging paths keep literal consecutive spaces and escape ANSI/newlines cleanly.
+        sp_path = self.root / "two  spaces" / ".t3-clean-staging" / "item\x1b[31m\nend"
+        warns = mod.format_staging_warnings([sp_path], mod.Translator("en"))
+        self.assertIn("two  spaces", warns[0])
+        self.assertNotIn("\x1b", warns[0])
+        self.assertNotIn("\n", warns[0])
+        self.assertIn("\\x1b", warns[0])
+
+        # (3) verify_summaries_contract sanitizes malicious SQLite table/trigger names.
+        conn = sqlite3.connect(":memory:")
+        conn.execute('CREATE TABLE "bad\x1b[31mname" (id INT)')
+        with self.assertRaises(mod.ContractError) as ctx_tbl:
+            mod.verify_summaries_contract(conn)
+        conn.close()
+        self.assertNotIn("\x1b", str(ctx_tbl.exception))
+        self.assertIn("badname", str(ctx_tbl.exception))
+
+        # (4) Bidi title in TUI stays box-aligned without raw bidi characters.
+        t_tui = self.root / "t_bidi_tui"
+        make_fixture(t_tui, del_sizes=(512,))
+        conn = sqlite3.connect(t_tui / "userdata" / "statev2.sqlite")
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET title = ? WHERE thread_id = 't-del-0'",
+            ("Safe\u202eEvil\u2066Title\u200b",),
+        )
+        conn.commit()
+        conn.close()
+        rc, caps = run_pty(
+            [str(SCRIPT), "--t3-home", str(t_tui), "--skip-lsof", "--lang", "en", "-i"],
+            env=self.env,
+            steps=[(b"jjjj\r", "All Local Sessions"), (b"q", None), (b"q", None)],
+        )
+        self.assertEqual(rc, 0)
+        details_frame = caps[1]
+        self.assertBoxAligned(details_frame, 92, "bidi details")
+        self.assertNotIn("\u202e", details_frame)
+        self.assertNotIn("\u2066", details_frame)
+        self.assertIn("SafeEvilTitle", strip_ansi(details_frame))
+
+    def test_deleted_title_deferred_backfill_and_superseded_subagent_expansion(self):
+        # (1) Deferred backfill keeps distinct titles on sibling provider_threads while filling subagent/run_attempt titles.
+        t_tit = self.root / "t_del_backfill"
+        acps_t, _ = make_fixture(t_tit, del_sizes=())
+        acp_t = acps_t[0]
+        u_first = "22222222-2222-2222-2222-100000000001"
+        u_second = "22222222-2222-2222-2222-100000000002"
+        u_sub_del = "22222222-2222-2222-2222-100000000003"
+        u_att_del = "22222222-2222-2222-2222-100000000004"
+        del_ts = iso_utc_ago(72.0)
+        conn = sqlite3.connect(t_tit / "userdata" / "statev2.sqlite")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-purged-multi", mod.PURGED_THREAD_TITLE, "antigravity", "antigravity", None, del_ts),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "t-purged-multi", "antigravity", f"native-thread:{u_first}",
+                json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u_first}, "nativeMetadata": {"title": "First Title"}}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "t-purged-multi", "antigravity", f"native-thread:{u_second}",
+                json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u_second}, "nativeMetadata": {"title": "Second Title"}}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            ("t-purged-multi", "antigravity", json.dumps({"childSessionId": u_sub_del})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-purged-multi", "antigravity", json.dumps({"nativeThreadId": u_att_del})),
+        )
+        conn.commit()
+        conn.close()
+        for uid in (u_first, u_second, u_sub_del, u_att_del):
+            (acp_t / "conversations" / f"{uid}.db").write_bytes(b"X" * 512)
+        _, reps_t = mod.build_plan(t_tit, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        by_uid_t = {s.uuid: s for s in reps_t[0].sessions}
+        self.assertEqual(by_uid_t[u_first].display_title, "First Title")
+        self.assertEqual(by_uid_t[u_second].display_title, "Second Title")
+        self.assertEqual(by_uid_t[u_sub_del].display_title, "First Title")
+        self.assertEqual(by_uid_t[u_att_del].display_title, "First Title")
+
+        # (2) Superseded subagents, nested subagents, and /swarm workers expand with priority ACTIVE > DELETED > SUPERSEDED > UNKNOWN.
+        t_sup = self.root / "t_sup_expand"
+        acps_s, del_s = make_fixture(t_sup, del_sizes=(512,))
+        acp_s = acps_s[0]
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_del = del_s[0]
+        u_sup = "44444444-4444-4444-4444-000000000001"
+        u_sup_sub_idx = "44444444-4444-4444-4444-000000000002"
+        u_sup_sub_json = "44444444-4444-4444-4444-000000000003"
+        u_sup_nested = "44444444-4444-4444-4444-000000000004"
+        u_sup_swarm = "44444444-4444-4444-4444-000000000005"
+        u_shared_act = "44444444-4444-4444-4444-000000000006"
+        u_shared_del = "44444444-4444-4444-4444-000000000007"
+        u_unknown = "55555555-5555-5555-5555-000000000001"
+        u_sup_orphan_idx = "44444444-4444-4444-4444-000000000099"
+
+        conn = sqlite3.connect(t_sup / "userdata" / "statev2.sqlite")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-act", "antigravity", json.dumps({"nativeThreadId": u_sup})),
+        )
+        conn.commit()
+        conn.close()
+
+        old_ts = time.time() - 72 * 3600
+        for uid in (u_sup, u_sup_sub_idx, u_sup_sub_json, u_sup_nested, u_sup_swarm, u_shared_act, u_shared_del, u_unknown):
+            f = acp_s / "conversations" / f"{uid}.db"
+            f.write_bytes(b"S" * 512)
+            os.utime(f, (old_ts, old_ts))
+
+        # Wire subagent graph via summaries parent, subagents/*.json, nested subagents/*.json, and swarm/members.json.
+        sconn = sqlite3.connect(acp_s / "conversation_summaries.db")
+        for uid, parent, title in (
+            (u_sup, "", "Old Seg"),
+            (u_sup_sub_idx, u_sup, ""),
+            (u_sup_sub_json, "", ""),
+            (u_sup_nested, "", ""),
+            (u_sup_swarm, "", ""),
+            (u_shared_act, u_sup, ""),
+            (u_shared_del, u_sup, ""),
+            (u_sup_orphan_idx, u_sup, "Orphan Sub"),
+        ):
+            sconn.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)", (uid, title, 2, "2026-11-20", parent))
+        sconn.commit()
+        sconn.close()
+
+        sub_dir = acp_s / "brain" / u_sup / ".system_generated" / "subagents"
+        sub_dir.mkdir(parents=True)
+        (sub_dir / f"{u_sup_sub_json}.json").write_text(json.dumps({"conversationId": u_sup_sub_json}))
+        nested_dir = acp_s / "brain" / u_sup_sub_json / ".system_generated" / "subagents"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / f"{u_sup_nested}.json").write_text(json.dumps({"conversationId": u_sup_nested}))
+        swarm_dir = acp_s / "brain" / u_sup / ".system_generated" / "swarm"
+        swarm_dir.mkdir(parents=True)
+        (swarm_dir / "members.json").write_text(json.dumps({"members": {"w1": {"conversation_id": u_sup_swarm}}}))
+        act_sub = acp_s / "brain" / u_active / ".system_generated" / "subagents"
+        act_sub.mkdir(parents=True)
+        (act_sub / f"{u_shared_act}.json").write_text(json.dumps({"conversationId": u_shared_act}))
+        del_sub = acp_s / "brain" / u_del / ".system_generated" / "subagents"
+        del_sub.mkdir(parents=True)
+        (del_sub / f"{u_shared_del}.json").write_text(json.dumps({"conversationId": u_shared_del}))
+
+        _, reps_s = mod.build_plan(t_sup, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        by_uid_s = {s.uuid: s for s in reps_s[0].sessions}
+        self.assertEqual(by_uid_s[u_sup].category, "SUPERSEDED")
+        self.assertEqual(by_uid_s[u_sup].detail, "@note_super")
+        for sub_uid in (u_sup_sub_idx, u_sup_sub_json, u_sup_nested, u_sup_swarm):
+            self.assertEqual(by_uid_s[sub_uid].category, "SUPERSEDED")
+            self.assertEqual(by_uid_s[sub_uid].detail, "@note_super_subagent")
+            self.assertEqual(by_uid_s[sub_uid].display_title, "Active Thread")
+            self.assertFalse(by_uid_s[sub_uid].selected)
+        self.assertEqual(by_uid_s[u_shared_act].category, "ACTIVE")
+        self.assertEqual(by_uid_s[u_shared_del].category, "DELETED")
+        self.assertEqual(by_uid_s[u_unknown].category, "UNKNOWN")
+        self.assertIn(u_sup_orphan_idx, reps_s[0].orphan_summary_ids)
+
+        # Recent superseded subagent respects cooldown on --include-superseded unless --min-age 0 is passed.
+        now_ts = time.time()
+        os.utime(acp_s / "conversations" / f"{u_sup_nested}.db", (now_ts, now_ts))
+        _, reps_cd = mod.build_plan(t_sup, include_superseded=True, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        by_cd = {s.uuid: s for s in reps_cd[0].sessions}
+        self.assertFalse(by_cd[u_sup_nested].selected)
+        self.assertTrue(by_cd[u_sup_nested].too_recent)
+        _, reps_zero = mod.build_plan(t_sup, include_superseded=True, include_unknown=False, min_age_hours=0, skip_lsof=True)
+        by_zero = {s.uuid: s for s in reps_zero[0].sessions}
+        self.assertTrue(by_zero[u_sup_nested].selected)
+
+        # If a superseded subagent becomes ACTIVE after preview, reverify blocks it.
+        conn = sqlite3.connect(t_sup / "userdata" / "statev2.sqlite")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            ("t-act", "antigravity", json.dumps({"childSessionId": u_sup_swarm})),
+        )
+        conn.commit()
+        conn.close()
+        approved, blocked = mod.reverify_before_execute(
+            t_sup, mod.Translator("en"), [by_zero[u_sup_swarm]], skip_lsof=True, min_age_hours=0
+        )
+        self.assertEqual(approved, [])
+        self.assertEqual(len(blocked), 1)
+        self.assertIn("active", blocked[0][1])
+
+        # Revert that active promotion and verify TUI Deep clean moves superseded + its subagents & syncs only cleaned rows.
+        conn = sqlite3.connect(t_sup / "userdata" / "statev2.sqlite")
+        conn.execute("DELETE FROM orchestration_v2_projection_subagents")
+        conn.commit()
+        conn.close()
+        rc_tui, caps_tui = run_pty(
+            [str(SCRIPT), "--t3-home", str(t_sup), "--skip-lsof", "--lang", "en", "-i"],
+            env=self.env,
+            steps=[(b"j\r", "Confirm Cleanup"), (b"y", "Deep clean"), (b"q", None)],
+        )
+        self.assertEqual(rc_tui, 0, "\n".join(strip_ansi(c) for c in caps_tui))
+        for moved_uid in (u_del, u_shared_del, u_sup, u_sup_sub_idx, u_sup_sub_json, u_sup_nested, u_sup_swarm):
+            self.assertFalse((acp_s / "conversations" / f"{moved_uid}.db").exists())
+        self.assertTrue((acp_s / "conversations" / f"{u_shared_act}.db").exists())
+        self.assertTrue((acp_s / "conversations" / f"{u_unknown}.db").exists())
+        sconn = sqlite3.connect(acp_s / "conversation_summaries.db")
+        rem_ids = {r[0] for r in sconn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+        sconn.close()
+        self.assertIn(u_active, rem_ids)
+        self.assertIn(u_shared_act, rem_ids)
+        # Pre-existing unbacked orphan row is preserved during TUI Deep clean (only cleaned sessions synced).
+        self.assertIn(u_sup_orphan_idx, rem_ids)
+        self.assertNotIn(u_sup_sub_idx, rem_ids)
+
+    def test_tui_refresh_contract_error_no_db_badge_and_cli_prune_prompt(self):
+        # (1) Pressing 'r' in TUI after a newer statev3.sqlite appears exits fail-closed with code 2.
+        t_ref = self.root / "t_tui_r_contract"
+        make_fixture(t_ref, del_sizes=(512,))
+
+        def drop_statev3(_proc, _master):
+            (t_ref / "userdata" / "statev3.sqlite").write_bytes(b"")
+
+        rc_ref, caps_ref = run_pty(
+            [str(SCRIPT), "--t3-home", str(t_ref), "--skip-lsof", "--lang", "en", "-i"],
+            env=self.env,
+            steps=[drop_statev3, (b"r", None)],
+        )
+        self.assertEqual(rc_ref, 2, "\n".join(strip_ansi(c) for c in caps_ref))
+        self.assertIn("statev3.sqlite", "\n".join(strip_ansi(c) for c in caps_ref))
+
+        # (2) Custom selector hides index badge when no conversation_summaries.db exists.
+        t_nodb = self.root / "t_tui_nodb"
+        acps_nodb, _ = make_fixture(t_nodb, del_sizes=(512,))
+        for suf in ("", "-wal", "-shm", "-journal"):
+            p = Path(str(acps_nodb[0] / "conversation_summaries.db") + suf)
+            if p.exists():
+                p.unlink()
+        rc_nodb, caps_nodb = run_pty(
+            [str(SCRIPT), "--t3-home", str(t_nodb), "--skip-lsof", "--lang", "en", "-i"],
+            env=self.env,
+            steps=[(b"jjj\r", "Select Sessions"), (b"q", None), (b"q", None)],
+        )
+        self.assertEqual(rc_nodb, 0)
+        sel_text = strip_ansi(caps_nodb[1])
+        self.assertIn("Select Sessions", sel_text)
+        self.assertNotIn("Sync index:", sel_text)
+
+        # (3) CLI index-only confirmation uses dedicated index prompt instead of Trash bundle prompt.
+        for lang, expected_prompt, bad_prompt in (
+            ("en", "Back up and prune stale index entries?", "Move bundled folder to Trash?"),
+            ("zh", "确认备份后清理失效索引？", "确认打包移入废纸篓？"),
+        ):
+            prompts: list[str] = []
+
+            def fake_input(prompt=""):
+                prompts.append(prompt)
+                return "n"
+
+            with mock.patch.object(sys.stdin, "isatty", return_value=True), mock.patch(
+                "builtins.input", side_effect=fake_input
+            ), redirect_stdout(io.StringIO()):
+                ans = mod.confirm_execution(
+                    [], prune_summaries=True, orphan_summary_count=2,
+                    assume_yes=False, st=mod.Style(False), tr=mod.Translator(lang),
+                )
+            self.assertEqual(ans, "no")
+            self.assertEqual(len(prompts), 1)
+            self.assertIn(expected_prompt, prompts[0])
+            self.assertNotIn(bad_prompt, prompts[0])
 
 
 if __name__ == "__main__":

@@ -44,7 +44,7 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
 </p>
 
 - **Standard clean** — cleans deleted threads past the 24h cooldown.
-- **Deep clean** — cleans all deleted threads (ignoring cooldown) plus **superseded** segments (older native sessions replaced after a handoff/switch).
+- **Deep clean** — cleans all deleted threads (ignoring cooldown) plus **superseded** segments and their subagents (older native sessions left after a rewind or failed resume; subagent artifacts are moved to Trash too).
 - **Prune index** — removes stale `conversation_summaries.db` rows (and matching `jetbox_summaries_proto.pb` cache entries) once T3 Code is completely closed.
 - **Unlinked sessions** — sessions on disk with no T3 thread record; never auto-cleaned (pick via **Select manually…** or CLI `--include-unknown`).
 
@@ -105,7 +105,7 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
    - **Files**: staged and moved as one timestamped bundle into Trash (`/usr/bin/trash` on macOS; private `0700` same-filesystem FreeDesktop Trash v1.0 on Linux, or `gio trash` across filesystems; when `gio` is unavailable or rejects a mount, point `XDG_DATA_HOME` to a private directory on the data filesystem) with `manifest.json` and a non-overwriting UUID-grouped `restore.sh` (auto-rolls back on failure; preserves the staging bundle with `restore.sh` if rollback fails).
    - **Index safety**: `conversation_summaries.db` and `jetbox_summaries_proto.pb` are never touched while T3 (`server-owner.sqlite` read-only lock check — never bypassed by `--skip-lsof` — plus `statev2.sqlite` handles) or `agy` is running or while `.t3-clean-staging` leftovers exist (on Linux, a missing `server-owner.sqlite` also blocks index mutation; standalone `agy` processes outside T3 that are invisible to `/proc` are not covered by `server-owner.sqlite`). CLI mode requires explicit `--prune-summaries`; TUI session cleanups automatically sync only the sessions cleaned in that run when T3 is completely closed (toggleable via `p`; pre-existing stale rows stay for the dedicated **Prune index** action). Before any mutation, the tool verifies the SQLite single-table / no-trigger / no-FK contract and the `.pb` top-level wire schema (preserving surviving entries bit-for-bit via atomic replace), backs up a consistent WAL-merged snapshot (+ original `.pb` and merge-safe `restore.sh`, which validates `.pb` and re-checks the owner lock / handles before writing) to Trash, and re-checks the owner lock right before writing.
    - **Index pruning scope**: a row is pruned only when inactive, unbacked by files on disk, **and** matching at least one of:
-     - marked deleted or superseded in T3 (including recursively expanded subagents and `/swarm` workers of deleted threads);
+     - marked deleted or superseded in T3 (including recursively expanded subagents and `/swarm` workers of deleted or superseded threads);
      - an empty shell row (`step_count = 0` and empty `title`, e.g. `t3-antigravity-setup-*` probe entries);
      - a session successfully cleaned during the current run.
 
