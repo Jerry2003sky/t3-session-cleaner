@@ -59,8 +59,8 @@ MANAGED_SESSION_DIRS = ("conversations", "brain", "annotations")
 ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ANSI_ESC_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-# Directional overrides/isolates and zero-width space/BOM chars (keeps U+200D ZWJ for emoji sequences).
-BIDI_ZW_RE = re.compile(r"[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
+# Directional overrides/isolates/marks and zero-width space/BOM chars (keeps U+200D ZWJ for emoji sequences).
+BIDI_ZW_RE = re.compile(r"[\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
 
 REQUIRED_SCHEMA: Dict[str, Set[str]] = {
     "orchestration_v2_projection_threads": {
@@ -275,7 +275,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_unverified": "备份后无法确认 T3 是否已退出（{err}）",
         "prune_err_started_open": "备份期间检测到 T3 Code 已启动或文件被占用（{err}）",
         "prune_err_sdb_changed": "备份期间 conversation_summaries.db 已被替换或移除",
-        "prune_err_pb_changed": "备份期间 jetbox_summaries_proto.pb 已被修改或移除",
+        "prune_err_pb_changed": "备份期间 jetbox_summaries_proto.pb 已发生变化",
         "no_work": "没有可执行的清理项。",
         "confirm_nontty": "ERROR: 非交互终端下执行 --apply 必须显式传入 -y / --yes。",
         "confirm_trash_prompt": "  确认打包移入废纸篓？[y/N]：",
@@ -473,7 +473,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_unverified": "cannot verify T3 is closed after backup ({err})",
         "prune_err_started_open": "T3 Code started during backup ({err})",
         "prune_err_sdb_changed": "conversation_summaries.db was replaced or removed during backup",
-        "prune_err_pb_changed": "jetbox_summaries_proto.pb was modified or removed during backup",
+        "prune_err_pb_changed": "jetbox_summaries_proto.pb changed during backup",
         "no_work": "Nothing to clean.",
         "confirm_nontty": "ERROR: non-interactive --apply requires -y / --yes.",
         "confirm_trash_prompt": "  Move bundled folder to Trash? [y/N]: ",
@@ -2255,6 +2255,7 @@ def _parse_pb_map_entry_key(buf: bytes, start: int, end: int, expected_val_wt: i
 
 
 def _parse_jetbox_summaries_pb_bytes(buf: bytes) -> List[Tuple[int, str, bytes]]:
+    """Fail-closed wire-level parser for jetbox_summaries_pb.SummariesState raw bytes."""
     entries: List[Tuple[int, str, bytes]] = []
     pos = 0
     end = len(buf)
@@ -2274,17 +2275,6 @@ def _parse_jetbox_summaries_pb_bytes(buf: bytes) -> List[Tuple[int, str, bytes]]
         entries.append((fn, key, buf[entry_start:val_end]))
         pos = val_end
     return entries
-
-
-def parse_jetbox_summaries_pb(path: Path) -> List[Tuple[int, str, bytes]]:
-    """Fail-closed wire-level parser for jetbox_summaries_pb.SummariesState.
-
-    Preserves each top-level map entry's exact raw bytes so kept CascadeTrajectorySummary
-    messages are never re-encoded; rejects unknown top-level fields or malformed wire data.
-    """
-    if path.is_symlink() or not path.is_file():
-        raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} is not a regular file; skipped index prune.")
-    return _parse_jetbox_summaries_pb_bytes(path.read_bytes())
 
 
 def _write_bytes_atomic(path: Path, data: bytes, *, min_mode: int = 0) -> None:
@@ -2638,6 +2628,8 @@ def prune_summaries_db(
             raise SummariesPruneError(
                 f"{t('prune_err_pb_changed')} ({sanitize_display_text(str(exc))})", backup_name
             ) from exc
+    elif jpb.exists() or jpb.is_symlink():
+        raise SummariesPruneError(t("prune_err_pb_changed"), backup_name)
     try:
         sdb_st_after = sdb.lstat()
     except OSError as exc:
@@ -4148,15 +4140,17 @@ def _run_cleanup(
                             else:
                                 add_ok(tr("pruned_rows", n=removed_rows))
                             if backup_name:
-                                out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(backup_name)))}")
-                                out.display_items.append(("info", tr("backup_saved", name=backup_name)))
+                                clean_bak = escape_display_path(backup_name)
+                                out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}")
+                                out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
                         except ContractError as exc:
                             add_warn(str(exc), full_yellow=True)
                         except SummariesPruneError as exc:
                             add_err(f"conversation_summaries.db: {exc.reason}")
                             if exc.backup_name:
-                                out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(exc.backup_name)))}")
-                                out.display_items.append(("info", tr("backup_saved", name=exc.backup_name)))
+                                clean_bak = escape_display_path(exc.backup_name)
+                                out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}")
+                                out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
                         except Exception as exc:
                             add_err(f"conversation_summaries.db: {exc}")
 
