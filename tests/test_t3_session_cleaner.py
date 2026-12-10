@@ -2381,16 +2381,6 @@ class TestT3SessionCleaner(unittest.TestCase):
         (proc / "self" / "fd").mkdir(parents=True)
         return proc
 
-    def _stop_holder(self, proc: subprocess.Popen) -> None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        finally:
-            if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                proc.stderr.close()
-
     def _spawn_owner_lock_holder(self, owner_db: Path) -> subprocess.Popen:
         proc = subprocess.Popen(
             [
@@ -2926,7 +2916,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                     mod, "send_bundle_to_trash", side_effect=send_then_start_t3
                 ):
                     with self.assertRaises(mod.SummariesPruneError) as ctx_w:
-                        mod.prune_summaries_db(acp_w, [u_orphan], skip_lsof=True)
+                        mod.prune_summaries_db(acp_w, [u_orphan], skip_lsof=True, tr=mod.Translator("zh"))
+                self.assertIn("备份期间检测到 T3 Code 已启动", ctx_w.exception.reason)
+                self.assertNotIn("started during backup", ctx_w.exception.reason)
                 self.assertTrue(ctx_w.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
                 self.assertTrue((win_trash / ctx_w.exception.backup_name).is_dir())
                 conn_w = sqlite3.connect(sdb_w)
@@ -3027,6 +3019,43 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn(expected_dir, res.stdout)
             self.assertNotIn("~/.t3", res.stdout)
+
+        # (3) Linux missing server-owner.sqlite distinguishes unverified from running in Chinese TUI.
+        t_nl = self.root / "t_tui_unverified"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        make_fixture(t_nl, del_sizes=(), orphan_ids=(u_orphan,), with_owner_lock=False)
+        fake_proc = self._make_fake_proc("fake_proc_tui_unv")
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False
+        ):
+            _, reps_nl = mod.build_plan(t_nl, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            snap_nl = mod.build_menu_snapshot(reps_nl)
+        self.assertFalse(snap_nl.profiles_in_use)
+        self.assertEqual(snap_nl.profiles_unverified_reason, "server-owner.sqlite not found")
+        self.assertTrue(snap_nl.profiles_busy)
+        zh_tr = mod.Translator("zh")
+        card_txt = "\n".join(mod._render_home_card(snap_nl, "24", 84, mod.make_style(True), zh_tr))
+        self.assertIn("无法确认状态", card_txt)
+        self.assertNotIn("运行中", card_txt)
+        can_p, est_p, blk_p = mod.can_prune_summaries_now(reps_nl, snap_nl, [], only_cleaned=False)
+        self.assertEqual((can_p, est_p, blk_p), (False, 1, "unverified"))
+        notice_txt = zh_tr("notice_idx_unverified", err=snap_nl.profiles_unverified_reason)
+        self.assertIn("无法确认", notice_txt)
+        self.assertIn("server-owner.sqlite not found", notice_txt)
+        self.assertNotIn("正在运行", notice_txt)
+
+        if sys.platform.startswith("linux"):
+            rc_pty, caps = run_pty(
+                [str(SCRIPT), "--t3-home", str(t_nl), "--lang", "zh", "--no-color", "-i"],
+                env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
+                steps=[(b"\x1b[A\x1b[A\r", "无法确认"), (b"q", None)],
+            )
+            self.assertEqual(rc_pty, 0)
+            full_tui = "\n".join(strip_ansi(c) for c in caps)
+            self.assertIn("无法确认状态", full_tui)
+            self.assertIn("server-owner.sqlite not found", full_tui)
+            self.assertNotIn("正在运行", full_tui)
+            self.assertNotIn("需退出 T3", full_tui)
 
 
 if __name__ == "__main__":
