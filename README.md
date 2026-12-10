@@ -45,7 +45,7 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
 
 - **Standard clean** — cleans deleted threads past the 24h cooldown.
 - **Deep clean** — cleans all deleted threads (ignoring cooldown) plus **superseded** segments (older native sessions replaced after a handoff/switch).
-- **Prune index** — removes stale `conversation_summaries.db` rows once T3 Code is completely closed.
+- **Prune index** — removes stale `conversation_summaries.db` rows (and matching `jetbox_summaries_proto.pb` cache entries) once T3 Code is completely closed.
 - **Unlinked sessions** — sessions on disk with no T3 thread record; never auto-cleaned (pick via **Select manually…** or CLI `--include-unknown`).
 
 | Key | Action |
@@ -74,11 +74,11 @@ Add `-y` to skip the confirmation prompt in non-interactive CLI `--apply` runs. 
 
 ## Safety & Restore
 
-- **Minimal scope** — only manages `conversations/`, `brain/`, `annotations/`, and (when T3 is closed) `conversation_summaries.db` under T3's Antigravity profile. Directories such as `implicit/` are never touched.
+- **Minimal scope** — only manages `conversations/`, `brain/`, `annotations/`, and (when T3 is closed) `conversation_summaries.db` + `jetbox_summaries_proto.pb` under T3's Antigravity profile. Directories such as `implicit/` are never touched.
 - **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open file handles, and enforces a **24h cooldown**.
 - **Readable deleted titles** — when T3 scrubs a deleted thread's title to `"Deleted thread"`, recovers the original title from `nativeMetadata.title` or `conversation_summaries.db` for safer review.
 - **One-bundle Trash & restore** — moves cleaned files into a single timestamped folder in macOS Trash with `manifest.json` and a conflict-safe `restore.sh`.
-- **No live DB writes** — `conversation_summaries.db` is never modified while T3 or `agy` is running; any index change backs up a WAL-merged snapshot + `restore.sh` to Trash first.
+- **No live DB writes** — `conversation_summaries.db` and `jetbox_summaries_proto.pb` are never modified while T3 or `agy` is running; any index change backs up a WAL-merged snapshot (plus original `.pb` when synced) + `restore.sh` to Trash first.
 
 ### Restoring a Cleaned Bundle
 
@@ -91,7 +91,7 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 `restore.sh` moves each session back to its exact original paths and skips an entire UUID group if any target conflicts.
 
 > [!TIP]
-> File restoration does not re-insert removed `conversation_summaries.db` rows. If the index was also synced or pruned, quit T3 Code first and run `restore.sh` inside the matching `t3-session-cleaner-summaries-backup-*` folder to merge missing rows back without losing newer ones.
+> File restoration does not re-insert removed `conversation_summaries.db` rows. If the index was also synced or pruned, quit T3 Code first and run `restore.sh` inside the matching `t3-session-cleaner-summaries-backup-*` folder to merge missing rows (and backed-up `jetbox_summaries_proto.pb` entries) back without losing newer ones.
 
 <details>
 <summary><strong>Reference: 5 Fail-Closed Safety Invariants &amp; Index Pruning Rules</strong></summary>
@@ -102,7 +102,7 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 4. **TOCTOU re-check** — re-verifies T3 state, category, `mtime`, cooldown, and open handles immediately before touching disk.
 5. **Restorable Trash bundle &amp; safe DB syncing**:
    - **Files**: staged and moved as one timestamped bundle via `/usr/bin/trash` with `manifest.json` and a non-overwriting UUID-grouped `restore.sh` (auto-rolls back on failure; preserves the staging bundle with `restore.sh` if rollback fails).
-   - **Index safety**: `conversation_summaries.db` is never touched while T3 (`statev2.sqlite`) or `agy` is running or while `.t3-clean-staging` leftovers exist. CLI mode requires explicit `--prune-summaries`; TUI session cleanups automatically sync only the sessions cleaned in that run when T3 is completely closed (toggleable via `p`; pre-existing stale rows stay for the dedicated **Prune index** action). Before any `DELETE`, the tool verifies the single-table / no-trigger / no-FK contract and backs up a consistent WAL-merged snapshot (+ merge-safe `restore.sh`, which also refuses to run while T3 or `agy` has either DB open) to Trash.
+   - **Index safety**: `conversation_summaries.db` and `jetbox_summaries_proto.pb` are never touched while T3 (`statev2.sqlite`) or `agy` is running or while `.t3-clean-staging` leftovers exist. CLI mode requires explicit `--prune-summaries`; TUI session cleanups automatically sync only the sessions cleaned in that run when T3 is completely closed (toggleable via `p`; pre-existing stale rows stay for the dedicated **Prune index** action). Before any mutation, the tool verifies the SQLite single-table / no-trigger / no-FK contract and the `.pb` top-level wire schema (preserving surviving entries bit-for-bit via atomic replace) and backs up a consistent WAL-merged snapshot (+ original `.pb` and merge-safe `restore.sh`, which also refuses to run while T3 or `agy` holds any of the files open) to Trash.
    - **Index pruning scope**: a row is pruned only when inactive, unbacked by files on disk, **and** matching at least one of:
      - marked deleted or superseded in T3 (including recursively expanded subagents and `/swarm` workers of deleted threads);
      - an empty shell row (`step_count = 0` and empty `title`, e.g. `t3-antigravity-setup-*` probe entries);
@@ -115,7 +115,7 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 **Paths**
 
-- Managed data root: `~/.t3/userdata/providers/antigravity/` (`conversations/`, `brain/`, `annotations/`, `conversation_summaries.db`)
+- Managed data root: `~/.t3/userdata/providers/antigravity/` (`conversations/`, `brain/`, `annotations/`, `conversation_summaries.db`, `jetbox_summaries_proto.pb`)
 - Saved language preference: `~/.config/t3-session-cleaner/config.json` (auto-detected from system locale on first run)
 
 **Exit Codes**

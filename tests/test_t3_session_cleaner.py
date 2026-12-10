@@ -2049,6 +2049,175 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue(by_id[u_del_worker].selected)
         self.assertEqual(by_id[u_sym_worker].category, "UNKNOWN")
 
+    @staticmethod
+    def _pb_varint(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            if val:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    @classmethod
+    def _pb_ld(cls, field_num: int, payload: bytes) -> bytes:
+        return cls._pb_varint((field_num << 3) | 2) + cls._pb_varint(len(payload)) + payload
+
+    @classmethod
+    def _pb_summary_entry(cls, key: str, raw_summary: bytes) -> bytes:
+        entry = cls._pb_ld(1, key.encode("utf-8")) + cls._pb_ld(2, raw_summary)
+        return cls._pb_ld(1, entry)
+
+    @classmethod
+    def _pb_modtime_entry(cls, key: str, mtime_ns: int) -> bytes:
+        entry = cls._pb_ld(1, key.encode("utf-8")) + cls._pb_varint((2 << 3) | 0) + cls._pb_varint(mtime_ns)
+        return cls._pb_ld(2, entry)
+
+    def test_jetbox_summaries_proto_synced_prune_lsof_and_merge_restore(self):
+        t = self.root / "t_jetbox"
+        u_act = "11111111-1111-1111-1111-111111111111"
+        u_orph1 = "33333333-3333-3333-3333-000000000001"
+        u_orph2 = "33333333-3333-3333-3333-000000000002"
+        u_new = "66666666-6666-6666-6666-000000000001"
+        acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orph1, u_orph2))
+        acp = acps[0]
+        jpb = acp / "jetbox_summaries_proto.pb"
+
+        # Active entry carries arbitrary opaque bytes (e.g. future CascadeTrajectorySummary fields)
+        # that must survive pruning bit-for-bit untouched.
+        act_entry = self._pb_summary_entry(u_act, b"\x0a\x06Active\xf8\x06\x2a\xfe\x07\x03xyz")
+        act_mt = self._pb_modtime_entry(u_act, 1700000000)
+        orph1_entry = self._pb_summary_entry(u_orph1, b"\x22\x24" + u_orph1.encode("ascii"))
+        orph1_mt = self._pb_modtime_entry(u_orph1, 1600000001)
+        orph2_entry = self._pb_summary_entry(u_orph2, b"\x22\x24" + u_orph2.encode("ascii"))
+        jpb.write_bytes(act_entry + orph1_entry + orph2_entry + act_mt + orph1_mt)
+
+        # (1) Holding jetbox_summaries_proto.pb open must block index pruning via lsof.
+        holder = subprocess.Popen(
+            [sys.executable, "-c", f"import time; f = open({str(jpb)!r}, 'rb'); print('READY', flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "READY")
+            r_busy = subprocess.run(
+                [str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries"],
+                env=self.env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_busy.returncode, 0, r_busy.stdout + r_busy.stderr)
+            self.assertIn("in use", r_busy.stdout)
+            self.assertEqual(jpb.read_bytes(), act_entry + orph1_entry + orph2_entry + act_mt + orph1_mt)
+        finally:
+            holder.terminate()
+            holder.wait(timeout=3)
+            holder.stdout.close()
+            holder.stderr.close()
+
+        # (2) With T3 & agy closed, prune removes orphans from BOTH summaries.db and jetbox_summaries_proto.pb.
+        r_ok = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries", "--skip-lsof"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("2 cached entry(ies) from jetbox_summaries_proto.pb", r_ok.stdout)
+        self.assertEqual(jpb.read_bytes(), act_entry + act_mt)
+        conn = sqlite3.connect(acp / "conversation_summaries.db")
+        self.assertEqual([r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()], [u_act])
+        conn.close()
+
+        backup = next(self.trash_dir.glob("t3-session-cleaner-summaries-backup-*"))
+        self.assertTrue((backup / "jetbox_summaries_proto.pb").is_file())
+        restore_sh = backup / "restore.sh"
+
+        # (3) Simulate a new session added after pruning in BOTH DB and .pb.
+        new_entry = self._pb_summary_entry(u_new, b"\x0a\x03New")
+        jpb.write_bytes(jpb.read_bytes() + new_entry)
+        conn = sqlite3.connect(acp / "conversation_summaries.db")
+        conn.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)", (u_new, "New", 4, "2026-12-10", ""))
+        conn.commit()
+        conn.close()
+
+        # (4) restore.sh must refuse while jetbox_summaries_proto.pb is open.
+        holder2 = subprocess.Popen(
+            [sys.executable, "-c", f"import time; f = open({str(jpb)!r}, 'rb'); print('READY', flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(holder2.stdout.readline().strip(), "READY")
+            r_rbusy = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+            self.assertNotEqual(r_rbusy.returncode, 0)
+            self.assertIn("may still be running", r_rbusy.stderr)
+        finally:
+            holder2.terminate()
+            holder2.wait(timeout=3)
+            holder2.stdout.close()
+            holder2.stderr.close()
+
+        # (5) Normal restore merges missing entries into .pb and .db while preserving u_new; repeat is idempotent.
+        r_rest1 = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_rest1.returncode, 0, r_rest1.stdout + r_rest1.stderr)
+        self.assertIn("Restored 2 missing jetbox_summaries_proto.pb entry(ies).", r_rest1.stdout)
+        self.assertIn("Restored 2 missing row(s).", r_rest1.stdout)
+        parsed = mod.parse_jetbox_summaries_pb(jpb)
+        self.assertEqual({(fn, k) for fn, k, _ in parsed}, {(1, u_act), (1, u_new), (1, u_orph1), (1, u_orph2), (2, u_act), (2, u_orph1)})
+        raw_by_key = {(fn, k): raw for fn, k, raw in parsed}
+        self.assertEqual(raw_by_key[(1, u_act)], act_entry)
+        self.assertEqual(raw_by_key[(1, u_new)], new_entry)
+        conn = sqlite3.connect(acp / "conversation_summaries.db")
+        self.assertEqual({r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}, {u_act, u_new, u_orph1, u_orph2})
+        conn.close()
+
+        after_first = jpb.read_bytes()
+        r_rest2 = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_rest2.returncode, 0, r_rest2.stdout + r_rest2.stderr)
+        self.assertIn("Restored 0 missing jetbox_summaries_proto.pb entry(ies).", r_rest2.stdout)
+        self.assertIn("Restored 0 missing row(s).", r_rest2.stdout)
+        self.assertEqual(jpb.read_bytes(), after_first)
+
+    def test_jetbox_summaries_proto_fail_closed_on_unknown_field_corrupt_or_symlink(self):
+        u_orph = "33333333-3333-3333-3333-000000000001"
+        valid = self._pb_summary_entry(u_orph, b"\x22\x24" + u_orph.encode("ascii"))
+
+        cases = [
+            ("unknown_top_field", valid + self._pb_ld(3, b"future-checksum"), "unexpected top-level field"),
+            ("truncated_wire", valid[:-3], "overflows EOF"),
+        ]
+        for label, payload, expected_msg in cases:
+            t = self.root / f"t_jb_fc_{label}"
+            acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orph,))
+            jpb = acps[0] / "jetbox_summaries_proto.pb"
+            jpb.write_bytes(payload)
+
+            res = subprocess.run(
+                [str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries", "--skip-lsof"],
+                env=self.env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(expected_msg, res.stdout)
+            self.assertEqual(jpb.read_bytes(), payload, f"[{label}] .pb must remain untouched")
+            conn = sqlite3.connect(acps[0] / "conversation_summaries.db")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2, f"[{label}] .db must remain untouched")
+            conn.close()
+
+        # Symlinked jetbox_summaries_proto.pb must also be rejected fail-closed without touching target or DB.
+        t_sym = self.root / "t_jb_fc_symlink"
+        acps_s, _ = make_fixture(t_sym, del_sizes=(), orphan_ids=(u_orph,))
+        outside = self.root / "outside_jetbox.pb"
+        outside.write_bytes(valid)
+        (acps_s[0] / "jetbox_summaries_proto.pb").symlink_to(outside)
+
+        res_s = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t_sym), "--apply", "-y", "--prune-summaries", "--skip-lsof"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(res_s.returncode, 0, res_s.stdout + res_s.stderr)
+        self.assertIn("not a regular file", res_s.stdout)
+        self.assertEqual(outside.read_bytes(), valid)
+        conn = sqlite3.connect(acps_s[0] / "conversation_summaries.db")
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
