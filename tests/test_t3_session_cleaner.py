@@ -278,6 +278,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         os.environ.pop("T3_CLEAN_PROC_ROOT", None)
         os.environ.pop("T3_CLEAN_SSH_BIN", None)
         os.environ.pop("NO_COLOR", None)
+        os.environ.pop("LC_ALL", None)
+        os.environ.pop("LC_MESSAGES", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.trash_dir = self.root / "trash"
@@ -4846,7 +4848,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         for good_py in ("python3", "/usr/bin/python3", "/opt/py-3.12/bin/python3.12", "./python+3"):
             self.assertEqual(mod._validate_remote_python(good_py), good_py)
 
-        for bad_py in ("", "-c", "/opt/my python/python3", "python3'x", 'python3"x', "$PYTHON", "python3;id", "py\n3"):
+        for bad_py in ("", "-c", "/opt/my python/python3", "python3'x", 'python3"x', "$PYTHON", "python3;id", "py\n3", "python3\n", "/usr/bin/python3\n"):
             with self.assertRaises(ValueError, msg=f"expected invalid remote-python: {bad_py!r}"):
                 mod._validate_remote_python(bad_py)
 
@@ -4865,12 +4867,16 @@ class TestT3SessionCleaner(unittest.TestCase):
             (["--ssh", "gpu-box", "--remote-py", "/usr/bin/python3", "-n"], "write --ssh and --remote-python in full"),
             (["--ssh", "bad;host", "-n"], "Invalid --ssh target"),
             (["--ssh", "gpu-box", "--remote-python", "bad py", "-n"], "Invalid --remote-python path"),
+            (["--ssh", "gpu-box", "--remote-python", "python3\n", "-n"], "Invalid --remote-python path"),
+            (["--ssh", "gpu-box", "--remote-python", "/usr/bin/python3\n", "-n"], "Invalid --remote-python path"),
         ):
+            ssh_never, log_never = self._make_mock_ssh("ssh_never_called", mode="fixed", fixed_rc=80)
             err = io.StringIO()
-            with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_never)}), redirect_stderr(err), self.assertRaises(SystemExit) as cm:
                 mod.main(bad_cli)
             self.assertEqual(cm.exception.code, 2, f"{bad_cli}: {err.getvalue()}")
             self.assertIn(expected, err.getvalue(), f"{bad_cli}: {err.getvalue()}")
+            self.assertFalse(log_never.exists(), f"ssh must not start for invalid cli: {bad_cli}")
 
         # Special-character --t3-home (including '~', spaces, single quotes, '$') forwards untouched without local expanduser.
         parser = mod.build_arg_parser()
@@ -4924,7 +4930,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         run_env = {**self.env, "T3_CLEAN_SSH_BIN": str(ssh_exec)}
         res = subprocess.run(
             [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "-n", "--lang", "en"],
-            env=run_env, capture_output=True, text=True, check=False,
+            env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("[SSH: gpu-box · ", res.stdout)
@@ -4956,10 +4962,13 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("[SSH: gpu-box · ", strip_ansi(caps_tui[0]))
         self.assertFalse((remote_cfg / "t3-session-cleaner" / "config.json").exists())
 
-        # (3) Asymmetric redirections (TTY stdin + pipe stdout, and pipe stdin + TTY stdout) both pass -T -o BatchMode=yes.
+        # (3) Asymmetric redirections: both pass -T, while BatchMode=yes is only added when stdin is not a TTY.
         ssh_fix, log_fix = self._make_mock_ssh("ssh_fix80", mode="fixed", fixed_rc=80)
         with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_fix)}):
-            for stdin_tty, stdout_tty in ((True, False), (False, True)):
+            for stdin_tty, stdout_tty, exp_prefix in (
+                (True, False, ["-T", "--", "gpu-box"]),
+                (False, True, ["-T", "-o", "BatchMode=yes", "--", "gpu-box"]),
+            ):
                 with mock.patch.object(sys.stdin, "isatty", return_value=stdin_tty), mock.patch.object(
                     sys.stdout, "isatty", return_value=stdout_tty
                 ):
@@ -4969,7 +4978,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                     )
                 self.assertEqual(rc_asym, 0)
                 rec_a = json.loads(log_fix.read_text(encoding="utf-8"))
-                self.assertEqual(rec_a["argv"][:5], ["-T", "-o", "BatchMode=yes", "--", "gpu-box"])
+                self.assertEqual(rec_a["argv"][: len(exp_prefix)], exp_prefix)
 
         # (4) expect_pty=True when remote lacks a PTY aborts with 85 before any scan/write -> local returns 1, data untouched.
         ssh_nopty, _ = self._make_mock_ssh("ssh_nopty", mode="exec_no_pty")
@@ -5033,7 +5042,16 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(res_old.returncode, 84, res_old.stderr)
 
     def test_ssh_confirm_identity_two_deployments_and_posix_restore_fallback(self):
-        # (1) Two independent T3 deployments under the same account: CLI and TUI confirmation screens distinguish each root & remote identity.
+        # (1) Remote identity uses actual EUID (ignoring LOGNAME/USER) and falls back to numeric UID when passwd lookup fails.
+        real_uid = os.geteuid()
+        with mock.patch.dict(os.environ, {"LOGNAME": "spoofed_user", "USER": "spoofed_user"}, clear=False):
+            r_user_ok, _ = mod._remote_identity()
+        self.assertNotEqual(r_user_ok, "spoofed_user")
+        with mock.patch("pwd.getpwuid", side_effect=KeyError(real_uid)):
+            r_user_fb, _ = mod._remote_identity()
+        self.assertEqual(r_user_fb, str(real_uid))
+
+        # (2) Two independent T3 deployments under the same account: CLI and TUI confirmation screens distinguish each root & remote identity.
         dep_a = self.root / "deploy_alpha"
         dep_b = self.root / "deploy_beta"
         acps_a, ids_a = make_fixture(dep_a, del_sizes=(2048,))
@@ -5073,7 +5091,34 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertBoxAligned(caps_tui[1], 100, "remote confirm box")
             self.assertTrue((acp / "conversations" / f"{uid}.db").exists())
 
-        # (2) Both restore.sh scripts use POSIX #!/bin/sh + set -eu; summaries restore prefers custom sys.executable (with space & quote) and falls back to PATH python3.
+        # (3) Confirm height budget: local 18-row terminal shows >=4 items; narrow 74x22 remote terminal with long path keeps confirm/cancel visible.
+        t_rows = self.root / "t_confirm_rows"
+        make_fixture(t_rows, del_sizes=(1024, 1024, 1024, 1024, 1024))
+        rc_loc18, caps_loc18 = run_pty(
+            [sys.executable, str(SCRIPT), "--t3-home", str(t_rows), "--lang", "en", "-i"],
+            env=self.env, cols=92, rows=18,
+            steps=[(b"\r", "Confirm Cleanup"), (b"n", None), (b"q", None)],
+        )
+        self.assertEqual(rc_loc18, 0)
+        loc18_txt = strip_ansi(caps_loc18[1])
+        self.assertIn("Move bundled folder to Trash", loc18_txt)
+        self.assertIn("Cancel and go back", loc18_txt)
+        self.assertGreaterEqual(loc18_txt.count("• 22222222"), 4, loc18_txt)
+
+        long_dep = self.root / ("nested_" + "segment_" * 8) / "deploy_long"
+        make_fixture(long_dep, del_sizes=(1024, 1024, 1024, 1024))
+        rc_rem22, caps_rem22 = run_pty(
+            [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(long_dep), "--lang", "en", "-i"],
+            env=run_env, cols=74, rows=22,
+            steps=[(b"\r", "Confirm Cleanup"), (b"n", None), (b"q", None)],
+        )
+        self.assertEqual(rc_rem22, 0)
+        rem22_txt = strip_ansi(caps_rem22[1])
+        self.assertIn("Move bundled folder to Trash", rem22_txt)
+        self.assertIn("Cancel and go back", rem22_txt)
+        self.assertBoxAligned(caps_rem22[1], 74, "narrow remote long-path confirm")
+
+        # (4) Both restore.sh scripts use POSIX #!/bin/sh + set -eu; summaries restore prefers custom sys.executable (with space & quote) and falls back to PATH python3.
         t_res = self.root / "t_posix_restore"
         u_orph = "44444444-4444-4444-4444-000000000001"
         acps_r, del_r = make_fixture(t_res, del_sizes=(2048,), orphan_ids=(u_orph,))
