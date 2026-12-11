@@ -2676,8 +2676,6 @@ def backup_summaries_to_trash(
         return send_bundle_to_trash(bundle_dir, label="backup trash", tr=tr)
     except (Exception, KeyboardInterrupt):
         shutil.rmtree(bundle_dir, ignore_errors=True)
-        if interrupted:
-            raise InterruptedRollback() from exc
         raise
     finally:
         cleanup_empty_staging(staging_parent)
