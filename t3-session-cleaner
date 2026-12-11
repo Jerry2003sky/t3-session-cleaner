@@ -120,6 +120,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "m_index": "失效索引",
         "idx_busy": "T3 运行中",
         "idx_unverified": "无法确认状态",
+        "idx_owner": "属主不匹配",
         "idx_staging": "有暂存残留",
         "idx_ready": "可清理",
         "idx_clean": "已干净",
@@ -136,6 +137,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_idx_desc": "移除 summaries.db 失效记录",
         "act_idx_need_quit": "{n} 条 · 需退出 T3",
         "act_idx_unverified": "{n} 条 · 无法确认状态",
+        "act_idx_owner": "{n} 条 · 属主不匹配",
         "act_idx_need_staging": "{n} 条 · 需处理暂存",
         "act_custom": "自定义勾选…",
         "act_custom_desc": "按条目挑选（含未关联会话）",
@@ -163,6 +165,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_idx_clean": "summaries.db 已干净，无需清理。",
         "notice_idx_busy": "检测到 T3 Code / agy 正在运行，请先完全退出 T3 后再清理索引。",
         "notice_idx_unverified": "无法确认 T3 是否已退出（{err}），暂不清理索引。",
+        "notice_owner_mismatch": "数据属主与当前账号不一致（{err}），已禁用清理与索引改写；请切换到数据属主账号运行（勿用 sudo）。",
         "notice_idx_staging": "检测到残留暂存目录 .t3-clean-staging，请先处理后再清理索引。",
         "notice_none_sel": "未选中任何项目。",
         "notice_cancelled": "已取消操作。",
@@ -243,9 +246,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "exit_clean": "已退出，未改动任何文件。",
         "done_trash": "完成：打包移入废纸篓 {n} 个会话，释放 {sz}。",
         "trashed_bundle": "已打包移入废纸篓：{name}（内含 manifest.json 与 restore.sh）",
-        "trash_partial_rollback": "Profile {p} 移入废纸篓失败且部分文件未能回滚，原件保留在暂存目录：{path}（未回滚：{files}）",
+        "trash_partial_rollback": "Profile {p} 移入废纸篓失败且部分文件未能回滚，原件保留在暂存目录：{path}（可运行其中的 restore.sh 恢复；未回滚：{files}）",
         "trash_uncertain": "Profile {p} 移入废纸篓返回错误，且文件已不在原位与暂存目录，请检查废纸篓中的 {name}：{err}",
+        "trash_uncertain_unknown": "Profile {p} 移入废纸篓异常，且文件已不在原位与暂存目录（废纸篓中的实际包名未知，请手动检查废纸篓）：{err}",
         "trash_profile_failed": "Profile {p} 移入废纸篓失败（该 Profile 已回滚）：{err}",
+        "trash_profile_interrupted": "Profile {p} 清理已中断（该 Profile 已回滚至原位）。",
+        "err_interrupted": "操作已中断 (Ctrl-C)",
         "pruned_rows": "已移除 conversation_summaries.db 中 {n} 条失效记录。",
         "pruned_rows_with_proto": "已移除 conversation_summaries.db 中 {n} 条失效记录（同步清理 jetbox_summaries_proto.pb 中 {p} 条缓存）。",
         "backup_saved": "改库前原件已备份至废纸篓：{name}（内含 restore.sh）",
@@ -263,6 +269,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_open_check": "文件占用检测失败 ({err})",
         "open_check_warn": "文件占用检测异常：{err}",
         "err_open_check_apply": "文件占用检测失败（{err}），已拒绝执行 --apply。",
+        "owner_mismatch_warn": "数据属主与当前账号不一致（{err}）；请使用实际运行 T3/agy 的系统账号执行（勿用 sudo）",
+        "err_owner_mismatch_apply": "数据属主与当前账号不一致（{err}），已拒绝执行；请切换到数据属主账号运行（勿用 sudo）。",
         "no_profiles": "未在 {path} 下发现任何 Antigravity 数据目录。",
         "trash_err_home_owner": "同分区废纸篓目录 {path} 不属于当前用户，已拒绝写入（不回退 gio）。",
         "trash_err_home_mode": "同分区废纸篓目录 {path} 权限过宽或不可写（当前 {mode}），已拒绝写入；请先执行 chmod 700 {qpath} 后重试。",
@@ -274,6 +282,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_started_lock": "备份期间检测到 T3 Code 已启动（server-owner.sqlite 已被锁定）",
         "prune_err_unverified": "备份后无法确认 T3 是否已退出（{err}）",
         "prune_err_started_open": "备份期间检测到 T3 Code 已启动或文件被占用（{err}）",
+        "prune_err_owner_mismatch": "备份期间数据属主发生变化（{err}）",
         "prune_err_sdb_changed": "备份期间 conversation_summaries.db 已被替换或移除",
         "prune_err_pb_changed": "备份期间 jetbox_summaries_proto.pb 已发生变化",
         "no_work": "没有可执行的清理项。",
@@ -318,6 +327,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "m_index": "Stale index",
         "idx_busy": "T3 running",
         "idx_unverified": "Unverified",
+        "idx_owner": "Owner mismatch",
         "idx_staging": "Staging leftover",
         "idx_ready": "Ready",
         "idx_clean": "Clean",
@@ -334,6 +344,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_idx_desc": "Remove stale entries in summaries.db",
         "act_idx_need_quit": "{n} entries · Quit T3",
         "act_idx_unverified": "{n} entries · Unverified",
+        "act_idx_owner": "{n} entries · Owner mismatch",
         "act_idx_need_staging": "{n} entries · Resolve staging",
         "act_custom": "Select manually…",
         "act_custom_desc": "Pick individual sessions (incl. unlinked)",
@@ -361,6 +372,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_idx_clean": "summaries.db is already clean.",
         "notice_idx_busy": "T3 Code / agy is running. Quit T3 completely before pruning the index.",
         "notice_idx_unverified": "Cannot verify T3 is closed ({err}); index pruning skipped.",
+        "notice_owner_mismatch": "Data ownership mismatch ({err}); cleanup and index pruning disabled. Run as the owning account (do not use sudo).",
         "notice_idx_staging": "Leftover .t3-clean-staging found. Resolve it before pruning the index.",
         "notice_none_sel": "No items selected.",
         "notice_cancelled": "Cancelled.",
@@ -441,9 +453,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "exit_clean": "Exited without changing any files.",
         "done_trash": "Done: moved {n} session(s) to Trash, freed {sz}.",
         "trashed_bundle": "Moved bundle to Trash: {name} (includes manifest.json & restore.sh)",
-        "trash_partial_rollback": "Profile {p} trash failed with incomplete rollback; originals kept at: {path} (unrolled: {files})",
+        "trash_partial_rollback": "Profile {p} trash failed with incomplete rollback; originals kept at: {path} (run restore.sh inside to recover; unrolled: {files})",
         "trash_uncertain": "Profile {p} trash returned an error and file(s) are no longer at source or staging; check Trash for {name}: {err}",
+        "trash_uncertain_unknown": "Profile {p} trash failed and file(s) are no longer at source or staging (final Trash bundle name unknown; inspect Trash manually): {err}",
         "trash_profile_failed": "Profile {p} trash failed (this profile rolled back): {err}",
+        "trash_profile_interrupted": "Profile {p} cleanup interrupted (this profile rolled back cleanly).",
+        "err_interrupted": "interrupted (Ctrl-C)",
         "pruned_rows": "Removed {n} stale entry(ies) from conversation_summaries.db.",
         "pruned_rows_with_proto": "Removed {n} stale entry(ies) from conversation_summaries.db (and {p} cached entry(ies) from jetbox_summaries_proto.pb).",
         "backup_saved": "Pre-prune DB backup moved to Trash: {name} (includes restore.sh)",
@@ -461,6 +476,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_open_check": "open-file check failed ({err})",
         "open_check_warn": "Open-file check: {err}",
         "err_open_check_apply": "Open-file check failed ({err}); refusing --apply.",
+        "owner_mismatch_warn": "Data ownership mismatch ({err}); run as the OS account owning T3/agy data (do not use sudo)",
+        "err_owner_mismatch_apply": "Data ownership does not match current account ({err}); refusing to write. Run as the account owning T3/agy data (do not use sudo).",
         "no_profiles": "No Antigravity profiles found under {path}.",
         "trash_err_home_owner": "Same-filesystem Trash directory {path} is not owned by the current user; refusing to write (not falling back to gio).",
         "trash_err_home_mode": "Same-filesystem Trash directory {path} has unsafe or non-writable permissions ({mode}); refusing to write. Run: chmod 700 {qpath}",
@@ -472,6 +489,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_started_lock": "T3 Code started during backup (server-owner.sqlite is locked)",
         "prune_err_unverified": "cannot verify T3 is closed after backup ({err})",
         "prune_err_started_open": "T3 Code started during backup ({err})",
+        "prune_err_owner_mismatch": "data ownership changed during backup ({err})",
         "prune_err_sdb_changed": "conversation_summaries.db was replaced or removed during backup",
         "prune_err_pb_changed": "jetbox_summaries_proto.pb changed during backup",
         "no_work": "Nothing to clean.",
@@ -553,35 +571,49 @@ class ContractError(RuntimeError):
     """Raised when local T3 or Antigravity storage violates the verified schema contract."""
 
 
+class OwnerMismatchError(ContractError):
+    """Raised when T3/Antigravity data ownership does not match the current effective UID."""
+
+
 class PartialRollbackError(RuntimeError):
     """Raised when trash fails and some moved files could not be moved back cleanly."""
 
-    def __init__(self, reason: str, bundle_dir: Path, failed_paths: List[Path]) -> None:
+    def __init__(
+        self, reason: str, bundle_dir: Path, failed_paths: List[Path], *, interrupted: bool = False
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.bundle_dir = bundle_dir
         self.failed_paths = failed_paths
+        self.interrupted = interrupted
 
 
 class UncertainTrashError(RuntimeError):
     """Raised when trash exits non-zero and moved files are missing from both source and staging."""
 
     def __init__(
-        self, reason: str, bundle_name: str, bundle_dir: Optional[Path] = None
+        self,
+        reason: str,
+        bundle_name: Optional[str],
+        bundle_dir: Optional[Path] = None,
+        *,
+        interrupted: bool = False,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.bundle_name = bundle_name
         self.bundle_dir = bundle_dir
+        self.interrupted = interrupted
 
 
 class SummariesPruneError(RuntimeError):
     """Raised when DELETE fails on conversation_summaries.db after backup succeeded."""
 
-    def __init__(self, reason: str, backup_name: str) -> None:
+    def __init__(self, reason: str, backup_name: str, *, interrupted: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
         self.backup_name = backup_name
+        self.interrupted = interrupted
 
 
 @dataclass
@@ -640,6 +672,7 @@ class ProfileReport:
     lsof_error: Optional[str] = None
     t3_db_open: bool = False
     t3_lsof_error: Optional[str] = None
+    owner_mismatch_error: Optional[str] = None
     active_ids: Set[str] = field(default_factory=set)
 
 
@@ -1417,6 +1450,36 @@ def _strip_proc_deleted(target: str) -> str:
     return target[:-10] if target.endswith(" (deleted)") else target
 
 
+def inspect_owner_mismatch(state_db: Path, acp_dir: Path) -> Optional[str]:
+    """Fail-closed UID ownership check across T3 state, profile staging parent, managed dirs, and index files."""
+    euid = os.geteuid()
+    profile_dir = acp_dir.parent
+    required = (state_db, profile_dir, acp_dir)
+    optional = (
+        profile_dir / ".t3-clean-staging",
+        *(acp_dir / d for d in MANAGED_SESSION_DIRS),
+        acp_dir / "conversation_summaries.db",
+        acp_dir / JETBOX_SUMMARIES_FILENAME,
+    )
+    for p in required:
+        try:
+            st = p.lstat()
+        except OSError as exc:
+            return f"cannot verify owner of {escape_display_path(str(p))}: {sanitize_display_text(str(exc))}"
+        if st.st_uid != euid:
+            return f"{escape_display_path(str(p))} is owned by UID {st.st_uid}, current euid is {euid}"
+    for p in optional:
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"cannot verify owner of {escape_display_path(str(p))}: {sanitize_display_text(str(exc))}"
+        if st.st_uid != euid:
+            return f"{escape_display_path(str(p))} is owned by UID {st.st_uid}, current euid is {euid}"
+    return None
+
+
 def inspect_t3_owner_lock(userdata_dir: Path) -> Tuple[bool, Optional[str]]:
     """Read-only probe of T3's server-owner.sqlite exclusive lock (never bypassed by --skip-lsof)."""
     owner_db = userdata_dir / OWNER_LOCK_FILENAME
@@ -1806,7 +1869,9 @@ def _linux_trash_route(path_on_fs: Path, tr: Translator) -> Tuple[str, Optional[
     return "cross", None
 
 
-def _write_freedesktop_trash(bundle_dir: Path, trash_dir: Path) -> str:
+def _write_freedesktop_trash(
+    bundle_dir: Path, trash_dir: Path, *, trash_name_sink: Optional[List[str]] = None
+) -> str:
     """Move `bundle_dir` into home FreeDesktop Trash using O_EXCL .trashinfo reservation and atomic rename."""
     files_dir = trash_dir / "files"
     info_dir = trash_dir / "info"
@@ -1822,33 +1887,53 @@ def _write_freedesktop_trash(bundle_dir: Path, trash_dir: Path) -> str:
             fd = os.open(str(info_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             continue
-        if dst_path.exists() or dst_path.is_symlink():
-            os.close(fd)
-            try:
-                info_path.unlink()
-            except OSError:
-                pass
-            continue
+        rename_attempted = False
+        moved = False
         try:
+            if dst_path.exists() or dst_path.is_symlink():
+                os.close(fd)
+                fd = -1
+                continue
             with os.fdopen(fd, "wb") as fh:
+                fd = -1
                 fh.write(info_payload)
                 fh.flush()
                 os.fsync(fh.fileno())
+            rename_attempted = True
+            if trash_name_sink is not None:
+                trash_name_sink[:] = [cand]
             os.rename(bundle_dir, dst_path)
+            moved = True
             return cand
-        except OSError:
-            try:
-                info_path.unlink()
-            except OSError:
-                pass
-            raise
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            actually_moved = moved or (
+                rename_attempted
+                and not (bundle_dir.exists() or bundle_dir.is_symlink())
+                and (dst_path.exists() or dst_path.is_symlink())
+            )
+            if not actually_moved:
+                if trash_name_sink is not None:
+                    trash_name_sink.clear()
+                try:
+                    info_path.unlink()
+                except OSError:
+                    pass
     raise RuntimeError(f"Unable to allocate unique FreeDesktop Trash name for {bundle_dir.name}")
 
 
-def _linux_run_gio_trash(bundle_dir: Path, tr: Translator) -> str:
+def _linux_run_gio_trash(
+    bundle_dir: Path, tr: Translator, *, trash_name_sink: Optional[List[str]] = None
+) -> str:
     gio_bin = shutil.which("gio")
     if not gio_bin:
         raise RuntimeError(tr("trash_err_cross_no_gio"))
+    if trash_name_sink is not None:
+        trash_name_sink[:] = [bundle_dir.name]
     try:
         res = subprocess.run([gio_bin, "trash", "--", str(bundle_dir)], capture_output=True, text=True, check=False)
     except OSError as exc:
@@ -1860,17 +1945,19 @@ def _linux_run_gio_trash(bundle_dir: Path, tr: Translator) -> str:
     raise RuntimeError(tr("trash_err_cross_gio_failed", detail=detail))
 
 
-def _linux_send_to_trash(bundle_dir: Path, label: str, tr: Optional[Translator] = None) -> str:
+def _linux_send_to_trash(
+    bundle_dir: Path, label: str, tr: Optional[Translator] = None, *, trash_name_sink: Optional[List[str]] = None
+) -> str:
     t = tr or Translator("en")
     route, home_trash = _linux_trash_route(bundle_dir, t)
     if route == "home" and home_trash is not None:
         try:
-            return _write_freedesktop_trash(bundle_dir, home_trash)
+            return _write_freedesktop_trash(bundle_dir, home_trash, trash_name_sink=trash_name_sink)
         except OSError as exc:
             if exc.errno == errno.EXDEV:
-                return _linux_run_gio_trash(bundle_dir, t)
+                return _linux_run_gio_trash(bundle_dir, t, trash_name_sink=trash_name_sink)
             raise RuntimeError(f"{label} failed: {sanitize_display_text(str(exc))}") from exc
-    return _linux_run_gio_trash(bundle_dir, t)
+    return _linux_run_gio_trash(bundle_dir, t, trash_name_sink=trash_name_sink)
 
 
 def ensure_trash_available(
@@ -1900,12 +1987,14 @@ def ensure_trash_available(
 
 
 def send_bundle_to_trash(
-    bundle_dir: Path, label: str = "trash", tr: Optional[Translator] = None
+    bundle_dir: Path, label: str = "trash", tr: Optional[Translator] = None, *, trash_name_sink: Optional[List[str]] = None
 ) -> str:
     """Move a staged bundle into Trash and return its final Trash folder name."""
     override = trash_bin_override()
     if override is not None or platform_family() == "darwin":
         trash_bin = override or trash_bin_path()
+        if trash_name_sink is not None:
+            trash_name_sink[:] = [bundle_dir.name]
         try:
             res = subprocess.run([str(trash_bin), "--stopOnError", str(bundle_dir)], capture_output=True, text=True, check=False)
         except OSError as exc:
@@ -1916,7 +2005,7 @@ def send_bundle_to_trash(
         if bundle_dir.exists() or bundle_dir.is_symlink():
             raise RuntimeError(f"{label} failed: bundle still exists in staging after exit 0")
         return bundle_dir.name
-    return _linux_send_to_trash(bundle_dir, label, tr=tr)
+    return _linux_send_to_trash(bundle_dir, label, tr=tr, trash_name_sink=trash_name_sink)
 
 
 def curl_bin_path() -> Path:
@@ -2071,6 +2160,9 @@ def trash_profile_bundle(
     ts: str,
     multi_profile: bool,
 ) -> str:
+    owner_err = inspect_owner_mismatch(acp_dir.parents[3] / "statev2.sqlite", acp_dir)
+    if owner_err:
+        raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err)))
     ensure_trash_available(acp_dir, for_backup=False, tr=tr)
 
     suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
@@ -2078,6 +2170,7 @@ def trash_profile_bundle(
     acp_resolved = acp_dir.resolve()
     moved_items: List[Tuple[str, Path, Path, Path]] = []
     manifest_dsts_by_uid: Dict[str, Set[Path]] = {}
+    trash_name_sink: List[str] = []
 
     try:
         planned_moves: List[Tuple[str, Path, Path, Path]] = []
@@ -2127,11 +2220,14 @@ def trash_profile_bundle(
             if not orig_path.exists():
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(orig_path, dst)
+            # Record before rename so an interrupt right after the kernel rename never deletes the sole copy during rollback.
             moved_items.append((uid, rel, orig_path, dst))
+            os.rename(orig_path, dst)
 
-        return send_bundle_to_trash(bundle_dir, label="trash", tr=tr)
-    except Exception as exc:
+        return send_bundle_to_trash(bundle_dir, label="trash", tr=tr, trash_name_sink=trash_name_sink)
+    except (Exception, KeyboardInterrupt) as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        reason = str(exc) or (tr("err_interrupted") if interrupted else type(exc).__name__)
         if not moved_items:
             shutil.rmtree(bundle_dir, ignore_errors=True)
             raise
@@ -2142,49 +2238,57 @@ def trash_profile_bundle(
 
         failed_rollback: List[Path] = []
         missing_paths: List[Path] = []
-        for uid, pairs in moved_by_uid.items():
-            # Detect files gone from both staging and original location (e.g. trash moved bundle then exited non-zero).
-            for _rel, src, dst in pairs:
-                dst_here = dst.exists() or dst.is_symlink()
-                src_here = src.exists() or src.is_symlink()
-                if not dst_here and not src_here:
-                    missing_paths.append(src)
+        try:
+            for uid, pairs in moved_by_uid.items():
+                # Detect files gone from both staging and original location (e.g. trash moved bundle then exited non-zero/interrupted).
+                for _rel, src, dst in pairs:
+                    dst_here = dst.exists() or dst.is_symlink()
+                    src_here = src.exists() or src.is_symlink()
+                    if not dst_here and not src_here:
+                        missing_paths.append(src)
 
-            # Never roll back across a swapped symlink or mix old WAL sidecars with recreated DBs.
-            conflict = any(
-                _check_managed_session_path(acp_resolved, rel) is not None
-                or ((dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink()))
-                for rel, src, dst in pairs
-            )
-            if not conflict:
-                known = manifest_dsts_by_uid.get(uid, set())
-                for suf in SQLITE_SIDECAR_SUFFIXES:
-                    cand = acp_resolved / "conversations" / f"{uid}{suf}"
-                    if cand not in known and (cand.exists() or cand.is_symlink()):
-                        conflict = True
-                        break
+                # Never roll back across a swapped symlink or mix old WAL sidecars with recreated DBs.
+                conflict = any(
+                    _check_managed_session_path(acp_resolved, rel) is not None
+                    or ((dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink()))
+                    for rel, src, dst in pairs
+                )
+                if not conflict:
+                    known = manifest_dsts_by_uid.get(uid, set())
+                    for suf in SQLITE_SIDECAR_SUFFIXES:
+                        cand = acp_resolved / "conversations" / f"{uid}{suf}"
+                        if cand not in known and (cand.exists() or cand.is_symlink()):
+                            conflict = True
+                            break
 
-            if conflict:
-                for _rel, _src, dst in pairs:
-                    if dst.exists() or dst.is_symlink():
-                        failed_rollback.append(dst)
-                continue
-
-            for _rel, src, dst in reversed(pairs):
-                if not dst.exists() and not dst.is_symlink():
+                if conflict:
+                    for _rel, _src, dst in pairs:
+                        if dst.exists() or dst.is_symlink():
+                            failed_rollback.append(dst)
                     continue
-                try:
-                    os.rename(dst, src)
-                except OSError:
-                    failed_rollback.append(dst)
+
+                for _rel, src, dst in reversed(pairs):
+                    if not dst.exists() and not dst.is_symlink():
+                        continue
+                    try:
+                        os.rename(dst, src)
+                    except OSError:
+                        failed_rollback.append(dst)
+        except KeyboardInterrupt as rb_exc:
+            # Rollback itself was interrupted: keep bundle_dir (with manifest.json & restore.sh) intact.
+            remaining = [dst for _, _, _, dst in moved_items if dst.exists() or dst.is_symlink()]
+            raise PartialRollbackError(
+                tr("err_interrupted"), bundle_dir, remaining or [bundle_dir], interrupted=True
+            ) from rb_exc
 
         if missing_paths:
+            actual_name = trash_name_sink[0] if trash_name_sink else None
             raise UncertainTrashError(
-                str(exc), bundle_dir.name, bundle_dir if failed_rollback else None
+                reason, actual_name, bundle_dir if failed_rollback else None, interrupted=interrupted
             ) from exc
         if failed_rollback:
             # Preserve bundle_dir with manifest.json & restore.sh so originals are never lost.
-            raise PartialRollbackError(str(exc), bundle_dir, failed_rollback) from exc
+            raise PartialRollbackError(reason, bundle_dir, failed_rollback, interrupted=interrupted) from exc
         shutil.rmtree(bundle_dir, ignore_errors=True)
         raise
     finally:
@@ -2541,7 +2645,7 @@ def backup_summaries_to_trash(
         restore_path.write_text(restore_sh, encoding="utf-8")
         restore_path.chmod(0o755)
         return send_bundle_to_trash(bundle_dir, label="backup trash", tr=tr)
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         shutil.rmtree(bundle_dir, ignore_errors=True)
         raise
     finally:
@@ -2556,6 +2660,11 @@ def prune_summaries_db(
     skip_lsof: bool = False,
     tr: Optional[Translator] = None,
 ) -> Tuple[int, int, str]:
+    t = tr or Translator("en")
+    userdata_dir = acp_dir.parents[3]
+    owner_err_pre = inspect_owner_mismatch(userdata_dir / "statev2.sqlite", acp_dir)
+    if owner_err_pre:
+        raise OwnerMismatchError(t("err_owner_mismatch_apply", err=sanitize_display_text(owner_err_pre)))
     sdb = acp_dir / "conversation_summaries.db"
     if not remove_ids:
         return 0, 0, ""
@@ -2597,8 +2706,11 @@ def prune_summaries_db(
         acp_dir, multi_profile=multi_profile, include_jetbox=(kept_pb_bytes is not None), tr=tr
     )
     # Re-check T3/agy ownership and target file identities right after backup so concurrent changes block writes cleanly.
-    t = tr or Translator("en")
-    userdata_dir = acp_dir.parents[3]
+    owner_err_post = inspect_owner_mismatch(userdata_dir / "statev2.sqlite", acp_dir)
+    if owner_err_post:
+        raise SummariesPruneError(
+            t("prune_err_owner_mismatch", err=sanitize_display_text(owner_err_post)), backup_name
+        )
     owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
     if owner_busy:
         raise SummariesPruneError(t("prune_err_started_lock"), backup_name)
@@ -2643,6 +2755,7 @@ def prune_summaries_db(
 
     sdb_uri = f"file:{urllib.parse.quote(sdb.resolve().as_posix(), safe='/')}?mode=rw"
     conn: Optional[sqlite3.Connection] = None
+    in_pb_stage = False
     try:
         conn = sqlite3.connect(sdb_uri, uri=True, timeout=5.0)
         cur = conn.cursor()
@@ -2655,17 +2768,20 @@ def prune_summaries_db(
             )
             deleted += cur.rowcount
         conn.commit()
+        conn.close()
+        conn = None
+        if kept_pb_bytes is not None:
+            in_pb_stage = True
+            _write_bytes_atomic(jpb, kept_pb_bytes)
+    except KeyboardInterrupt as exc:
+        msg = f"{JETBOX_SUMMARIES_FILENAME}: {t('err_interrupted')}" if in_pb_stage else t("err_interrupted")
+        raise SummariesPruneError(msg, backup_name, interrupted=True) from exc
     except Exception as exc:
-        raise SummariesPruneError(str(exc), backup_name) from exc
+        msg = f"{JETBOX_SUMMARIES_FILENAME}: {exc}" if in_pb_stage else str(exc)
+        raise SummariesPruneError(msg, backup_name) from exc
     finally:
         if conn is not None:
             conn.close()
-
-    if kept_pb_bytes is not None:
-        try:
-            _write_bytes_atomic(jpb, kept_pb_bytes)
-        except Exception as exc:
-            raise SummariesPruneError(f"{JETBOX_SUMMARIES_FILENAME}: {exc}", backup_name) from exc
 
     return deleted, removed_pb_count, backup_name
 
@@ -2764,6 +2880,7 @@ def build_plan(
         )
         summaries_open = summaries_open and not lsof_err
         staging_leftovers = scan_staging_leftovers(acp_dir)
+        owner_mismatch_err = inspect_owner_mismatch(state_db, acp_dir)
 
         sessions: List[SessionRecord] = []
         for uid, paths in disk_map.items():
@@ -2816,6 +2933,7 @@ def build_plan(
         reports.append(ProfileReport(
             profile_name, acp_dir, sessions, orphan_summary_ids, set(summaries.keys()),
             summaries_exists, summaries_open, staging_leftovers, lsof_err, t3_db_open, t3_lsof_err,
+            owner_mismatch_error=owner_mismatch_err,
             active_ids=set(active_map),
         ))
 
@@ -2835,6 +2953,9 @@ def reverify_before_execute(
     _, fresh_reports = build_plan(
         t3_home, include_superseded=True, include_unknown=True, min_age_hours=min_age_hours, skip_lsof=skip_lsof
     )
+    for rep in fresh_reports:
+        if rep.owner_mismatch_error:
+            raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(rep.owner_mismatch_error)))
     fresh_by_key = {(rep.acp_dir, s.uuid): s for rep in fresh_reports for s in rep.sessions}
     lsof_errors = {rep.acp_dir: rep.lsof_error for rep in fresh_reports}
 
@@ -2982,6 +3103,8 @@ def print_report(
         sel_bytes = sum(s.size_bytes for s in to_clean)
 
         print(f"\n  {st.hi('Profile')} {st.accent(sanitize_display_text(rep.profile_name)[:12])}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
+        if rep.owner_mismatch_error:
+            print(f"  {st.yellow('⚠ ' + tr('owner_mismatch_warn', err=sanitize_display_text(rep.owner_mismatch_error)))}")
         if rep.lsof_error:
             print(f"  {st.yellow('⚠ ' + tr('open_check_warn', err=sanitize_display_text(rep.lsof_error)))}")
         if rep.staging_leftovers:
@@ -3534,6 +3657,7 @@ class MenuSnapshot:
     staging_leftovers: List[Path]
     profiles_in_use: bool
     profiles_unverified_reason: Optional[str] = None
+    owner_mismatch_error: Optional[str] = None
 
     @property
     def profiles_busy(self) -> bool:
@@ -3552,7 +3676,10 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     all_s = [s for rep in reports for s in rep.sessions]
     in_use = False
     unverified_reason: Optional[str] = None
+    owner_mismatch_error: Optional[str] = None
     for rep in reports:
+        if owner_mismatch_error is None and rep.owner_mismatch_error:
+            owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
         proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
         if rep.t3_db_open or rep.summaries_open or (proc_open and not proc_err):
             in_use = True
@@ -3575,6 +3702,7 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
         staging_leftovers=[p for r in reports for p in r.staging_leftovers],
         profiles_in_use=in_use,
         profiles_unverified_reason=unverified_reason,
+        owner_mismatch_error=owner_mismatch_error,
     )
 
 
@@ -3632,7 +3760,12 @@ def _render_home_card(
     if snap.any_summaries_db:
         n_idx = snap.prunable_orphan_cnt
         staging_blocked = snap.orphan_summary_cnt > 0 and n_idx == 0
-        if staging_blocked:
+        if snap.owner_mismatch_error:
+            idx_val = (
+                f"{snap.orphan_summary_cnt} · {tr('idx_owner')}" if snap.orphan_summary_cnt > 0 else tr("idx_owner")
+            )
+            idx_style = st.subtle
+        elif staging_blocked:
             idx_val, idx_style = f"{snap.orphan_summary_cnt} · {tr('idx_staging')}", st.subtle
         elif n_idx > 0 and snap.profiles_in_use:
             idx_val, idx_style = f"{n_idx} · {tr('idx_busy')}", st.subtle
@@ -3659,6 +3792,9 @@ def _render_home_card(
         ),
     )
     buf.extend(box_row(st, left + col_sep + right, inner_w) for left, right in metric_rows)
+    if snap.owner_mismatch_error:
+        for wl in wrap_display_lines("⚠ " + tr("owner_mismatch_warn", err=snap.owner_mismatch_error), body_w):
+            buf.append(box_row(st, st.yellow(wl), inner_w))
     if snap.del_locked:
         buf.append(box_row(st, st.yellow("⚠ " + tr("locked_warn", n=len(snap.del_locked))), inner_w))
     for warn in format_staging_warnings(snap.staging_leftovers, tr):
@@ -3718,7 +3854,10 @@ def run_interactive_menu(
     def build_menu_items() -> List[Tuple[str, str, str, str, bool]]:
         n_idx = snap.prunable_orphan_cnt
         staging_blocked = snap.orphan_summary_cnt > 0 and n_idx == 0
-        if staging_blocked:
+        can_act = not snap.owner_mismatch_error
+        if snap.owner_mismatch_error:
+            idx_stat = tr("act_idx_owner", n=snap.orphan_summary_cnt) if snap.orphan_summary_cnt > 0 else "—"
+        elif staging_blocked:
             idx_stat = tr("act_idx_need_staging", n=snap.orphan_summary_cnt)
         elif n_idx > 0:
             if snap.profiles_in_use:
@@ -3730,11 +3869,11 @@ def run_interactive_menu(
         else:
             idx_stat = "—"
         std_sync_idx = (
-            not snap.profiles_busy and bool(snap.std_targets)
+            can_act and not snap.profiles_busy and bool(snap.std_targets)
             and estimate_pruned_summaries(reports, snap.std_targets, only_cleaned=True) > 0
         )
         deep_sync_idx = (
-            not snap.profiles_busy and bool(snap.deep_targets)
+            can_act and not snap.profiles_busy and bool(snap.deep_targets)
             and estimate_pruned_summaries(reports, snap.deep_targets, only_cleaned=True) > 0
         )
         return [
@@ -3742,16 +3881,16 @@ def run_interactive_menu(
                 "std", tr("act_std"),
                 tr("act_std_desc_idx" if std_sync_idx else "act_std_desc", h=h_str),
                 _fmt_items_pair(snap.std_targets, tr) if snap.std_targets else "—",
-                bool(snap.std_targets),
+                can_act and bool(snap.std_targets),
             ),
             (
                 "deep", tr("act_deep"),
                 tr("act_deep_desc_idx" if deep_sync_idx else "act_deep_desc"),
                 _fmt_items_pair(snap.deep_targets, tr) if snap.deep_targets else "—",
-                bool(snap.deep_targets),
+                can_act and bool(snap.deep_targets),
             ),
-            ("summaries", tr("act_idx"), tr("act_idx_desc"), idx_stat, n_idx > 0 and not snap.profiles_busy),
-            ("custom", tr("act_custom"), tr("act_custom_desc"), "", True),
+            ("summaries", tr("act_idx"), tr("act_idx_desc"), idx_stat, can_act and n_idx > 0 and not snap.profiles_busy),
+            ("custom", tr("act_custom"), tr("act_custom_desc"), "", can_act),
             ("details", tr("act_details"), tr("act_details_desc"), tr("items_cnt", n=len(snap.all_sessions)), True),
             ("quit", tr("act_quit"), "", "", True),
         ]
@@ -3789,14 +3928,17 @@ def run_interactive_menu(
         session_stdout.extend(outcome.stdout_lines)
         session_stderr.extend(outcome.stderr_lines)
         last_rc = outcome.exit_code
-        if outcome.exit_code == 2:
-            return None, 2
+        if outcome.exit_code in (2, 130):
+            return None, outcome.exit_code
         status_notice = _summarize_cleanup_notice(outcome, tr)
         try:
             reload_plan()
             refreshed = build_menu_items()
             if cursor >= len(refreshed) or not refreshed[cursor][4]:
                 cursor = next((i for i, item in enumerate(refreshed[:3]) if item[4]), 4)
+        except KeyboardInterrupt:
+            session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
+            return None, 130
         except ContractError as exc:
             session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}")
             return None, 2
@@ -3873,6 +4015,10 @@ def run_interactive_menu(
                 try:
                     reload_plan()
                     status_notice = ("info", tr("notice_refreshed"))
+                except KeyboardInterrupt:
+                    session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
+                    fatal_rc = 130
+                    break
                 except ContractError as exc:
                     session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}")
                     fatal_rc = 2
@@ -3894,6 +4040,9 @@ def run_interactive_menu(
                 break
             if action_key == "details":
                 tui_view_all_sessions(reports, st, tr)
+                continue
+            if snap.owner_mismatch_error and action_key in ("std", "deep", "summaries", "custom"):
+                status_notice = ("warn", tr("notice_owner_mismatch", err=snap.owner_mismatch_error))
                 continue
 
             chosen: List[SessionRecord] = []
@@ -4038,6 +4187,9 @@ def _run_cleanup(
         approved, blocked = reverify_before_execute(
             t3_home, tr, chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours
         )
+    except KeyboardInterrupt:
+        add_err(tr("err_interrupted"), code=130)
+        return out
     except ContractError as exc:
         add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
         return out
@@ -4049,6 +4201,7 @@ def _run_cleanup(
         add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
 
     any_file_error = False
+    interrupted = False
     cleaned_uuids_by_acp: Dict[Path, Set[str]] = {}
 
     if approved:
@@ -4067,21 +4220,45 @@ def _run_cleanup(
                 cleaned_uuids_by_acp.setdefault(acp_dir, set()).update(s.uuid for s in prof_sessions)
                 add_ok(tr("trashed_bundle", name=clean_bname), tr("trashed_bundle", name=st.hi(clean_bname)))
             except UncertainTrashError as exc:
-                add_err(tr("trash_uncertain", p=prof_tag, name=escape_display_path(exc.bundle_name), err=exc.reason))
+                code = 130 if exc.interrupted else 1
+                if exc.bundle_name:
+                    msg = tr("trash_uncertain", p=prof_tag, name=escape_display_path(exc.bundle_name), err=exc.reason)
+                else:
+                    msg = tr("trash_uncertain_unknown", p=prof_tag, err=exc.reason)
+                add_err(msg, code=code)
                 if exc.bundle_dir is not None:
                     safe_bdir = escape_display_path(str(exc.bundle_dir))
                     out.stderr_lines.append(f"    {st.subtle(safe_bdir)}")
                     out.display_items.append(("info", safe_bdir))
                 any_file_error = True
+                if exc.interrupted:
+                    interrupted = True
+                    break
             except PartialRollbackError as exc:
+                code = 130 if exc.interrupted else 1
                 unrolled = ", ".join(escape_display_path(p.name) for p in exc.failed_paths)
-                add_err(tr("trash_partial_rollback", p=prof_tag, path=escape_display_path(str(exc.bundle_dir)), files=unrolled))
+                add_err(
+                    tr("trash_partial_rollback", p=prof_tag, path=escape_display_path(str(exc.bundle_dir)), files=unrolled),
+                    code=code,
+                )
                 any_file_error = True
+                if exc.interrupted:
+                    interrupted = True
+                    break
+            except KeyboardInterrupt:
+                add_err(tr("trash_profile_interrupted", p=prof_tag), code=130)
+                any_file_error = True
+                interrupted = True
+                break
+            except ContractError as exc:
+                add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+                any_file_error = True
+                break
             except Exception as exc:
                 add_err(tr("trash_profile_failed", p=prof_tag, err=str(exc)))
                 any_file_error = True
 
-    if prune_summaries and (not prune_only_cleaned or any(cleaned_uuids_by_acp.values())):
+    if not interrupted and prune_summaries and (not prune_only_cleaned or any(cleaned_uuids_by_acp.values())):
         if any_file_error:
             add_warn(tr("skip_idx_after_err"))
         else:
@@ -4092,14 +4269,24 @@ def _run_cleanup(
                     t3_home, include_superseded=True, include_unknown=True,
                     min_age_hours=min_age_hours, skip_lsof=skip_lsof,
                 )
+            except KeyboardInterrupt:
+                add_err(tr("err_interrupted"), code=130)
+                interrupted = True
             except ContractError as exc:
                 add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
             except Exception as exc:
                 add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
 
-            if fresh_reports:
+            if fresh_reports and not interrupted:
                 multi_profile = len(fresh_reports) > 1
                 for rep in fresh_reports:
+                    if rep.owner_mismatch_error:
+                        add_err(
+                            tr("err_owner_mismatch_apply", err=sanitize_display_text(rep.owner_mismatch_error)),
+                            code=2,
+                            prefix=st.bold_red("ERROR (fail-closed): "),
+                        )
+                        continue
                     if not rep.summaries_db_exists:
                         continue
                     cleaned_here = cleaned_uuids_by_acp.get(rep.acp_dir, set())
@@ -4143,18 +4330,33 @@ def _run_cleanup(
                                 clean_bak = escape_display_path(backup_name)
                                 out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}")
                                 out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
+                        except OwnerMismatchError as exc:
+                            add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+                            break
                         except ContractError as exc:
                             add_warn(str(exc), full_yellow=True)
                         except SummariesPruneError as exc:
-                            add_err(f"conversation_summaries.db: {exc.reason}")
+                            code = 130 if exc.interrupted else 1
+                            add_err(f"conversation_summaries.db: {exc.reason}", code=code)
                             if exc.backup_name:
                                 clean_bak = escape_display_path(exc.backup_name)
-                                out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}")
+                                bak_styled = f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}"
+                                if exc.interrupted:
+                                    out.stderr_lines.append(bak_styled)
+                                else:
+                                    out.stdout_lines.append(bak_styled)
                                 out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
+                            if exc.interrupted:
+                                interrupted = True
+                                break
+                        except KeyboardInterrupt:
+                            add_err(tr("err_interrupted"), code=130)
+                            interrupted = True
+                            break
                         except Exception as exc:
                             add_err(f"conversation_summaries.db: {exc}")
 
-    if chosen or not prune_summaries:
+    if (chosen or not prune_summaries) and not interrupted:
         out.stdout_lines.append("\n" + tr("done_trash", n=st.hi(str(out.cleaned_count)), sz=st.green(format_bytes(out.cleaned_bytes))))
         out.display_items.append(("ok" if not out.has_errors else "info", tr("done_trash", n=str(out.cleaned_count), sz=format_bytes(out.cleaned_bytes))))
     return out
@@ -4365,6 +4567,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.apply:
         return 0
 
+    for rep in reports:
+        if rep.owner_mismatch_error:
+            print(
+                f"\n{st.bold_red('ERROR (fail-closed): ')}{tr('err_owner_mismatch_apply', err=sanitize_display_text(rep.owner_mismatch_error))}",
+                file=sys.stderr,
+            )
+            return 2
     for rep in reports:
         if rep.lsof_error and not args.skip_lsof:
             print(
