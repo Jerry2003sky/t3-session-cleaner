@@ -1006,15 +1006,15 @@ class TestT3SessionCleaner(unittest.TestCase):
         real_rename = os.rename
         calls = {"n": 0}
 
-        def interrupt_on_second(src, dst):
+        def abort_on_second(src, dst):
             calls["n"] += 1
             if calls["n"] == 2:
-                raise KeyboardInterrupt("simulated Ctrl-C mid-move")
+                raise SystemExit(99)
             return real_rename(src, dst)
 
         with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(self.trash_stub)}):
-            with mock.patch("os.rename", side_effect=interrupt_on_second):
-                with self.assertRaises(KeyboardInterrupt):
+            with mock.patch("os.rename", side_effect=abort_on_second):
+                with self.assertRaises(SystemExit):
                     mod.trash_profile_bundle(acp, chosen, mod.Translator("en"), ts="2026-11-25_000000", multi_profile=False)
 
         staging = acp.parent / ".t3-clean-staging"
@@ -4157,6 +4157,550 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(len(prompts), 1)
             self.assertIn(expected_prompt, prompts[0])
             self.assertNotIn(bad_prompt, prompts[0])
+
+    def test_interrupt_rollback_rename_before_and_after_and_slow_trash_sigint(self):
+        # (1) KeyboardInterrupt before first rename AND right after real rename both roll back cleanly and keep sole copy intact.
+        for after_real_rename in (False, True):
+            t_ren = self.root / f"t_int_ren_{'after' if after_real_rename else 'before'}"
+            acps, del_ids = make_fixture(t_ren, del_sizes=(4096, 2048))
+            acp = acps[0]
+            f1 = acp / "conversations" / f"{del_ids[0]}.db"
+            f2 = acp / "conversations" / f"{del_ids[1]}.db"
+            f1_bytes, f2_bytes = f1.read_bytes(), f2.read_bytes()
+            _, reps = mod.build_plan(t_ren, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+            chosen = [s for s in reps[0].sessions if s.selected]
+            real_rename = os.rename
+            calls = {"n": 0}
+
+            def flaky_rename(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    if after_real_rename:
+                        real_rename(src, dst)
+                    raise KeyboardInterrupt()
+                return real_rename(src, dst)
+
+            with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(self.trash_stub)}), mock.patch(
+                "os.rename", side_effect=flaky_rename
+            ):
+                out = mod._run_cleanup(
+                    t_ren, chosen, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+                )
+            self.assertEqual(out.exit_code, 130)
+            self.assertTrue(f1.exists() and f1.read_bytes() == f1_bytes)
+            self.assertTrue(f2.exists() and f2.read_bytes() == f2_bytes)
+            self.assertFalse((acp.parent / ".t3-clean-staging").exists())
+
+        # (2) Real process-group SIGINT during slow trash rolls back profile 1, exits 130, and skips profile 2 & summaries.
+        t_slow = self.root / "t_int_slow"
+        u_orph = "33333333-3333-3333-3333-000000000001"
+        acps_s, del_s = make_fixture(t_slow, del_sizes=(2048,), orphan_ids=(u_orph,), multi_profile=True)
+        # Add a deleted session to profile 2 as well so we can prove profile 2 is never touched after SIGINT.
+        p1_db = acps_s[0] / "conversations" / f"{del_s[0]}.db"
+        p1_orig = p1_db.read_bytes()
+        p2_db = acps_s[1] / "conversations" / f"{del_s[0]}.db"
+        p2_db.write_bytes(b"P2_SESSION")
+        old_ts = time.time() - 72 * 3600
+        os.utime(p2_db, (old_ts, old_ts))
+
+        started_flag = self.root / "slow_trash_started.flag"
+        slow_trash = self.root / "bin_slow" / "trash_slow"
+        slow_trash.parent.mkdir(parents=True, exist_ok=True)
+        slow_trash.write_text(
+            "#!/usr/bin/env python3\n"
+            "import time\n"
+            "from pathlib import Path\n"
+            f"Path({str(started_flag)!r}).write_text('started')\n"
+            "time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        slow_trash.chmod(0o755)
+        proc = subprocess.Popen(
+            [str(SCRIPT), "--t3-home", str(t_slow), "--apply", "-y", "--prune-summaries", "--skip-lsof", "--lang", "en"],
+            env={**self.env, "T3_CLEAN_TRASH_BIN": str(slow_trash)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.time() + 5.0
+            while not started_flag.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(started_flag.exists(), "slow trash never started")
+            os.killpg(proc.pid, signal.SIGINT)
+            stdout_s, stderr_s = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        self.assertEqual(proc.returncode, 130, stdout_s + stderr_s)
+        self.assertTrue(p1_db.exists() and p1_db.read_bytes() == p1_orig)
+        self.assertTrue(p2_db.exists() and p2_db.read_bytes() == b"P2_SESSION")
+        self.assertFalse((acps_s[0].parent / ".t3-clean-staging").exists())
+        c_chk = sqlite3.connect(acps_s[0] / "conversation_summaries.db")
+        try:
+            rem_ids = {r[0] for r in c_chk.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+        finally:
+            c_chk.close()
+        self.assertIn(u_orph, rem_ids)
+
+        # (3) Second KeyboardInterrupt during rollback preserves staging bundle + restore.sh and reports recovery path with exit 130.
+        t_rb2 = self.root / "t_int_rb2"
+        acps_r, del_r = make_fixture(t_rb2, del_sizes=(2048, 1024))
+        acp_r = acps_r[0]
+        r_f1 = acp_r / "conversations" / f"{del_r[0]}.db"
+        r_f1_bytes = r_f1.read_bytes()
+        _, reps_r = mod.build_plan(t_rb2, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_r = [s for s in reps_r[0].sessions if s.selected]
+        real_rename = os.rename
+        rb_calls = {"n": 0}
+
+        def interrupt_move_then_rollback(src, dst):
+            rb_calls["n"] += 1
+            if rb_calls["n"] == 1:
+                return real_rename(src, dst)
+            if rb_calls["n"] == 2:
+                raise KeyboardInterrupt("first ctrl-c")
+            raise KeyboardInterrupt("second ctrl-c during rollback")
+
+        with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(self.trash_stub)}), mock.patch(
+            "os.rename", side_effect=interrupt_move_then_rollback
+        ):
+            out_rb = mod._run_cleanup(
+                t_rb2, chosen_r, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out_rb.exit_code, 130)
+        stderr_rb = "\n".join(out_rb.stderr_lines)
+        self.assertIn(".t3-clean-staging", stderr_rb)
+        self.assertIn("restore.sh", stderr_rb)
+        staging_bundles = list((acp_r.parent / ".t3-clean-staging").glob("t3-session-cleaner-*"))
+        self.assertEqual(len(staging_bundles), 1)
+        self.assertTrue((staging_bundles[0] / "restore.sh").is_file())
+        r_rest = subprocess.run(["bash", str(staging_bundles[0] / "restore.sh")], capture_output=True, text=True)
+        self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
+        self.assertTrue(r_f1.exists() and r_f1.read_bytes() == r_f1_bytes)
+
+    def test_interrupt_after_trash_move_external_and_native_freedesktop_breakpoints(self):
+        # (1) External mock trash moves bundle FIRST then sleeps; SIGINT yields exit 130, reports bundle name, keeps 1 copy in Trash.
+        t_ext = self.root / "t_int_after_move"
+        acps_e, del_e = make_fixture(t_ext, del_sizes=(2048,))
+        ext_trash_dir = self.root / "ext_trash_after"
+        ext_trash_dir.mkdir()
+        moved_flag = self.root / "ext_moved.flag"
+        after_trash = self.root / "bin_after" / "trash_after_move"
+        after_trash.parent.mkdir(parents=True, exist_ok=True)
+        after_trash.write_text(
+            "#!/usr/bin/env python3\n"
+            "import shutil, sys, time\n"
+            "from pathlib import Path\n"
+            f"dst_root = Path({str(ext_trash_dir)!r})\n"
+            "for a in sys.argv[1:]:\n"
+            "    if a.startswith('-'): continue\n"
+            "    p = Path(a)\n"
+            "    shutil.move(str(p), str(dst_root / p.name))\n"
+            f"Path({str(moved_flag)!r}).write_text('moved')\n"
+            "time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        after_trash.chmod(0o755)
+        proc = subprocess.Popen(
+            [str(SCRIPT), "--t3-home", str(t_ext), "--apply", "-y", "--skip-lsof", "--lang", "en"],
+            env={**self.env, "T3_CLEAN_TRASH_BIN": str(after_trash)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.time() + 5.0
+            while not moved_flag.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(moved_flag.exists(), "mock trash did not move bundle in time")
+            os.killpg(proc.pid, signal.SIGINT)
+            out_e, err_e = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        self.assertEqual(proc.returncode, 130, out_e + err_e)
+        trashed = list(ext_trash_dir.glob("t3-session-cleaner-*"))
+        self.assertEqual(len(trashed), 1)
+        self.assertIn(trashed[0].name, err_e)
+        self.assertTrue((trashed[0] / "conversations" / f"{del_e[0]}.db").is_file())
+
+        # (2) Native FreeDesktop Trash breakpoints: (a) interrupt after .trashinfo fsync before rename removes ONLY new .trashinfo;
+        # (b) interrupt right after real rename with collision keeps -1 .trashinfo and reports actual -1 bundle name.
+        for post_rename in (False, True):
+            t_nat = self.root / f"t_int_nat_{'post' if post_rename else 'pre'}"
+            acps_n, del_n = make_fixture(t_nat, del_sizes=(1024,))
+            acp_n = acps_n[0]
+            orig_db = acp_n / "conversations" / f"{del_n[0]}.db"
+            orig_bytes = orig_db.read_bytes()
+            xdg_data = self.root / f"xdg_int_{'post' if post_rename else 'pre'}"
+            trash_root = xdg_data / "Trash"
+            for d in (trash_root, trash_root / "files", trash_root / "info"):
+                d.mkdir(parents=True, exist_ok=True)
+                d.chmod(0o700)
+
+            ts = "2026-12-11_120000"
+            base_name = f"t3-session-cleaner-{ts}"
+            pre_info = trash_root / "info" / f"{base_name}.trashinfo"
+            pre_info.write_text("[Trash Info]\nPath=/existing/other\n", encoding="utf-8")
+            (trash_root / "files" / base_name).mkdir()
+
+            _, reps_n = mod.build_plan(t_nat, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+            chosen_n = [s for s in reps_n[0].sessions if s.selected]
+            real_rename = os.rename
+
+            def hooked_rename(src, dst):
+                if Path(dst).parent == trash_root / "files":
+                    if post_rename:
+                        real_rename(src, dst)
+                    raise KeyboardInterrupt()
+                return real_rename(src, dst)
+
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+                os.environ, {"XDG_DATA_HOME": str(xdg_data), "T3_CLEAN_TRASH_BIN": ""}, clear=False
+            ), mock.patch("os.rename", side_effect=hooked_rename):
+                if post_rename:
+                    with self.assertRaises(mod.UncertainTrashError) as ctx_u:
+                        mod.trash_profile_bundle(acp_n, chosen_n, mod.Translator("en"), ts=ts, multi_profile=False)
+                    self.assertTrue(ctx_u.exception.interrupted)
+                    self.assertEqual(ctx_u.exception.bundle_name, f"{base_name}-1")
+                    self.assertTrue((trash_root / "files" / f"{base_name}-1" / "conversations" / f"{del_n[0]}.db").is_file())
+                    self.assertTrue((trash_root / "info" / f"{base_name}-1.trashinfo").is_file())
+                    self.assertTrue(pre_info.is_file())
+                else:
+                    with self.assertRaises(KeyboardInterrupt):
+                        mod.trash_profile_bundle(acp_n, chosen_n, mod.Translator("en"), ts=ts, multi_profile=False)
+                    self.assertTrue(orig_db.exists() and orig_db.read_bytes() == orig_bytes)
+                    self.assertFalse((trash_root / "info" / f"{base_name}-1.trashinfo").exists())
+                    self.assertTrue(pre_info.is_file(), "pre-existing .trashinfo must never be deleted")
+
+        # (3) When files vanish without a confirmed Trash bundle name, stderr reports unknown bundle name instead of staging name.
+        t_unk = self.root / "t_int_unk_name"
+        acps_u, _ = make_fixture(t_unk, del_sizes=(1024,))
+        _, reps_u = mod.build_plan(t_unk, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_u = [s for s in reps_u[0].sessions if s.selected]
+        mystery_dir = self.root / "mystery_trash_dest"
+        mystery_dir.mkdir()
+
+        def vanish_without_name(bundle_dir, label="trash", tr=None, *, trash_name_sink=None):
+            shutil.move(str(bundle_dir), str(mystery_dir / "opaque-name"))
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(mod, "send_bundle_to_trash", side_effect=vanish_without_name):
+            out_u = mod._run_cleanup(
+                t_unk, chosen_u, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out_u.exit_code, 130)
+        err_u = "\n".join(out_u.stderr_lines)
+        self.assertIn("unknown", err_u.lower())
+        self.assertNotIn("t3-session-cleaner-", err_u)
+
+    def test_interrupt_summaries_commit_close_pb_window_and_tui_130_log_flush(self):
+        # (1) Interrupt at conn.close() after commit AND during _write_bytes_atomic both report backup name on stderr, exit 130, and stop before profile 2.
+        u_orph = "33333333-3333-3333-3333-000000000001"
+        for stage in ("close", "pb_write"):
+            t_idx = self.root / f"t_int_idx_{stage}"
+            acps_i, _ = make_fixture(t_idx, del_sizes=(), orphan_ids=(u_orph,), multi_profile=True)
+            for acp_i in acps_i:
+                (acp_i / mod.JETBOX_SUMMARIES_FILENAME).write_bytes(self._pb_summary_entry(u_orph, b"\x0a\x03old"))
+            p2_sdb_before = (acps_i[1] / "conversation_summaries.db").read_bytes()
+
+            real_connect = sqlite3.connect
+
+            class InterruptCloseConn:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def cursor(self):
+                    return self._inner.cursor()
+
+                def commit(self):
+                    return self._inner.commit()
+
+                def close(self):
+                    self._inner.close()
+                    if not getattr(self, "_raised", False):
+                        self._raised = True
+                        raise KeyboardInterrupt()
+
+            def patched_connect(db_target, *a, **kw):
+                conn = real_connect(db_target, *a, **kw)
+                if stage == "close" and "mode=rw" in str(db_target) and "conversation_summaries.db" in str(db_target):
+                    return InterruptCloseConn(conn)
+                return conn
+
+            patch_pb = mock.patch.object(
+                mod, "_write_bytes_atomic", side_effect=KeyboardInterrupt()
+            ) if stage == "pb_write" else mock.patch.object(mod, "_write_bytes_atomic", wraps=mod._write_bytes_atomic)
+            with mock.patch("sqlite3.connect", side_effect=patched_connect), patch_pb:
+                out_i = mod._run_cleanup(
+                    t_idx, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+                )
+            self.assertEqual(out_i.exit_code, 130, f"[{stage}] expected 130, stderr={out_i.stderr_lines}")
+            err_i = "\n".join(out_i.stderr_lines)
+            self.assertIn("t3-session-cleaner-summaries-backup-", err_i, f"[{stage}] stderr missing backup name: {err_i}")
+            # Profile 2 must not be touched after profile 1 was interrupted.
+            self.assertEqual((acps_i[1] / "conversation_summaries.db").read_bytes(), p2_sdb_before)
+
+        # (2) TUI PTY: 1st cleanup succeeds, 2nd cleanup interrupted mid-trash -> exits 130 and flushes BOTH runs' logs.
+        t_tui = self.root / "t_tui_int130"
+        acps_t, del_old = make_fixture(t_tui, del_sizes=(2048,))
+        acp_t = acps_t[0]
+        # Add a recent deleted session (<24h) so Standard clean handles del_old[0], then Deep clean handles u_recent.
+        u_recent = "22222222-2222-2222-2222-000000000099"
+        conn = sqlite3.connect(t_tui / "userdata" / "statev2.sqlite")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-del-rec", "Recent Deleted", "antigravity", "antigravity", None, iso_utc_ago(1.0)),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-del-rec", "antigravity", f"native-thread:{u_recent}", json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u_recent}})),
+        )
+        conn.commit()
+        conn.close()
+        rec_db = acp_t / "conversations" / f"{u_recent}.db"
+        rec_db.write_bytes(b"RECENT_KEEP_ON_SIGINT")
+        old_db = acp_t / "conversations" / f"{del_old[0]}.db"
+
+        tui_trash_dir = self.root / "tui_130_trash"
+        tui_trash_dir.mkdir()
+        call_file = self.root / "tui_trash_calls.txt"
+        second_started = self.root / "tui_trash2_started.flag"
+        two_phase_trash = self.root / "bin_tui130" / "trash_two_phase"
+        two_phase_trash.parent.mkdir(parents=True, exist_ok=True)
+        two_phase_trash.write_text(
+            "#!/usr/bin/env python3\n"
+            "import shutil, sys, time\n"
+            "from pathlib import Path\n"
+            f"cf = Path({str(call_file)!r})\n"
+            "targets = [Path(a) for a in sys.argv[1:] if not a.startswith('-')]\n"
+            "is_session_bundle = any('summaries-backup' not in p.name for p in targets)\n"
+            "if is_session_bundle:\n"
+            "    n = int(cf.read_text()) + 1 if cf.exists() else 1\n"
+            "    cf.write_text(str(n))\n"
+            "    if n >= 2:\n"
+            f"        Path({str(second_started)!r}).write_text('started')\n"
+            "        time.sleep(10)\n"
+            "        sys.exit(1)\n"
+            f"dst_root = Path({str(tui_trash_dir)!r})\n"
+            "for p in targets:\n"
+            "    shutil.move(str(p), str(dst_root / p.name))\n",
+            encoding="utf-8",
+        )
+        two_phase_trash.chmod(0o755)
+
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 26, 96, 0, 0))
+        proc = subprocess.Popen(
+            [str(SCRIPT), "--t3-home", str(t_tui), "--skip-lsof", "--lang", "en", "-i"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env={**self.env, "T3_CLEAN_TRASH_BIN": str(two_phase_trash)},
+            close_fds=True,
+            start_new_session=True,
+        )
+        os.close(slave)
+
+        def pty_drain(expect=None, timeout=4.0):
+            buf = bytearray()
+            deadline = time.time() + timeout
+            matched = False
+            while time.time() < deadline:
+                if not select.select([master], [], [], max(0.02, deadline - time.time()))[0]:
+                    break
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if expect and not matched and expect in strip_ansi(buf.decode("utf-8", errors="replace")):
+                    matched = True
+                    deadline = min(deadline, time.time() + 0.15)
+                elif not expect:
+                    deadline = min(deadline, time.time() + 0.08)
+            return strip_ansi(buf.decode("utf-8", errors="replace"))
+
+        try:
+            pty_drain(expect="Standard clean", timeout=5.0)
+            os.write(master, b"\r")
+            pty_drain(expect="Confirm Cleanup", timeout=4.0)
+            os.write(master, b"y")
+            pty_drain(expect="Moved 1 session(s)", timeout=5.0)
+            # After Standard clean finishes, cursor moves to Deep clean; confirm it and SIGINT during 2nd trash.
+            os.write(master, b"\r")
+            pty_drain(expect="Confirm Cleanup", timeout=4.0)
+            os.write(master, b"y")
+            deadline = time.time() + 5.0
+            while not second_started.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(second_started.exists(), "2nd TUI trash call never started")
+            os.killpg(proc.pid, signal.SIGINT)
+            final_out = pty_drain(timeout=3.0)
+            proc.wait(timeout=5)
+            final_out += pty_drain(timeout=0.3)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            os.close(master)
+
+        self.assertEqual(proc.returncode, 130, final_out)
+        self.assertIn("Moved bundle to Trash:", final_out)
+        self.assertIn("rolled back cleanly", final_out)
+        self.assertFalse(old_db.exists())
+        self.assertTrue(rec_db.exists() and rec_db.read_bytes() == b"RECENT_KEEP_ON_SIGINT")
+        self.assertFalse((acp_t.parent / ".t3-clean-staging").exists())
+
+    def test_owner_mismatch_refuses_writes_including_root_skip_lsof_staging_and_reverify(self):
+        t = self.root / "t_owner"
+        u_orph = "33333333-3333-3333-3333-000000000001"
+        acps, del_ids = make_fixture(t, del_sizes=(2048,), orphan_ids=(u_orph,))
+        acp = acps[0]
+        state_db = t / "userdata" / "statev2.sqlite"
+        target_db = acp / "conversations" / f"{del_ids[0]}.db"
+        jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
+        jpb.write_bytes(self._pb_summary_entry(u_orph, b"\x0a\x03old"))
+        sdb_orig = (acp / "conversation_summaries.db").read_bytes()
+        jpb_orig = jpb.read_bytes()
+
+        # (1) Both non-root mismatch AND root (euid=0 against non-root data) show warning on -n and refuse --apply even with --skip-lsof.
+        real_uid = os.geteuid()
+        for fake_euid in (0, real_uid + 1000):
+            if fake_euid == real_uid:
+                continue
+            with mock.patch("os.geteuid", return_value=fake_euid):
+                out_n, err_n = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_n), redirect_stderr(err_n):
+                    rc_n = mod.main(["--t3-home", str(t), "-n", "--no-color", "--lang", "en"])
+                self.assertEqual(rc_n, 0)
+                self.assertIn("Data ownership mismatch", out_n.getvalue())
+                self.assertIn("sudo", out_n.getvalue())
+
+                for extra_flags in (
+                    ["--apply", "-y"],
+                    ["--apply", "-y", "--skip-lsof"],
+                    ["--apply", "-y", "--prune-summaries", "--skip-lsof"],
+                ):
+                    out_a, err_a = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_a), redirect_stderr(err_a):
+                        rc_a = mod.main(["--t3-home", str(t), "--no-color", "--lang", "en", *extra_flags])
+                    self.assertEqual(rc_a, 2, f"euid={fake_euid} flags={extra_flags}: {err_a.getvalue()}")
+                    self.assertIn("ownership", err_a.getvalue().lower())
+                    self.assertTrue(target_db.exists())
+                    self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
+                    self.assertEqual(jpb.read_bytes(), jpb_orig)
+
+        # (2) Same-owner (including euid==0 owning root data) passes inspect_owner_mismatch cleanly.
+        self.assertIsNone(mod.inspect_owner_mismatch(state_db, acp))
+        real_lstat = Path.lstat
+
+        def root_owned_lstat(path_self, *a, **kw):
+            st = real_lstat(path_self, *a, **kw)
+            return mock.Mock(st_mode=st.st_mode, st_uid=0, st_dev=st.st_dev, st_ino=st.st_ino)
+
+        with mock.patch("os.geteuid", return_value=0), mock.patch.object(Path, "lstat", root_owned_lstat):
+            self.assertIsNone(mod.inspect_owner_mismatch(state_db, acp))
+
+        # (3) Mixed ownership catches mismatches on EVERY managed write target including acp_dir.parent and .t3-clean-staging.
+        staging_dir = acp.parent / ".t3-clean-staging"
+        staging_dir.mkdir()
+        try:
+            checked_paths = (
+                state_db,
+                acp.parent,
+                staging_dir,
+                acp,
+                acp / "conversations",
+                acp / "conversation_summaries.db",
+                jpb,
+            )
+            for bad_path in checked_paths:
+                bad_resolved = bad_path.resolve()
+
+                def mixed_lstat(path_self, *a, _bad=bad_resolved, **kw):
+                    st = real_lstat(path_self, *a, **kw)
+                    uid = (real_uid + 777) if path_self.resolve() == _bad else real_uid
+                    return mock.Mock(st_mode=st.st_mode, st_uid=uid, st_dev=st.st_dev, st_ino=st.st_ino)
+
+                with mock.patch.object(Path, "lstat", mixed_lstat):
+                    err_mix = mod.inspect_owner_mismatch(state_db, acp)
+                self.assertIsNotNone(err_mix, f"expected mismatch for {bad_path}")
+                self.assertIn(str(real_uid + 777), err_mix)
+        finally:
+            staging_dir.rmdir()
+
+        # (4) Preview passes, then ownership changes before execution -> reverify, index rescan, and post-backup prune all refuse.
+        _, reps_ok = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_ok = [s for s in reps_ok[0].sessions if s.selected]
+        self.assertEqual(len(chosen_ok), 1)
+        with mock.patch("os.geteuid", return_value=real_uid + 1000):
+            out_rev = mod._run_cleanup(
+                t, chosen_ok, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+            self.assertEqual(out_rev.exit_code, 2)
+            self.assertTrue(target_db.exists())
+
+            out_idx_rev = mod._run_cleanup(
+                t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+            self.assertEqual(out_idx_rev.exit_code, 2)
+            self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
+
+        # Ownership flip during backup_summaries_to_trash raises SummariesPruneError preserving backup name and original DB.
+        euid_state = {"val": real_uid}
+        real_backup = mod.backup_summaries_to_trash
+
+        def backup_then_flip_owner(*a, **kw):
+            bname = real_backup(*a, **kw)
+            euid_state["val"] = real_uid + 1000
+            return bname
+
+        with mock.patch("os.geteuid", side_effect=lambda: euid_state["val"]), mock.patch.object(
+            mod, "backup_summaries_to_trash", side_effect=backup_then_flip_owner
+        ), mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(self.trash_stub)}):
+            with self.assertRaises(mod.SummariesPruneError) as ctx_flip:
+                mod.prune_summaries_db(acp, [u_orph], skip_lsof=True, tr=mod.Translator("en"))
+        self.assertIn("ownership changed", ctx_flip.exception.reason.lower())
+        self.assertTrue(ctx_flip.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
+        self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
+        self.assertEqual(jpb.read_bytes(), jpb_orig)
+
+        # (5) TUI under ownership mismatch displays warning and blocks all cleanup actions (std/deep/summaries/custom).
+        tui_runner = (
+            "import importlib.machinery, importlib.util, os, sys; "
+            f"loader = importlib.machinery.SourceFileLoader('m', {str(SCRIPT)!r}); "
+            "spec = importlib.util.spec_from_loader('m', loader); "
+            "m = importlib.util.module_from_spec(spec); sys.modules['m'] = m; loader.exec_module(m); "
+            f"os.geteuid = lambda: {real_uid + 1000}; "
+            f"sys.exit(m.main(['--t3-home', {str(t)!r}, '--skip-lsof', '--lang', 'en', '-i']))"
+        )
+        rc_tui, caps_tui = run_pty(
+            [sys.executable, "-c", tui_runner],
+            env=self.env,
+            cols=100,
+            rows=26,
+            steps=[
+                # Cursor starts on 'View all sessions' (index 4); move up to Standard clean (index 0) and press Enter -> blocked!
+                (b"kkkk\r", "cleanup and index pruning disabled"),
+                # Move down to Custom (index 3) and press Enter -> blocked!
+                (b"jjj\r", "cleanup and index pruning disabled"),
+                (b"q", None),
+            ],
+        )
+        self.assertEqual(rc_tui, 0, "\n".join(strip_ansi(c) for c in caps_tui))
+        home_frame = strip_ansi(caps_tui[0])
+        self.assertIn("Data ownership mismatch", home_frame)
+        self.assertIn("Owner mismatch", home_frame)
+        self.assertTrue(target_db.exists())
+        self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
 
 
 if __name__ == "__main__":
