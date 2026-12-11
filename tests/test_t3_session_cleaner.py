@@ -4753,6 +4753,44 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue(target_db.exists())
         self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
 
+    def test_summaries_backup_failure_preserves_original_error_and_ctrl_c_stops_next_profile(self):
+        t = self.root / "t_bak_exc"
+        u_orph = "66666666-6666-6666-6666-000000000001"
+        acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orph,), multi_profile=True)
+        self.assertEqual(len(acps), 2)
+
+        def _ids(acp: Path) -> set:
+            conn = sqlite3.connect(acp / "conversation_summaries.db")
+            try:
+                return {r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+            finally:
+                conn.close()
+
+        # Ordinary trash failure propagates the original OSError rather than NameError and cleans staging.
+        with mock.patch.object(mod, "send_bundle_to_trash", side_effect=OSError("mock trash rejected")):
+            with self.assertRaisesRegex(OSError, "mock trash rejected"):
+                mod.backup_summaries_to_trash(acps[0], multi_profile=True, tr=mod.Translator("en"))
+        self.assertFalse((acps[0].parent / ".t3-clean-staging").exists())
+        self.assertIn(u_orph, _ids(acps[0]))
+
+        # KeyboardInterrupt during first profile backup returns 130, stops before second profile, and leaves both DBs intact.
+        backup_calls = 0
+
+        def _interrupt_first(*a, **kw):
+            nonlocal backup_calls
+            backup_calls += 1
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(mod, "send_bundle_to_trash", side_effect=_interrupt_first):
+            out = mod._run_cleanup(
+                t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out.exit_code, 130, out.stderr_lines)
+        self.assertEqual(backup_calls, 1)
+        for acp in acps:
+            self.assertIn(u_orph, _ids(acp))
+            self.assertFalse((acp.parent / ".t3-clean-staging").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
