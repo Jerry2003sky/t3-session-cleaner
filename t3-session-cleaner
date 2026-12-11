@@ -25,7 +25,6 @@ import argparse
 import base64
 import datetime as dt
 import errno
-import getpass
 import hashlib
 import hmac
 import ipaddress
@@ -33,6 +32,7 @@ import json
 import math
 import os
 import platform
+import pwd
 import re
 import select
 import shlex
@@ -98,8 +98,8 @@ RELEASE_TAG_URL_RE = re.compile(r"/releases/tag/v(\d+\.\d+\.\d+)$")
 SCRIPT_VERSION_RE = re.compile(r'^__version__\s*=\s*"(\d+\.\d+\.\d+)"\s*$', re.MULTILINE)
 SHA256_SUM_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](?:\./)?t3-session-cleaner$")
 SSH_REMOTE_CMD_MAX_BYTES = 102400
-SSH_SIMPLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-SSH_REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9_./+-]+$")
+SSH_SIMPLE_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]+")
+SSH_REMOTE_PYTHON_RE = re.compile(r"[A-Za-z0-9_./+-]+")
 SSH_EXIT_OK = 80
 SSH_EXIT_ERR = 81
 SSH_EXIT_FAIL_CLOSED = 82
@@ -3582,14 +3582,7 @@ def tui_confirm_cleanup(
         width = term_width()
         inner_w = width - 6
         body_w = inner_w - 4
-        remote_header_rows = 3 if is_remote_ssh_session() else 0
-        max_items = max(3, max(18, shutil.get_terminal_size((92, 24)).lines) - 16 - remote_header_rows)
-        max_offset = max(0, len(chosen) - max_items)
-        offset = max(0, min(offset, max_offset))
-
-        h_left = st.accent("◆ ") + st.hi(tr("v_confirm_title"))
-        h_right = st.subtle(tr("v_confirm_sub_trash"))
-        buf = ["", box_top(st, inner_w), box_split_row(st, h_left, h_right, inner_w), box_row(st, "", inner_w)]
+        remote_header_lines: List[str] = []
         if is_remote_ssh_session():
             r_user, r_host = _remote_identity()
             for line in (
@@ -3601,8 +3594,17 @@ def tui_confirm_cleanup(
                 ),
             ):
                 for wl in wrap_display_lines(line, body_w):
-                    buf.append(box_row(st, st.bold_cyan(wl), inner_w))
-            buf.append(box_row(st, "", inner_w))
+                    remote_header_lines.append(box_row(st, st.bold_cyan(wl), inner_w))
+            remote_header_lines.append(box_row(st, "", inner_w))
+        min_items = 2 if remote_header_lines else 4
+        max_items = max(min_items, max(18, shutil.get_terminal_size((92, 24)).lines) - 16 - len(remote_header_lines))
+        max_offset = max(0, len(chosen) - max_items)
+        offset = max(0, min(offset, max_offset))
+
+        h_left = st.accent("◆ ") + st.hi(tr("v_confirm_title"))
+        h_right = st.subtle(tr("v_confirm_sub_trash"))
+        buf = ["", box_top(st, inner_w), box_split_row(st, h_left, h_right, inner_w), box_row(st, "", inner_w)]
+        buf.extend(remote_header_lines)
 
         if chosen:
             buf.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
@@ -4658,15 +4660,16 @@ def remote_ssh_target() -> Optional[str]:
 
 
 def _remote_identity() -> Tuple[str, str]:
+    euid = os.geteuid()
     try:
-        user = getpass.getuser()
-    except Exception:
-        user = str(os.geteuid())
+        user = pwd.getpwuid(euid).pw_name
+    except (KeyError, OSError):
+        user = str(euid)
     try:
         host = platform.node() or socket.gethostname() or "unknown"
     except Exception:
         host = "unknown"
-    return sanitize_display_text(user) or "unknown", sanitize_display_text(host) or "unknown"
+    return sanitize_display_text(user) or str(euid), sanitize_display_text(host) or "unknown"
 
 
 def _format_ssh_header_badge() -> Optional[str]:
@@ -4690,7 +4693,7 @@ def ssh_bin_path() -> Path:
 
 
 def _is_ssh_token(value: str) -> bool:
-    return bool(value) and not value.startswith("-") and SSH_SIMPLE_TOKEN_RE.match(value) is not None
+    return bool(value) and not value.startswith("-") and SSH_SIMPLE_TOKEN_RE.fullmatch(value) is not None
 
 
 def _is_valid_ipv6(value: str) -> bool:
@@ -4764,7 +4767,7 @@ def _validate_ssh_target(raw: str) -> str:
 
 def _validate_remote_python(raw: str) -> str:
     """Validate --remote-python against a strict cross-shell character allowlist."""
-    if not raw or raw.startswith("-") or SSH_REMOTE_PYTHON_RE.match(raw) is None:
+    if not raw or raw.startswith("-") or SSH_REMOTE_PYTHON_RE.fullmatch(raw) is None:
         raise ValueError(raw)
     return raw
 
@@ -4865,7 +4868,7 @@ def run_remote_ssh(
         return 2
 
     cmd = [str(ssh_bin), "-t" if use_pty else "-T"]
-    if not use_pty:
+    if not sys.stdin.isatty():
         cmd.extend(["-o", "BatchMode=yes"])
     cmd.extend(["--", target, remote_cmd])
 
