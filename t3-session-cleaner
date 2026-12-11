@@ -4685,11 +4685,10 @@ def ssh_bin_path() -> Path:
     override = os.environ.get("T3_CLEAN_SSH_BIN", "").strip()
     if override:
         return Path(override)
-    default_ssh = Path("/usr/bin/ssh")
-    if default_ssh.is_file():
-        return default_ssh
     found = shutil.which("ssh")
-    return Path(found) if found else default_ssh
+    if found:
+        return Path(found)
+    return Path("/usr/bin/ssh")
 
 
 def _is_ssh_token(value: str) -> bool:
