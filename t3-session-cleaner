@@ -22,18 +22,23 @@ Design invariants (fail-closed):
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import errno
+import getpass
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
+import platform
 import re
 import select
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -44,6 +49,7 @@ import time
 import tty
 import unicodedata
 import urllib.parse
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -91,6 +97,18 @@ UPDATE_MAX_BYTES = 2 * 1024 * 1024
 RELEASE_TAG_URL_RE = re.compile(r"/releases/tag/v(\d+\.\d+\.\d+)$")
 SCRIPT_VERSION_RE = re.compile(r'^__version__\s*=\s*"(\d+\.\d+\.\d+)"\s*$', re.MULTILINE)
 SHA256_SUM_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](?:\./)?t3-session-cleaner$")
+SSH_REMOTE_CMD_MAX_BYTES = 102400
+SSH_SIMPLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SSH_REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9_./+-]+$")
+SSH_EXIT_OK = 80
+SSH_EXIT_ERR = 81
+SSH_EXIT_FAIL_CLOSED = 82
+SSH_EXIT_INTERRUPTED = 83
+SSH_EXIT_PY_TOO_OLD = 84
+SSH_EXIT_NO_PTY = 85
+
+_REMOTE_SSH_TARGET: Optional[str] = globals().pop("_T3_REMOTE_SSH_TARGET", None)
+_REMOTE_SSH_ACTIVE: bool = bool(globals().pop("_T3_REMOTE_SSH_ACTIVE", False))
 
 
 # ------------------------- Lightweight i18n -------------------------
@@ -304,6 +322,18 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "upd_err_sums": "SHA256SUMS.txt 缺少有效校验条目，已中止更新。",
         "upd_err_sha": "SHA-256 校验不匹配（期望 {exp}，实际 {got}），已中止更新且未改动本地文件。",
         "upd_err_verify": "下载的新版脚本校验未通过（{reason}），已中止更新且未改动本地文件。",
+        "ssh_confirm_target": "远端账号：{identity}",
+        "ssh_confirm_root": "数据目录：{path}",
+        "ssh_err_missing": "未找到 ssh 可执行文件（{bin}），无法建立远程连接。",
+        "ssh_err_exec": "启动 ssh 失败：{err}",
+        "ssh_err_cmd_too_large": "远程引导命令大小超限（{size} 字节 > 上限 {limit} 字节），已按 fail-closed 拒绝执行。",
+        "ssh_err_nested": "已在远程 SSH 会话中，拒绝再次使用 --ssh 或 --remote-python 分流。",
+        "ssh_err_remote_update": "远程 SSH 会话中不支持 --update，请在本机直接执行。",
+        "ssh_err_py_too_old": "远端 Python 版本低于 3.8（解释器：{py}），尚未执行清理；请升级或用 --remote-python 指定 Python 3.8+ 路径。",
+        "ssh_err_no_pty": "远端拒绝分配 PTY，已在扫描和写入前中止，未执行任何清理。",
+        "ssh_err_not_found": "远端解释器可能不可用（{py}，可用 --remote-python 指定）；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
+        "ssh_err_transport": "SSH 连接、认证、PTY 或服务端命令限制异常（可能包含服务端拒绝长命令）；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
+        "ssh_err_unknown_status": "未收到清理器完成状态（退出码 {code}），远端结果未知，请先用 -n 核对，不要直接重试。",
     },
     "en": {
         "app_sub": "Antigravity Cleanup",
@@ -512,6 +542,18 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "upd_err_sums": "SHA256SUMS.txt does not contain a valid checksum entry; update aborted.",
         "upd_err_sha": "SHA-256 mismatch (expected {exp}, got {got}); update aborted, local file unchanged.",
         "upd_err_verify": "Downloaded script failed verification ({reason}); update aborted, local file unchanged.",
+        "ssh_confirm_target": "Remote account: {identity}",
+        "ssh_confirm_root": "T3 data root: {path}",
+        "ssh_err_missing": "ssh binary not found ({bin}); cannot start remote session.",
+        "ssh_err_exec": "Failed to start ssh: {err}",
+        "ssh_err_cmd_too_large": "Remote bootstrap command exceeds safety limit ({size} bytes > {limit} bytes); refused (fail-closed).",
+        "ssh_err_nested": "Already inside a remote SSH session; refusing nested --ssh / --remote-python dispatch.",
+        "ssh_err_remote_update": "--update is not allowed inside a remote SSH session; run it locally.",
+        "ssh_err_py_too_old": "Remote Python is older than 3.8 ({py}); cleanup did not run. Upgrade Python or pass --remote-python.",
+        "ssh_err_no_pty": "Remote host refused PTY allocation; aborted before scanning or modifying any files.",
+        "ssh_err_not_found": "Remote interpreter may be unavailable ({py}; use --remote-python to override); no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
+        "ssh_err_transport": "SSH transport, authentication, PTY, or server command limit failed (some servers reject long commands); no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
+        "ssh_err_unknown_status": "No cleaner completion status received (exit code {code}); remote outcome is unknown — verify with -n before retrying.",
     },
 }
 
@@ -541,6 +583,8 @@ def load_saved_lang() -> str:
 
 
 def save_lang(lang: str) -> None:
+    if _REMOTE_SSH_ACTIVE:
+        return
     cfg = config_file_path()
     try:
         cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -2098,10 +2142,10 @@ def build_restore_script(entries: List[dict], acp_resolved: Path) -> str:
         grouped.setdefault(item["uuid"], []).append(item)
 
     lines = [
-        "#!/usr/bin/env bash",
+        "#!/bin/sh",
         "# Generated by t3-session-cleaner: restores bundled Antigravity session files.",
         "# Existing files at target paths are never overwritten; conflicts skip the whole UUID group.",
-        "set -euo pipefail",
+        "set -eu",
         'BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"',
         "restored=0",
         "skipped_groups=0",
@@ -2440,11 +2484,11 @@ def _build_summaries_restore_script(
 ) -> str:
     """Generate a merge-safe restore.sh for conversation_summaries.db and optional jetbox .pb."""
     restore_lines = [
-        "#!/usr/bin/env bash",
+        "#!/bin/sh",
         "# Generated by t3-session-cleaner: restores missing rows into conversation_summaries.db",
         "# (and missing entries into jetbox_summaries_proto.pb when backed up).",
         "# Quit T3 Code completely before running.",
-        "set -euo pipefail",
+        "set -eu",
         'BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"',
         f"TARGET={shlex.quote(str(sdb.resolve()))}",
         '[ -f "$TARGET" ] && [ ! -L "$TARGET" ] || { echo "ERROR: $TARGET not found." >&2; exit 1; }',
@@ -2471,9 +2515,20 @@ def _build_summaries_restore_script(
             restore_lines.append('busy="$busy$(lsof -n -P -- "$JETBOX_TARGET" 2>&1 || true)"')
         restore_lines.append('[ -z "$busy" ] || { echo "ERROR: T3 Code may still be running: $busy" >&2; exit 1; }')
 
+    restore_lines.append('cd "$BUNDLE_DIR"')
+    preferred_py = (sys.executable or "").strip()
+    if preferred_py:
+        restore_lines.extend([
+            f"PREFERRED_PYTHON={shlex.quote(preferred_py)}",
+            'if [ -f "$PREFERRED_PYTHON" ] && [ -x "$PREFERRED_PYTHON" ]; then',
+            '  PYTHON="$PREFERRED_PYTHON"',
+            "else",
+            '  PYTHON="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"',
+            "fi",
+        ])
+    else:
+        restore_lines.append('PYTHON="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"')
     restore_lines.extend([
-        'cd "$BUNDLE_DIR"',
-        'PYTHON="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"',
         '"$PYTHON" - "$BUNDLE_DIR/conversation_summaries.db" "$TARGET" "$STATE" "$OWNER_LOCK" "$JETBOX_BAK" "$JETBOX_TARGET" <<\'PY\'',
         "import os, sqlite3, sys, tempfile, urllib.parse",
         "from pathlib import Path",
@@ -3115,6 +3170,9 @@ def print_report(
     print()
     print(box_top(st, inner_w))
     print(box_split_row(st, st.accent("◆ ") + st.hi("t3-session-cleaner") + "  " + mode_label, meta, inner_w))
+    ssh_badge = _format_ssh_header_badge()
+    if ssh_badge:
+        print(box_row(st, st.bold_cyan(truncate_width(ssh_badge, inner_w - 4)), inner_w))
     print(box_bottom(st, inner_w))
 
     if not reports:
@@ -3513,6 +3571,7 @@ def tui_confirm_cleanup(
     can_toggle_prune: bool = False,
     prune_block_reason: Optional[str] = None,
     prune_unverified_reason: Optional[str] = None,
+    t3_home: Optional[Path] = None,
     st: Style,
     tr: Translator,
 ) -> Optional[bool]:
@@ -3523,13 +3582,27 @@ def tui_confirm_cleanup(
         width = term_width()
         inner_w = width - 6
         body_w = inner_w - 4
-        max_items = max(4, max(18, shutil.get_terminal_size((92, 24)).lines) - 16)
+        remote_header_rows = 3 if is_remote_ssh_session() else 0
+        max_items = max(3, max(18, shutil.get_terminal_size((92, 24)).lines) - 16 - remote_header_rows)
         max_offset = max(0, len(chosen) - max_items)
         offset = max(0, min(offset, max_offset))
 
         h_left = st.accent("◆ ") + st.hi(tr("v_confirm_title"))
         h_right = st.subtle(tr("v_confirm_sub_trash"))
         buf = ["", box_top(st, inner_w), box_split_row(st, h_left, h_right, inner_w), box_row(st, "", inner_w)]
+        if is_remote_ssh_session():
+            r_user, r_host = _remote_identity()
+            for line in (
+                tr("ssh_confirm_target", identity=f"{r_user}@{r_host}"),
+                *(
+                    (tr("ssh_confirm_root", path=escape_display_path(str(t3_home.resolve()))),)
+                    if t3_home is not None
+                    else ()
+                ),
+            ):
+                for wl in wrap_display_lines(line, body_w):
+                    buf.append(box_row(st, st.bold_cyan(wl), inner_w))
+            buf.append(box_row(st, "", inner_w))
 
         if chosen:
             buf.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
@@ -3749,8 +3822,11 @@ def _render_home_card(
         "",
         box_top(st, inner_w),
         box_split_row(st, st.accent("◆ ") + st.hi("t3-session-cleaner") + st.subtle(f"  {tr('app_sub')}"), mode_badge, inner_w),
-        box_row(st, "", inner_w),
     ]
+    ssh_badge = _format_ssh_header_badge()
+    if ssh_badge:
+        buf.append(box_row(st, st.bold_cyan(truncate_width(ssh_badge, body_w)), inner_w))
+    buf.append(box_row(st, "", inner_w))
 
     act_bytes = sum(s.size_bytes for s in snap.active)
     del_bytes = sum(s.size_bytes for s in snap.del_old + snap.del_recent)
@@ -4132,6 +4208,7 @@ def run_interactive_menu(
                 can_toggle_prune=can_toggle_prune,
                 prune_block_reason=prune_block_reason,
                 prune_unverified_reason=snap.profiles_unverified_reason,
+                t3_home=t3_home,
                 st=st,
                 tr=tr,
             )
@@ -4161,7 +4238,7 @@ def run_interactive_menu(
 
 def confirm_execution(
     chosen: List[SessionRecord], *, prune_summaries: bool, orphan_summary_count: int,
-    assume_yes: bool, st: Style, tr: Translator,
+    assume_yes: bool, st: Style, tr: Translator, t3_home: Optional[Path] = None,
 ) -> str:
     """Returns 'yes', 'no', or 'nontty'."""
     if assume_yes:
@@ -4171,6 +4248,11 @@ def confirm_execution(
         return "nontty"
 
     print("\n" + st.border("  " + "─" * min(72, term_width() - 4)))
+    if is_remote_ssh_session():
+        r_user, r_host = _remote_identity()
+        print("  " + st.bold_cyan(tr("ssh_confirm_target", identity=f"{r_user}@{r_host}")))
+        if t3_home is not None:
+            print("  " + st.bold_cyan(tr("ssh_confirm_root", path=escape_display_path(str(t3_home.resolve())))))
     if chosen:
         total_bytes = sum(s.size_bytes for s in chosen)
         print("  " + tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))))
@@ -4535,6 +4617,304 @@ def run_self_update(st: Style, tr: Translator, *, target_path: Optional[Path] = 
     return 0
 
 
+# ------------------------- Remote SSH Transport -------------------------
+
+
+_REMOTE_SSH_BOOTSTRAP_BODY = "\n".join((
+    "import signal, sys",
+    f"if _t3_boot_d.get('expect_pty') and not (sys.stdin.isatty() and sys.stdout.isatty()):",
+    f"    sys.exit({SSH_EXIT_NO_PTY})",
+    "if hasattr(signal, 'SIGHUP'):",
+    "    signal.signal(signal.SIGHUP, signal.SIG_IGN)",
+    "sys.argv = ['t3-session-cleaner'] + list(_t3_boot_d['argv'])",
+    "globals()['_T3_REMOTE_SSH_ACTIVE'] = True",
+    "globals()['_T3_REMOTE_SSH_TARGET'] = _t3_boot_d['remote_label']",
+    "_t3_boot_code = compile(_t3_boot_d['script'], 't3-session-cleaner', 'exec')",
+    "del _t3_boot_d",
+    "try:",
+    "    exec(globals().pop('_t3_boot_code'), globals())",
+    "except KeyboardInterrupt:",
+    "    _t3_boot_rc = 130",
+    "except SystemExit as _t3_boot_exc:",
+    "    if _t3_boot_exc.code is None:",
+    "        _t3_boot_rc = 0",
+    "    elif isinstance(_t3_boot_exc.code, int):",
+    "        _t3_boot_rc = _t3_boot_exc.code",
+    "    else:",
+    "        sys.stderr.write(str(_t3_boot_exc.code) + '\\n')",
+    "        _t3_boot_rc = 1",
+    "else:",
+    "    _t3_boot_rc = 0",
+    f"sys.exit({{0: {SSH_EXIT_OK}, 1: {SSH_EXIT_ERR}, 2: {SSH_EXIT_FAIL_CLOSED}, 130: {SSH_EXIT_INTERRUPTED}}}.get(_t3_boot_rc, {SSH_EXIT_ERR}))",
+))
+
+
+def is_remote_ssh_session() -> bool:
+    return _REMOTE_SSH_ACTIVE
+
+
+def remote_ssh_target() -> Optional[str]:
+    return _REMOTE_SSH_TARGET if _REMOTE_SSH_ACTIVE else None
+
+
+def _remote_identity() -> Tuple[str, str]:
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = str(os.geteuid())
+    try:
+        host = platform.node() or socket.gethostname() or "unknown"
+    except Exception:
+        host = "unknown"
+    return sanitize_display_text(user) or "unknown", sanitize_display_text(host) or "unknown"
+
+
+def _format_ssh_header_badge() -> Optional[str]:
+    target = remote_ssh_target()
+    if not target:
+        return None
+    _, host = _remote_identity()
+    clean_target = sanitize_display_text(target)
+    return f"[SSH: {clean_target} · {host}]"
+
+
+def ssh_bin_path() -> Path:
+    override = os.environ.get("T3_CLEAN_SSH_BIN", "").strip()
+    if override:
+        return Path(override)
+    default_ssh = Path("/usr/bin/ssh")
+    if default_ssh.is_file():
+        return default_ssh
+    found = shutil.which("ssh")
+    return Path(found) if found else default_ssh
+
+
+def _is_ssh_token(value: str) -> bool:
+    return bool(value) and not value.startswith("-") and SSH_SIMPLE_TOKEN_RE.match(value) is not None
+
+
+def _is_valid_ipv6(value: str) -> bool:
+    if not value or "%" in value or ":" not in value:
+        return False
+    try:
+        ipaddress.IPv6Address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_valid_ssh_port(value: str) -> bool:
+    if not value or not value.isascii() or not value.isdigit():
+        return False
+    port = int(value)
+    return 1 <= port <= 65535
+
+
+def _validate_ssh_target(raw: str) -> str:
+    """Validate --ssh target against conservative alias, user@host, or ssh://user@host[:port] grammar."""
+    if not raw or "%" in raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(raw)
+    if raw.startswith("ssh://"):
+        rest = raw[6:]
+        if not rest or any(ch in rest for ch in ("/", "?", "#")):
+            raise ValueError(raw)
+        if "@" in rest:
+            if rest.count("@") != 1:
+                raise ValueError(raw)
+            user, hostport = rest.split("@", 1)
+            if not _is_ssh_token(user):
+                raise ValueError(raw)
+        else:
+            hostport = rest
+        if hostport.startswith("["):
+            end = hostport.find("]")
+            if end <= 1:
+                raise ValueError(raw)
+            host, tail = hostport[1:end], hostport[end + 1 :]
+            if not _is_valid_ipv6(host):
+                raise ValueError(raw)
+            if tail and not (tail.startswith(":") and _is_valid_ssh_port(tail[1:])):
+                raise ValueError(raw)
+            return raw
+        if "[" in hostport or "]" in hostport:
+            raise ValueError(raw)
+        if ":" in hostport:
+            if hostport.count(":") != 1:
+                raise ValueError(raw)
+            host, port_s = hostport.split(":", 1)
+            if not (_is_ssh_token(host) and _is_valid_ssh_port(port_s)):
+                raise ValueError(raw)
+            return raw
+        if not _is_ssh_token(hostport):
+            raise ValueError(raw)
+        return raw
+    if "://" in raw:
+        raise ValueError(raw)
+    if "@" in raw:
+        if raw.count("@") != 1:
+            raise ValueError(raw)
+        user, host = raw.split("@", 1)
+        if not (_is_ssh_token(user) and (_is_ssh_token(host) or _is_valid_ipv6(host))):
+            raise ValueError(raw)
+        return raw
+    if _is_ssh_token(raw) or _is_valid_ipv6(raw):
+        return raw
+    raise ValueError(raw)
+
+
+def _validate_remote_python(raw: str) -> str:
+    """Validate --remote-python against a strict cross-shell character allowlist."""
+    if not raw or raw.startswith("-") or SSH_REMOTE_PYTHON_RE.match(raw) is None:
+        raise ValueError(raw)
+    return raw
+
+
+def _strip_ssh_argv(
+    raw_argv: Sequence[str], full_parser: argparse.ArgumentParser
+) -> Tuple[str, str, List[str]]:
+    """Strip --ssh/--remote-python without abbreviations, re-check via full parser, and fill defaults."""
+    tp = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    tp.add_argument("--ssh", default=None)
+    tp.add_argument("--remote-python", default=None)
+    tp_args, forward_argv = tp.parse_known_args(list(raw_argv))
+    fwd_args = full_parser.parse_args(forward_argv)
+    if tp_args.ssh is None or fwd_args.ssh is not None or fwd_args.remote_python is not None:
+        full_parser.error("Please write --ssh and --remote-python in full without abbreviations.")
+    try:
+        target = _validate_ssh_target(tp_args.ssh)
+    except ValueError:
+        full_parser.error(
+            f"Invalid --ssh target {tp_args.ssh!r}: use an ~/.ssh/config alias, user@host, or ssh://user@host[:port]."
+        )
+    remote_python = "python3"
+    if tp_args.remote_python is not None:
+        try:
+            remote_python = _validate_remote_python(tp_args.remote_python)
+        except ValueError:
+            full_parser.error(
+                f"Invalid --remote-python path {tp_args.remote_python!r}: "
+                "allowed characters are [A-Za-z0-9_./+-] and it must not start with '-'."
+            )
+    out_argv = list(forward_argv)
+    if fwd_args.lang is None:
+        out_argv.extend(["--lang", load_saved_lang()])
+    if not fwd_args.no_color and (os.environ.get("NO_COLOR") is not None or os.environ.get("TERM") == "dumb"):
+        out_argv.append("--no-color")
+    return target, remote_python, out_argv
+
+
+def _build_remote_ssh_command(
+    target: str,
+    remote_python: str,
+    forward_argv: Sequence[str],
+    *,
+    expect_pty: bool,
+    script_source: Optional[str] = None,
+) -> str:
+    """Pack script + argv into a single-line cross-shell command under the 100 KiB safety limit."""
+    source = script_source if script_source is not None else Path(os.path.abspath(__file__)).read_text(encoding="utf-8")
+    payload = {
+        "boot": _REMOTE_SSH_BOOTSTRAP_BODY,
+        "script": source,
+        "argv": list(forward_argv),
+        "remote_label": target,
+        "expect_pty": bool(expect_pty),
+    }
+    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    b64 = base64.b64encode(zlib.compress(raw_json, level=9)).decode("ascii")
+    # Single-line ASCII without single quotes, $, !, \, or backticks; Python <3.8 parses and exits 84.
+    outer = (
+        "import base64,json,sys,zlib;"
+        f"sys.version_info<(3,8) and sys.exit({SSH_EXIT_PY_TOO_OLD});"
+        f'_t3_boot_d=json.loads(zlib.decompress(base64.b64decode("{b64}")).decode("utf-8"));'
+        'exec(_t3_boot_d["boot"],globals())'
+    )
+    remote_cmd = f"{remote_python} -c '{outer}'"
+    cmd_bytes = len(remote_cmd.encode("utf-8")) + 1
+    if cmd_bytes > SSH_REMOTE_CMD_MAX_BYTES:
+        raise ContractError(f"{cmd_bytes}")
+    return remote_cmd
+
+
+def run_remote_ssh(
+    target: str,
+    remote_python: str,
+    forward_argv: Sequence[str],
+    st: Style,
+    tr: Translator,
+    *,
+    script_source: Optional[str] = None,
+) -> int:
+    """Execute this cleaner over a single SSH exec channel with explicit completion code mapping."""
+    ssh_bin = ssh_bin_path()
+    if not ssh_bin.is_file():
+        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_missing', bin=escape_display_path(str(ssh_bin)))}", file=sys.stderr)
+        return 1
+
+    use_pty = sys.stdin.isatty() and sys.stdout.isatty()
+    try:
+        remote_cmd = _build_remote_ssh_command(
+            target, remote_python, forward_argv, expect_pty=use_pty, script_source=script_source
+        )
+    except ContractError as exc:
+        print(
+            f"{st.bold_red('ERROR (fail-closed): ')}"
+            f"{tr('ssh_err_cmd_too_large', size=sanitize_display_text(str(exc)), limit=str(SSH_REMOTE_CMD_MAX_BYTES))}",
+            file=sys.stderr,
+        )
+        return 2
+
+    cmd = [str(ssh_bin), "-t" if use_pty else "-T"]
+    if not use_pty:
+        cmd.extend(["-o", "BatchMode=yes"])
+    cmd.extend(["--", target, remote_cmd])
+
+    # Spawn before ignoring SIGINT so child ssh inherits default SIGINT handling while parent waits cleanly.
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    try:
+        proc = subprocess.Popen(cmd)
+    except OSError as exc:
+        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_exec', err=sanitize_display_text(str(exc)))}", file=sys.stderr)
+        return 1
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        rc = proc.wait()
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+
+    mapped = {
+        SSH_EXIT_OK: 0,
+        SSH_EXIT_ERR: 1,
+        SSH_EXIT_FAIL_CLOSED: 2,
+        SSH_EXIT_INTERRUPTED: 130,
+    }
+    if rc in mapped:
+        return mapped[rc]
+    if rc == SSH_EXIT_PY_TOO_OLD:
+        print(
+            f"{st.bold_red('ERROR (fail-closed): ')}{tr('ssh_err_py_too_old', py=sanitize_display_text(remote_python))}",
+            file=sys.stderr,
+        )
+        return 2
+    if rc == SSH_EXIT_NO_PTY:
+        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_no_pty')}", file=sys.stderr)
+        return 1
+    if rc == 127:
+        print(
+            f"{st.bold_red('ERROR: ')}{tr('ssh_err_not_found', py=sanitize_display_text(remote_python))}",
+            file=sys.stderr,
+        )
+        return 1
+    if rc == 255:
+        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_transport')}", file=sys.stderr)
+        return 255
+    print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_unknown_status', code=str(rc))}", file=sys.stderr)
+    return 1
+
+
 # ------------------------- Entrypoint -------------------------
 
 
@@ -4548,7 +4928,7 @@ def parse_min_age(raw: str) -> float:
     return val
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="t3-session-cleaner",
         description="Safely preview, select, and clean orphaned Antigravity sessions left by T3 Code (macOS & Linux).",
@@ -4556,6 +4936,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--update", action="store_true", help="Check GitHub Releases and update this script in place (verifies SHA-256).")
+    parser.add_argument("--ssh", metavar="TARGET", default=None, help="Run cleanup on a remote host over SSH (~/.ssh/config alias, user@host, or ssh://user@host[:port]).")
+    parser.add_argument("--remote-python", metavar="PATH", default=None, help="Python 3.8+ executable path on the remote host (requires --ssh; default: python3).")
     parser.add_argument("-i", "--interactive", action="store_true", help="Open interactive TUI (default in a TTY without --apply / -n).")
     parser.add_argument("-n", "--dry-run", action="store_true", help="Print a static read-only report without opening the TUI or changing files.")
     parser.add_argument("--apply", action="store_true", help="Execute cleanup directly from the CLI (prompts unless -y is set).")
@@ -4569,14 +4951,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--skip-lsof", action="store_true", help="Bypass open-file process check (lsof on macOS, /proc on Linux).")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all active protected sessions.")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(raw_argv)
+    st = make_style(args.no_color)
+    tr = Translator(args.lang or load_saved_lang())
+    if is_remote_ssh_session():
+        if args.ssh is not None or args.remote_python is not None:
+            print(f"{st.bold_red('ERROR (fail-closed): ')}{tr('ssh_err_nested')}", file=sys.stderr)
+            return 2
+        if args.update:
+            print(f"{st.bold_red('ERROR (fail-closed): ')}{tr('ssh_err_remote_update')}", file=sys.stderr)
+            return 2
     if args.update and (args.dry_run or args.apply or args.interactive):
         parser.error("--update cannot be combined with -n/--dry-run, --apply, or -i/--interactive.")
+    if args.ssh is not None and args.update:
+        parser.error("--ssh cannot be combined with --update.")
+    if args.ssh is None and args.remote_python is not None:
+        parser.error("--remote-python can only be used with --ssh.")
     if args.dry_run and (args.apply or args.interactive):
         parser.error("--dry-run (-n) cannot be combined with --apply or --interactive (-i).")
 
-    st = make_style(args.no_color)
-    tr = Translator(args.lang or load_saved_lang())
+    if args.ssh is not None:
+        target, remote_python, forward_argv = _strip_ssh_argv(raw_argv, parser)
+        return run_remote_ssh(target, remote_python, forward_argv, st, tr)
+
     try:
         platform_family()
     except ContractError as exc:
@@ -4642,7 +5045,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     confirm_res = confirm_execution(
         chosen, prune_summaries=args.prune_summaries, orphan_summary_count=est_orphans,
-        assume_yes=args.yes, st=st, tr=tr,
+        assume_yes=args.yes, st=st, tr=tr, t3_home=t3_home,
     )
     if confirm_res == "nontty":
         return 1

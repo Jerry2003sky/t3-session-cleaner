@@ -276,6 +276,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         os.environ.pop("T3CODE_HOME", None)
         os.environ.pop("T3_CLEAN_PROC_ROOT", None)
+        os.environ.pop("T3_CLEAN_SSH_BIN", None)
+        os.environ.pop("NO_COLOR", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.trash_dir = self.root / "trash"
@@ -417,7 +419,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         bundles = list(self.trash_dir.glob("t3-session-cleaner-2*"))
         self.assertEqual(len(bundles), 1)
         self.assertTrue((bundles[0] / "manifest.json").is_file())
-        r_rest = subprocess.run(["bash", str(bundles[0] / "restore.sh")], capture_output=True, text=True)
+        r_rest = subprocess.run(["/bin/sh", str(bundles[0] / "restore.sh")], capture_output=True, text=True)
         self.assertEqual(r_rest.returncode, 0)
         self.assertTrue(target_db.exists())
         self.assertEqual(brain_file.read_text(), "notes")
@@ -446,7 +448,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         c0 = sqlite3.connect(acps[0] / "conversation_summaries.db")
         self.assertEqual(c0.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
         c0.close()
-        r_rest = subprocess.run(["bash", str(backups[0] / "restore.sh")], capture_output=True, text=True)
+        r_rest = subprocess.run(["/bin/sh", str(backups[0] / "restore.sh")], capture_output=True, text=True)
         self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
         c0 = sqlite3.connect(acps[0] / "conversation_summaries.db")
         self.assertEqual(c0.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
@@ -563,7 +565,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         finally:
             os.chmod(conv_dir, 0o755)
 
-        r_rest = subprocess.run(["bash", str(bundles_b[0] / "restore.sh")], capture_output=True, text=True)
+        r_rest = subprocess.run(["/bin/sh", str(bundles_b[0] / "restore.sh")], capture_output=True, text=True)
         self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
         self.assertTrue(orig_b.is_file())
         self.assertEqual(orig_b.read_bytes(), b"ORIGINAL_DATA_B")
@@ -739,7 +741,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         rsh = bundle / "restore.sh"
         rsh.write_text(mod.build_restore_script(entries, acp.resolve()))
         rsh.chmod(0o755)
-        res = subprocess.run(["bash", str(rsh)], capture_output=True, text=True)
+        res = subprocess.run(["/bin/sh", str(rsh)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual((conv / f"{u1}.db").read_bytes(), b"NEW_DB")
         self.assertFalse((conv / f"{u1}.db-wal").exists(), "Old WAL must NOT be placed next to new DB")
@@ -759,7 +761,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         rsh2 = b2 / "restore.sh"
         rsh2.write_text(mod.build_restore_script(e2, acp.resolve()))
         rsh2.chmod(0o755)
-        res2 = subprocess.run(["bash", str(rsh2)], capture_output=True, text=True)
+        res2 = subprocess.run(["/bin/sh", str(rsh2)], capture_output=True, text=True)
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertTrue((conv / f"{u4}.db").exists())
         self.assertEqual((conv / f"{u4}.db-wal").read_bytes(), b"U4_WAL_STILL_AT_TARGET")
@@ -787,7 +789,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         # (1) Missing/failing open-file check -> refused (lsof on macOS, /proc on Linux)
         if sys.platform == "darwin":
             no_lsof_env = {**self.env, "PATH": "/nonexistent_dir_xyz"}
-            r_nolsof = subprocess.run(["/bin/bash", str(restore_sh)], env=no_lsof_env, capture_output=True, text=True)
+            r_nolsof = subprocess.run(["/bin/sh", str(restore_sh)], env=no_lsof_env, capture_output=True, text=True)
             self.assertNotEqual(r_nolsof.returncode, 0)
 
             bad_lsof_dir = self.root / "bad_lsof_bin"
@@ -795,11 +797,11 @@ class TestT3SessionCleaner(unittest.TestCase):
             bad_lsof = bad_lsof_dir / "lsof"
             bad_lsof.write_text("#!/bin/sh\necho 'permission denied' >&2\nexit 2\n")
             bad_lsof.chmod(0o755)
-            r_badlsof = subprocess.run(["/bin/bash", str(restore_sh)], env={**self.env, "PATH": f"{bad_lsof_dir}:{os.environ['PATH']}"}, capture_output=True, text=True)
+            r_badlsof = subprocess.run(["/bin/sh", str(restore_sh)], env={**self.env, "PATH": f"{bad_lsof_dir}:{os.environ['PATH']}"}, capture_output=True, text=True)
             self.assertNotEqual(r_badlsof.returncode, 0)
         else:
             r_noproc = subprocess.run(
-                ["/bin/bash", str(restore_sh)],
+                ["/bin/sh", str(restore_sh)],
                 env={**self.env, "T3_CLEAN_PROC_ROOT": str(self.root / "missing_proc")},
                 capture_output=True, text=True,
             )
@@ -809,14 +811,14 @@ class TestT3SessionCleaner(unittest.TestCase):
         hold = sqlite3.connect(t / "userdata" / "statev2.sqlite")
         hold.execute("SELECT count(*) FROM orchestration_v2_projection_threads").fetchone()
         try:
-            r_t3 = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+            r_t3 = subprocess.run(["/bin/sh", str(restore_sh)], env=self.env, capture_output=True, text=True)
         finally:
             hold.close()
         self.assertNotEqual(r_t3.returncode, 0)
         self.assertIn("may still be running", r_t3.stderr)
 
         # (3) Normal merge restore -> restores orphan row AND keeps u_new
-        r_merge = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        r_merge = subprocess.run(["/bin/sh", str(restore_sh)], env=self.env, capture_output=True, text=True)
         self.assertEqual(r_merge.returncode, 0, r_merge.stdout + r_merge.stderr)
         self.assertIn("1", r_merge.stdout)
         conn = sqlite3.connect(sdb)
@@ -864,7 +866,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         cc.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)", ("11111111-1111-1111-1111-111111111111", "Active", 5, "2026-11-25", ""))
         cc.commit()
         cc.close()
-        r_chk_fail = subprocess.run(["/bin/bash", str(b_c / "restore.sh")], env=self.env, capture_output=True, text=True)
+        r_chk_fail = subprocess.run(["/bin/sh", str(b_c / "restore.sh")], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(r_chk_fail.returncode, 0)
         cc = sqlite3.connect(sdb_c)
         self.assertEqual(cc.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
@@ -876,7 +878,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         conn.execute("ALTER TABLE conversation_summaries ADD COLUMN extra_col TEXT")
         conn.commit()
         conn.close()
-        r_addcol = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        r_addcol = subprocess.run(["/bin/sh", str(restore_sh)], env=self.env, capture_output=True, text=True)
         self.assertEqual(r_addcol.returncode, 0, r_addcol.stdout + r_addcol.stderr)
         conn = sqlite3.connect(sdb)
         self.assertEqual(
@@ -887,7 +889,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
         conn.commit()
         conn.close()
-        r_mismatch = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        r_mismatch = subprocess.run(["/bin/sh", str(restore_sh)], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(r_mismatch.returncode, 0)
 
         # (6) Target DB missing -> refused, never recreated
@@ -895,7 +897,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             p = Path(str(sdb) + suf)
             if p.exists():
                 p.unlink()
-        r_missing = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        r_missing = subprocess.run(["/bin/sh", str(restore_sh)], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(r_missing.returncode, 0)
         self.assertFalse(sdb.exists())
 
@@ -1039,7 +1041,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertNotIn("restore.sh", without_lines[0])
         self.assertIn("do not delete", without_lines[0].lower())
 
-        r_rest = subprocess.run(["bash", str(bundle_with / "restore.sh")], capture_output=True, text=True)
+        r_rest = subprocess.run(["/bin/sh", str(bundle_with / "restore.sh")], capture_output=True, text=True)
         self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
         self.assertTrue(f1.exists() and f2.exists())
 
@@ -1052,7 +1054,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             {"uuid": del_ids[0], "bundle_relpath": f"conversations/{del_ids[0]}.db", "original_path": str(f1.resolve())},
         ], acps[0].resolve()))
         crsh.chmod(0o755)
-        r_skip = subprocess.run(["bash", str(crsh)], capture_output=True, text=True)
+        r_skip = subprocess.run(["/bin/sh", str(crsh)], capture_output=True, text=True)
         self.assertEqual(r_skip.returncode, 0, r_skip.stdout + r_skip.stderr)
         self.assertIn("do not delete", r_skip.stdout.lower())
         m_bundle = re.search(r"remain only in (.+?) — do not delete", r_skip.stdout)
@@ -1244,7 +1246,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         rsh = bundle / "restore.sh"
         rsh.write_text(mod.build_restore_script([{"uuid": u, "bundle_relpath": f"conversations/{u}.db", "original_path": str(dst)}], blocker))
         rsh.chmod(0o755)
-        res = subprocess.run(["bash", str(rsh)], capture_output=True, text=True)
+        res = subprocess.run(["/bin/sh", str(rsh)], capture_output=True, text=True)
         self.assertNotEqual(res.returncode, 0)
         self.assertTrue(src.exists())
 
@@ -1639,7 +1641,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         c.close()
         bundle = staging / "t3-session-cleaner-leftover"
         bundle.mkdir()
-        (bundle / "restore.sh").write_text("#!/usr/bin/env bash\n")
+        (bundle / "restore.sh").write_text("#!/bin/sh\n")
         other = staging / "unknown.dat"
         other.write_bytes(b"data")
         _, reps2 = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
@@ -2167,7 +2169,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         try:
             self.assertEqual(holder2.stdout.readline().strip(), "READY")
-            r_rbusy = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+            r_rbusy = subprocess.run(["/bin/sh", str(restore_sh)], env=self.env, capture_output=True, text=True)
             self.assertNotEqual(r_rbusy.returncode, 0)
             self.assertIn("may still be running", r_rbusy.stderr)
         finally:
@@ -2177,7 +2179,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             holder2.stderr.close()
 
         # (5) Normal restore merges missing entries into .pb and .db while preserving u_new; repeat is idempotent.
-        r_rest1 = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        r_rest1 = subprocess.run(["/bin/sh", str(restore_sh)], env=self.env, capture_output=True, text=True)
         self.assertEqual(r_rest1.returncode, 0, r_rest1.stdout + r_rest1.stderr)
         self.assertIn("Restored 2 missing jetbox_summaries_proto.pb entry(ies).", r_rest1.stdout)
         self.assertIn("Restored 2 missing row(s).", r_rest1.stdout)
@@ -2191,7 +2193,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         conn.close()
 
         after_first = jpb.read_bytes()
-        r_rest2 = subprocess.run(["/bin/bash", str(restore_sh)], env=self.env, capture_output=True, text=True)
+        r_rest2 = subprocess.run(["/bin/sh", str(restore_sh)], env=self.env, capture_output=True, text=True)
         self.assertEqual(r_rest2.returncode, 0, r_rest2.stdout + r_rest2.stderr)
         self.assertIn("Restored 0 missing jetbox_summaries_proto.pb entry(ies).", r_rest2.stdout)
         self.assertIn("Restored 0 missing row(s).", r_rest2.stdout)
@@ -2556,7 +2558,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 trash_root = xdg_data / "Trash"
                 for d in (trash_root, trash_root / "files", trash_root / "info"):
                     self.assertEqual(d.lstat().st_mode & 0o777, 0o700, f"expected 0700 for {d}")
-                r_rest0 = subprocess.run(["bash", str(trash_root / "files" / bname0 / "restore.sh")], capture_output=True, text=True)
+                r_rest0 = subprocess.run(["/bin/sh", str(trash_root / "files" / bname0 / "restore.sh")], capture_output=True, text=True)
                 self.assertEqual(r_rest0.returncode, 0, r_rest0.stdout + r_rest0.stderr)
 
                 # Pre-occupy base name in info/ and -1 in files/ to exercise collision loop.
@@ -2577,7 +2579,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 self.assertIn("\nDeletionDate=", info_txt)
                 self.assertFalse((trash_root / "info" / f"{base_name}-1.trashinfo").exists())
 
-                r_rest = subprocess.run(["bash", str(trashed / "restore.sh")], capture_output=True, text=True)
+                r_rest = subprocess.run(["/bin/sh", str(trashed / "restore.sh")], capture_output=True, text=True)
                 self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
                 self.assertTrue((acp / "conversations" / f"{chosen[0].uuid}.db").exists())
         finally:
@@ -2698,7 +2700,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             bname2 = mod.trash_profile_bundle(acp, chosen2, mod.Translator("en"), ts="2026-12-10_120004", multi_profile=False)
             self.assertTrue(gio_called.exists())
             self.assertTrue((gio_dst / bname2 / "restore.sh").is_file())
-            r_rest2 = subprocess.run(["bash", str(gio_dst / bname2 / "restore.sh")], capture_output=True, text=True)
+            r_rest2 = subprocess.run(["/bin/sh", str(gio_dst / bname2 / "restore.sh")], capture_output=True, text=True)
             self.assertEqual(r_rest2.returncode, 0, r_rest2.stdout + r_rest2.stderr)
 
         # (4) Cross-filesystem without gio -> fail closed before moving originals with both remedies (zh & en).
@@ -2769,7 +2771,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         # (1) Unavailable /proc refuses restore.
         r_noproc = subprocess.run(
-            ["bash", str(restore_sh)],
+            ["/bin/sh", str(restore_sh)],
             env={**self.env, "T3_CLEAN_PROC_ROOT": str(self.root / "missing_proc_r")},
             capture_output=True, text=True,
         )
@@ -2781,7 +2783,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         (fake_proc / holder_pid / "fd").mkdir(parents=True)
         (fake_proc / holder_pid / "fd" / "3").symlink_to((t / "userdata" / "statev2.sqlite").resolve())
         r_busy = subprocess.run(
-            ["bash", str(restore_sh)],
+            ["/bin/sh", str(restore_sh)],
             env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
             capture_output=True, text=True,
         )
@@ -2791,7 +2793,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         # (3) Free fake /proc restores both SQLite row and jetbox .pb entry, idempotently.
         shutil.rmtree(fake_proc / holder_pid)
         r_ok = subprocess.run(
-            ["bash", str(restore_sh)],
+            ["/bin/sh", str(restore_sh)],
             env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
             capture_output=True, text=True,
         )
@@ -2806,7 +2808,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(pb_keys, {u_active, u_orphan})
 
         r_idem = subprocess.run(
-            ["bash", str(restore_sh)],
+            ["/bin/sh", str(restore_sh)],
             env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
             capture_output=True, text=True,
         )
@@ -2904,7 +2906,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         holder2 = self._spawn_owner_lock_holder(owner_db)
         try:
             r_locked = subprocess.run(
-                ["bash", str(restore_linux)],
+                ["/bin/sh", str(restore_linux)],
                 env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
                 capture_output=True, text=True,
             )
@@ -2914,7 +2916,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self._stop_holder(holder2)
 
         r_ok = subprocess.run(
-            ["bash", str(restore_linux)],
+            ["/bin/sh", str(restore_linux)],
             env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
             capture_output=True, text=True,
         )
@@ -2946,7 +2948,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         # Removing or symlinking server-owner.sqlite blocks probe and generated Linux restore.sh.
         owner_db.unlink()
         r_missing = subprocess.run(
-            ["bash", str(restore_linux)],
+            ["/bin/sh", str(restore_linux)],
             env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
             capture_output=True, text=True,
         )
@@ -2960,7 +2962,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertFalse(busy_sym)
         self.assertIn("symlink", err_sym or "")
         r_sym = subprocess.run(
-            ["bash", str(restore_linux)],
+            ["/bin/sh", str(restore_linux)],
             env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
             capture_output=True, text=True,
         )
@@ -3044,7 +3046,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
             # (1) Corrupt active .pb -> restore fails before touching SQLite.
             jpb.write_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff")
-            r_bad_dst = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+            r_bad_dst = subprocess.run(["/bin/sh", str(restore_sh)], env=run_env, capture_output=True, text=True)
             self.assertNotEqual(r_bad_dst.returncode, 0)
             conn = sqlite3.connect(sdb)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
@@ -3053,7 +3055,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             # (2) Restore active .pb, corrupt backup .pb -> restore still fails before touching SQLite.
             jpb.write_bytes(good_active_pb)
             bak_jpb.write_bytes(b"\x99\x01")
-            r_bad_bak = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+            r_bad_bak = subprocess.run(["/bin/sh", str(restore_sh)], env=run_env, capture_output=True, text=True)
             self.assertNotEqual(r_bad_bak.returncode, 0)
             conn = sqlite3.connect(sdb)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
@@ -3061,7 +3063,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
             # (3) Repairing both .pb files allows restore to succeed cleanly.
             bak_jpb.write_bytes(good_backup_pb)
-            r_good = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+            r_good = subprocess.run(["/bin/sh", str(restore_sh)], env=run_env, capture_output=True, text=True)
             self.assertEqual(r_good.returncode, 0, r_good.stdout + r_good.stderr)
             conn = sqlite3.connect(sdb)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
@@ -3817,7 +3819,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         conn.commit()
         conn.close()
-        r_ok = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+        r_ok = subprocess.run(["/bin/sh", str(restore_sh)], env=run_env, capture_output=True, text=True)
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
         conn = sqlite3.connect(sdb)
         row = conn.execute(
@@ -3841,7 +3843,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             jpb.write_bytes(bad_bytes)
             with self.assertRaises(mod.ContractError, msg=f"main parser accepted bad corpus #{idx}"):
                 mod._parse_jetbox_summaries_pb_bytes(jpb.read_bytes())
-            r_bad = subprocess.run(["bash", str(restore_sh)], env=run_env, capture_output=True, text=True)
+            r_bad = subprocess.run(["/bin/sh", str(restore_sh)], env=run_env, capture_output=True, text=True)
             self.assertNotEqual(r_bad.returncode, 0, f"restore.sh accepted bad corpus #{idx}")
         jpb.write_bytes(good_pb)
 
@@ -4277,7 +4279,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         staging_bundles = list((acp_r.parent / ".t3-clean-staging").glob("t3-session-cleaner-*"))
         self.assertEqual(len(staging_bundles), 1)
         self.assertTrue((staging_bundles[0] / "restore.sh").is_file())
-        r_rest = subprocess.run(["bash", str(staging_bundles[0] / "restore.sh")], capture_output=True, text=True)
+        r_rest = subprocess.run(["/bin/sh", str(staging_bundles[0] / "restore.sh")], capture_output=True, text=True)
         self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
         self.assertTrue(r_f1.exists() and r_f1.read_bytes() == r_f1_bytes)
 
@@ -4752,6 +4754,398 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("Owner mismatch", home_frame)
         self.assertTrue(target_db.exists())
         self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
+
+    def _make_mock_ssh(self, name: str = "mock_ssh", *, mode: str = "exec", fixed_rc: int = 0) -> Tuple[Path, Path]:
+        """Create an isolated mock ssh executable that records argv and optionally executes the remote command."""
+        log_file = self.root / f"{name}.argv.json"
+        bin_dir = self.root / "ssh_stubs"
+        bin_dir.mkdir(exist_ok=True)
+        stub = bin_dir / name
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            f"log_path = {str(log_file)!r}\n"
+            "with open(log_path, 'w', encoding='utf-8') as f:\n"
+            "    json.dump({'argv': sys.argv[1:], 'stdin_tty': sys.stdin.isatty(), 'stdout_tty': sys.stdout.isatty()}, f)\n"
+            f"mode = {mode!r}\n"
+            "if mode == 'fixed':\n"
+            f"    sys.exit({fixed_rc})\n"
+            "if '--' not in sys.argv[1:]:\n"
+            "    sys.stderr.write('missing -- separator\\n')\n"
+            "    sys.exit(255)\n"
+            "idx = sys.argv[1:].index('--')\n"
+            "remote_cmd = sys.argv[1:][idx + 2]\n"
+            "if mode == 'exec_no_pty':\n"
+            "    res = subprocess.run(['/bin/sh', '-c', remote_cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+            "    sys.stdout.buffer.write(res.stdout)\n"
+            "    sys.stderr.buffer.write(res.stderr)\n"
+            "    sys.exit(res.returncode)\n"
+            "res = subprocess.run(['/bin/sh', '-c', remote_cmd])\n"
+            "sys.exit(res.returncode)\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        return stub, log_file
+
+    def test_ssh_target_and_remote_python_validation(self):
+        # Valid aliases, IPv4, IPv6, user@host, and ssh:// URIs.
+        valid_targets = (
+            "gpu-box",
+            "my_host-1.example.com",
+            "192.168.1.10",
+            "::1",
+            "alice@gpu-box",
+            "alice_1@192.168.1.10",
+            "alice@::1",
+            "alice@2001:db8::1",
+            "ssh://alice@gpu-box",
+            "ssh://alice@gpu-box:2222",
+            "ssh://alice@[::1]:2222",
+            "ssh://alice@[2001:db8::1]",
+            "ssh://gpu-box:22",
+            "ssh://[::1]:65535",
+        )
+        for target in valid_targets:
+            self.assertEqual(mod._validate_ssh_target(target), target)
+
+        invalid_targets = (
+            "",
+            "-oProxyCommand=id",
+            "-box",
+            "user@-host",
+            "-user@host",
+            "host;id",
+            "host$(id)",
+            "host`id`",
+            "host name",
+            "host\nid",
+            "host%20name",
+            "%h",
+            "a@b@c",
+            "user@host:22",
+            "http://user@host",
+            "SSH://user@host",
+            "ssh://",
+            "ssh://user:pass@host",
+            "ssh://user@host/path",
+            "ssh://user@host?k=v",
+            "ssh://user@host#frag",
+            "ssh://user@host%20x",
+            "ssh://user@[::1%25en0]",
+            "ssh://user@::1",
+            "ssh://user@host:0",
+            "ssh://user@host:65536",
+            "ssh://user@host:22abc",
+            "ssh://user@[not-ipv6]:22",
+            "ssh://user@host]",
+        )
+        for bad in invalid_targets:
+            with self.assertRaises(ValueError, msg=f"expected invalid ssh target: {bad!r}"):
+                mod._validate_ssh_target(bad)
+
+        for good_py in ("python3", "/usr/bin/python3", "/opt/py-3.12/bin/python3.12", "./python+3"):
+            self.assertEqual(mod._validate_remote_python(good_py), good_py)
+
+        for bad_py in ("", "-c", "/opt/my python/python3", "python3'x", 'python3"x', "$PYTHON", "python3;id", "py\n3"):
+            with self.assertRaises(ValueError, msg=f"expected invalid remote-python: {bad_py!r}"):
+                mod._validate_remote_python(bad_py)
+
+    def test_ssh_argv_stripping_abbreviations_and_env_forwarding(self):
+        t = self.root / "t_argv"
+        make_fixture(t, del_sizes=(1024,))
+
+        # Mutual exclusion: --ssh with --update, and --remote-python without --ssh.
+        for bad_cli, expected in (
+            (["--ssh", "gpu-box", "--update"], "--ssh cannot be combined with --update"),
+            (["--remote-python", "/usr/bin/python3", "-n"], "--remote-python can only be used with --ssh"),
+            (["--ss", "gpu-box", "-n"], "write --ssh and --remote-python in full"),
+            (["--ss=gpu-box", "-n"], "write --ssh and --remote-python in full"),
+            (["--ss", "other", "--ssh", "gpu-box", "-n"], "write --ssh and --remote-python in full"),
+            (["--ss=gpu-box", "--ssh=gpu-box", "-n"], "write --ssh and --remote-python in full"),
+            (["--ssh", "gpu-box", "--remote-py", "/usr/bin/python3", "-n"], "write --ssh and --remote-python in full"),
+            (["--ssh", "bad;host", "-n"], "Invalid --ssh target"),
+            (["--ssh", "gpu-box", "--remote-python", "bad py", "-n"], "Invalid --remote-python path"),
+        ):
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                mod.main(bad_cli)
+            self.assertEqual(cm.exception.code, 2, f"{bad_cli}: {err.getvalue()}")
+            self.assertIn(expected, err.getvalue(), f"{bad_cli}: {err.getvalue()}")
+
+        # Special-character --t3-home (including '~', spaces, single quotes, '$') forwards untouched without local expanduser.
+        parser = mod.build_arg_parser()
+        special_home = "~/dir with 'quotes' and $HOME"
+        with mock.patch.dict(os.environ, {"LANG": "zh_CN.UTF-8"}, clear=False):
+            os.environ.pop("NO_COLOR", None)
+            os.environ["TERM"] = "xterm-256color"
+            target, py, fwd = mod._strip_ssh_argv(
+                ["--ssh", "gpu-box", "--remote-python", "/opt/bin/python3", "--t3-home", special_home, "-n", "--min-age", "12"],
+                parser,
+            )
+        self.assertEqual(target, "gpu-box")
+        self.assertEqual(py, "/opt/bin/python3")
+        self.assertEqual(fwd, ["--t3-home", special_home, "-n", "--min-age", "12", "--lang", "zh"])
+
+        # NO_COLOR empty string, NO_COLOR=1, and TERM=dumb append --no-color once; explicit --lang is preserved.
+        for env_extra in ({"NO_COLOR": ""}, {"NO_COLOR": "1"}, {"TERM": "dumb"}):
+            with mock.patch.dict(os.environ, env_extra, clear=False):
+                _, _, fwd_nc = mod._strip_ssh_argv(["--ssh", "gpu-box", "--lang", "en", "-n"], parser)
+                self.assertIn("--no-color", fwd_nc, f"env={env_extra}")
+                self.assertEqual(fwd_nc.count("--lang"), 1)
+                _, _, fwd_dup = mod._strip_ssh_argv(["--ssh", "gpu-box", "--no-color", "--lang", "en", "-n"], parser)
+                self.assertEqual(fwd_dup.count("--no-color"), 1)
+
+        # Pure local invocations keep argparse long-option abbreviations intact.
+        out_local = io.StringIO()
+        with redirect_stdout(out_local):
+            rc_local = mod.main(["--t3-home", str(t), "--dry", "--no-col", "--lang", "en"])
+        self.assertEqual(rc_local, 0)
+        self.assertIn("Dry-run · Read-only", out_local.getvalue())
+
+        # Inside a remote SSH context, nested --ssh / --remote-python / --update are refused fail-closed (exit 2).
+        with mock.patch.object(mod, "_REMOTE_SSH_ACTIVE", True), mock.patch.object(mod, "_REMOTE_SSH_TARGET", "gpu-box"):
+            for nested_argv in (
+                ["--ssh", "other-box", "-n"],
+                ["--remote-python", "/usr/bin/python3", "-n"],
+                ["--update"],
+            ):
+                err_n = io.StringIO()
+                with redirect_stderr(err_n):
+                    rc_n = mod.main(nested_argv)
+                self.assertEqual(rc_n, 2, f"{nested_argv}: {err_n.getvalue()}")
+
+    def test_ssh_transport_delivery_size_limit_tty_and_asymmetric_redirection(self):
+        t = self.root / "t_ssh_run"
+        acps, del_ids = make_fixture(t, del_sizes=(2048,))
+        target_db = acps[0] / "conversations" / f"{del_ids[0]}.db"
+
+        # (1) Normal non-TTY delivery uses -T -o BatchMode=yes, outputs [SSH: target · host], and has no ANSI colors.
+        ssh_exec, log_exec = self._make_mock_ssh("ssh_exec", mode="exec")
+        run_env = {**self.env, "T3_CLEAN_SSH_BIN": str(ssh_exec)}
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "-n", "--lang", "en"],
+            env=run_env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("[SSH: gpu-box · ", res.stdout)
+        self.assertNotIn("\x1b[", res.stdout)
+        rec = json.loads(log_exec.read_text(encoding="utf-8"))
+        self.assertEqual(rec["argv"][:5], ["-T", "-o", "BatchMode=yes", "--", "gpu-box"])
+
+        # (2) Dual TTY (-n) passes -t, keeps ANSI colors, and TUI language toggle writes zero remote config.json.
+        remote_cfg = self.root / "remote_cfg_zero"
+        pty_env = {**run_env, "XDG_CONFIG_HOME": str(remote_cfg), "TERM": "xterm-256color"}
+        pty_env.pop("NO_COLOR", None)
+        rc_n_pty, caps_n = run_pty(
+            [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "-n", "--lang", "en"],
+            env=pty_env, cols=96, rows=24, steps=[],
+        )
+        self.assertEqual(rc_n_pty, 0)
+        joined_n = "".join(caps_n)
+        self.assertIn("\x1b[", joined_n)
+        self.assertIn("[SSH: gpu-box · ", strip_ansi(joined_n))
+        rec_pty = json.loads(log_exec.read_text(encoding="utf-8"))
+        self.assertEqual(rec_pty["argv"][:3], ["-t", "--", "gpu-box"])
+
+        rc_tui, caps_tui = run_pty(
+            [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "--lang", "en", "-i"],
+            env=pty_env, cols=96, rows=24,
+            steps=[(b"l", "Antigravity 残留清理"), (b"q", None)],
+        )
+        self.assertEqual(rc_tui, 0, "".join(strip_ansi(c) for c in caps_tui))
+        self.assertIn("[SSH: gpu-box · ", strip_ansi(caps_tui[0]))
+        self.assertFalse((remote_cfg / "t3-session-cleaner" / "config.json").exists())
+
+        # (3) Asymmetric redirections (TTY stdin + pipe stdout, and pipe stdin + TTY stdout) both pass -T -o BatchMode=yes.
+        ssh_fix, log_fix = self._make_mock_ssh("ssh_fix80", mode="fixed", fixed_rc=80)
+        with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_fix)}):
+            for stdin_tty, stdout_tty in ((True, False), (False, True)):
+                with mock.patch.object(sys.stdin, "isatty", return_value=stdin_tty), mock.patch.object(
+                    sys.stdout, "isatty", return_value=stdout_tty
+                ):
+                    rc_asym = mod.run_remote_ssh(
+                        "gpu-box", sys.executable, ["--t3-home", str(t), "-n", "--lang", "en"],
+                        mod.Style(False), mod.Translator("en"),
+                    )
+                self.assertEqual(rc_asym, 0)
+                rec_a = json.loads(log_fix.read_text(encoding="utf-8"))
+                self.assertEqual(rec_a["argv"][:5], ["-T", "-o", "BatchMode=yes", "--", "gpu-box"])
+
+        # (4) expect_pty=True when remote lacks a PTY aborts with 85 before any scan/write -> local returns 1, data untouched.
+        ssh_nopty, _ = self._make_mock_ssh("ssh_nopty", mode="exec_no_pty")
+        nopty_env = {**self.env, "T3_CLEAN_SSH_BIN": str(ssh_nopty)}
+        rc_nopty, caps_nopty = run_pty(
+            [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "--apply", "-y", "--lang", "en"],
+            env=nopty_env, cols=96, rows=24, steps=[],
+        )
+        self.assertEqual(rc_nopty, 1)
+        self.assertIn("refused PTY", strip_ansi("".join(caps_nopty)))
+        self.assertTrue(target_db.exists())
+
+        # (5) Command exceeding 100 KiB fails closed with exit 2 without launching ssh.
+        huge_source = "".join(f"x_{i} = {i * 7919}\n" for i in range(25000))
+        with self.assertRaises(mod.ContractError):
+            mod._build_remote_ssh_command("gpu-box", "python3", ["-n"], expect_pty=False, script_source=huge_source)
+        ssh_unused, log_unused = self._make_mock_ssh("ssh_unused", mode="fixed", fixed_rc=80)
+        err_big = io.StringIO()
+        with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_unused)}), redirect_stderr(err_big):
+            rc_big = mod.run_remote_ssh(
+                "gpu-box", "python3", ["-n"], mod.Style(False), mod.Translator("en"), script_source=huge_source
+            )
+        self.assertEqual(rc_big, 2)
+        self.assertIn("exceeds safety limit", err_big.getvalue())
+        self.assertFalse(log_unused.exists())
+
+    def test_ssh_completion_codes_and_legacy_python_bootstrap(self):
+        cases = (
+            (80, 0, None),
+            (81, 1, None),
+            (82, 2, None),
+            (83, 130, None),
+            (84, 2, "older than 3.8"),
+            (85, 1, "refused pty"),
+            (127, 1, "may be unavailable"),
+            (255, 255, "unknown"),
+            (0, 1, "unknown"),
+            (42, 1, "unknown"),
+        )
+        for remote_rc, expected_rc, expected_err in cases:
+            stub, _ = self._make_mock_ssh(f"ssh_rc_{remote_rc}", mode="fixed", fixed_rc=remote_rc)
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(stub)}), redirect_stderr(err):
+                got_rc = mod.run_remote_ssh(
+                    "gpu-box", "python3", ["-n"], mod.Style(False), mod.Translator("en")
+                )
+            self.assertEqual(got_rc, expected_rc, f"remote_rc={remote_rc}: {err.getvalue()}")
+            if expected_err is None:
+                self.assertEqual(err.getvalue(), "")
+            else:
+                self.assertIn(expected_err, err.getvalue().lower(), f"remote_rc={remote_rc}: {err.getvalue()}")
+
+        # Execute the exact outer bootstrap under mocked Python 3.7 version_info and confirm exit 84.
+        cmd = mod._build_remote_ssh_command("gpu-box", "python3", ["-n"], expect_pty=False)
+        outer = cmd[len("python3 -c '") : -1]
+        legacy_probe = (
+            "import sys; sys.version_info = (3, 7, 9, 'final', 0); "
+            f"exec({outer!r}, {{'__name__': '__main__'}})"
+        )
+        res_old = subprocess.run([sys.executable, "-c", legacy_probe], capture_output=True, text=True, check=False)
+        self.assertEqual(res_old.returncode, 84, res_old.stderr)
+
+    def test_ssh_confirm_identity_two_deployments_and_posix_restore_fallback(self):
+        # (1) Two independent T3 deployments under the same account: CLI and TUI confirmation screens distinguish each root & remote identity.
+        dep_a = self.root / "deploy_alpha"
+        dep_b = self.root / "deploy_beta"
+        acps_a, ids_a = make_fixture(dep_a, del_sizes=(2048,))
+        acps_b, ids_b = make_fixture(dep_b, del_sizes=(4096,))
+        ssh_exec, _ = self._make_mock_ssh("ssh_dep", mode="exec")
+        run_env = {**self.env, "T3_CLEAN_SSH_BIN": str(ssh_exec)}
+        exp_user, exp_host = mod._remote_identity()
+        exp_id = f"{exp_user}@{exp_host}"
+
+        for dep, acp, uid in ((dep_a, acps_a[0], ids_a[0]), (dep_b, acps_b[0], ids_b[0])):
+            rc_cli, caps_cli = run_pty(
+                [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(dep), "--apply", "--lang", "en"],
+                env=run_env, cols=100, rows=26,
+                steps=[(b"n\r", "Cancelled")],
+            )
+            self.assertEqual(rc_cli, 0)
+            cli_txt = strip_ansi("".join(caps_cli))
+            self.assertIn(exp_id, cli_txt)
+            self.assertIn(str(dep.resolve()), cli_txt)
+            self.assertTrue((acp / "conversations" / f"{uid}.db").exists())
+
+            rc_tui, caps_tui = run_pty(
+                [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(dep), "--lang", "en", "-i"],
+                env=run_env, cols=100, rows=26,
+                steps=[(b"\r", "Confirm Cleanup"), (b"n", None), (b"q", None)],
+            )
+            self.assertEqual(rc_tui, 0)
+            confirm_txt = strip_ansi(caps_tui[1])
+            self.assertIn(exp_id, confirm_txt)
+            # Rejoin wrapped box body lines to verify full resolved root path is displayed without truncation.
+            joined_box = "".join(
+                line.strip().strip("│").strip()
+                for line in confirm_txt.splitlines()
+                if "│" in line
+            )
+            self.assertIn(str(dep.resolve()), joined_box)
+            self.assertBoxAligned(caps_tui[1], 100, "remote confirm box")
+            self.assertTrue((acp / "conversations" / f"{uid}.db").exists())
+
+        # (2) Both restore.sh scripts use POSIX #!/bin/sh + set -eu; summaries restore prefers custom sys.executable (with space & quote) and falls back to PATH python3.
+        t_res = self.root / "t_posix_restore"
+        u_orph = "44444444-4444-4444-4444-000000000001"
+        acps_r, del_r = make_fixture(t_res, del_sizes=(2048,), orphan_ids=(u_orph,))
+        acp_r = acps_r[0]
+        jpb = acp_r / mod.JETBOX_SUMMARIES_FILENAME
+        jpb.write_bytes(self._pb_summary_entry(u_orph, b"\x0a\x05hello"))
+
+        custom_py_dir = self.root / "py dir 'quoted'"
+        custom_py_dir.mkdir()
+        custom_py = custom_py_dir / "python3-custom"
+        marker = self.root / "custom_py_used.txt"
+        custom_py.write_text(
+            "#!/bin/sh\n"
+            f"echo used > {shlex.quote(str(marker))}\n"
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+            encoding="utf-8",
+        )
+        custom_py.chmod(0o755)
+
+        with mock.patch.object(sys, "executable", str(custom_py)):
+            out_a = io.StringIO()
+            with redirect_stdout(out_a):
+                rc_a = mod.main(["--t3-home", str(t_res), "--apply", "-y", "--prune-summaries", "--skip-lsof", "--no-color", "--lang", "en"])
+        self.assertEqual(rc_a, 0, out_a.getvalue())
+
+        session_bundles = sorted(p for p in self.trash_dir.iterdir() if p.name.startswith("t3-session-cleaner-") and "summaries-backup" not in p.name)
+        summary_backups = sorted(p for p in self.trash_dir.iterdir() if p.name.startswith("t3-session-cleaner-summaries-backup-"))
+        self.assertEqual(len(session_bundles), 1)
+        self.assertEqual(len(summary_backups), 1)
+
+        sess_rsh = session_bundles[0] / "restore.sh"
+        sum_rsh = summary_backups[0] / "restore.sh"
+        for rsh in (sess_rsh, sum_rsh):
+            txt = rsh.read_text(encoding="utf-8")
+            self.assertTrue(txt.startswith("#!/bin/sh\n"), f"{rsh.name} must start with #!/bin/sh")
+            self.assertIn("set -eu\n", txt)
+            self.assertNotIn("pipefail", txt)
+
+        def _sum_ids() -> set:
+            conn = sqlite3.connect(acp_r / "conversation_summaries.db")
+            try:
+                return {r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+            finally:
+                conn.close()
+
+        # First run uses the preferred custom Python with space & quote in path.
+        r1 = subprocess.run(["/bin/sh", str(sum_rsh)], env=self.env, capture_output=True, text=True, check=False)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertTrue(marker.exists(), "preferred Python was not invoked")
+        self.assertIn(u_orph, _sum_ids())
+        self.assertIn(b"hello", jpb.read_bytes())
+
+        # Remove the preferred Python and re-prune; restore.sh must fall back to PATH python3 and succeed.
+        custom_py.unlink()
+        marker.unlink()
+        conn = sqlite3.connect(acp_r / "conversation_summaries.db")
+        try:
+            conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (u_orph,))
+            conn.commit()
+        finally:
+            conn.close()
+        jpb.write_bytes(b"")
+        r2 = subprocess.run(["/bin/sh", str(sum_rsh)], env=self.env, capture_output=True, text=True, check=False)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse(marker.exists())
+        self.assertIn(u_orph, _sum_ids())
+        self.assertIn(b"hello", jpb.read_bytes())
+
+        # Session bundle restore works under /bin/sh too.
+        r3 = subprocess.run(["/bin/sh", str(sess_rsh)], env=self.env, capture_output=True, text=True, check=False)
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertTrue((acp_r / "conversations" / f"{del_r[0]}.db").exists())
 
     def test_summaries_backup_failure_preserves_original_error_and_ctrl_c_stops_next_profile(self):
         t = self.root / "t_bak_exc"
