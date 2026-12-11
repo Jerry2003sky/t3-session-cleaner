@@ -609,11 +609,14 @@ class UncertainTrashError(RuntimeError):
 class SummariesPruneError(RuntimeError):
     """Raised when DELETE fails on conversation_summaries.db after backup succeeded."""
 
-    def __init__(self, reason: str, backup_name: str, *, interrupted: bool = False) -> None:
+    def __init__(
+        self, reason: str, backup_name: str, *, interrupted: bool = False, fail_closed: bool = False
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.backup_name = backup_name
         self.interrupted = interrupted
+        self.fail_closed = fail_closed
 
 
 @dataclass
@@ -1458,25 +1461,38 @@ def inspect_owner_mismatch(state_db: Path, acp_dir: Path) -> Optional[str]:
     optional = (
         profile_dir / ".t3-clean-staging",
         *(acp_dir / d for d in MANAGED_SESSION_DIRS),
-        acp_dir / "conversation_summaries.db",
+        *(acp_dir / f"conversation_summaries{suf}" for suf in SQLITE_SIDECAR_SUFFIXES),
         acp_dir / JETBOX_SUMMARIES_FILENAME,
     )
-    for p in required:
-        try:
-            st = p.lstat()
-        except OSError as exc:
-            return f"cannot verify owner of {escape_display_path(str(p))}: {sanitize_display_text(str(exc))}"
-        if st.st_uid != euid:
-            return f"{escape_display_path(str(p))} is owned by UID {st.st_uid}, current euid is {euid}"
-    for p in optional:
+
+    def check_path(p: Path, *, allow_missing: bool) -> Optional[str]:
         try:
             st = p.lstat()
         except FileNotFoundError:
-            continue
+            if allow_missing:
+                return None
+            return f"cannot verify owner of {escape_display_path(str(p))}: not found"
         except OSError as exc:
             return f"cannot verify owner of {escape_display_path(str(p))}: {sanitize_display_text(str(exc))}"
         if st.st_uid != euid:
             return f"{escape_display_path(str(p))} is owned by UID {st.st_uid}, current euid is {euid}"
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                target_st = p.stat()
+            except OSError as exc:
+                return f"cannot verify target owner of {escape_display_path(str(p))}: {sanitize_display_text(str(exc))}"
+            if target_st.st_uid != euid:
+                return f"{escape_display_path(str(p))} target is owned by UID {target_st.st_uid}, current euid is {euid}"
+        return None
+
+    for p in required:
+        err = check_path(p, allow_missing=False)
+        if err is not None:
+            return err
+    for p in optional:
+        err = check_path(p, allow_missing=True)
+        if err is not None:
+            return err
     return None
 
 
@@ -1937,6 +1953,8 @@ def _linux_run_gio_trash(
     try:
         res = subprocess.run([gio_bin, "trash", "--", str(bundle_dir)], capture_output=True, text=True, check=False)
     except OSError as exc:
+        if trash_name_sink is not None:
+            trash_name_sink.clear()
         detail = sanitize_display_text(str(exc)) or "failed to start gio"
         raise RuntimeError(tr("trash_err_cross_gio_failed", detail=detail)) from exc
     if res.returncode == 0 and not bundle_dir.exists():
@@ -1998,6 +2016,8 @@ def send_bundle_to_trash(
         try:
             res = subprocess.run([str(trash_bin), "--stopOnError", str(bundle_dir)], capture_output=True, text=True, check=False)
         except OSError as exc:
+            if trash_name_sink is not None:
+                trash_name_sink.clear()
             raise RuntimeError(f"{label} failed: {sanitize_display_text(str(exc)) or 'failed to start trash'}") from exc
         if res.returncode != 0:
             detail = sanitize_display_text(res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}")
@@ -2709,7 +2729,7 @@ def prune_summaries_db(
     owner_err_post = inspect_owner_mismatch(userdata_dir / "statev2.sqlite", acp_dir)
     if owner_err_post:
         raise SummariesPruneError(
-            t("prune_err_owner_mismatch", err=sanitize_display_text(owner_err_post)), backup_name
+            t("prune_err_owner_mismatch", err=sanitize_display_text(owner_err_post)), backup_name, fail_closed=True
         )
     owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
     if owner_busy:
@@ -4278,15 +4298,17 @@ def _run_cleanup(
                 add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
 
             if fresh_reports and not interrupted:
+                owner_err_rep = next((r for r in fresh_reports if r.owner_mismatch_error), None)
+                if owner_err_rep is not None:
+                    add_err(
+                        tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err_rep.owner_mismatch_error or "")),
+                        code=2,
+                        prefix=st.bold_red("ERROR (fail-closed): "),
+                    )
+                    fresh_reports = []
+            if fresh_reports and not interrupted:
                 multi_profile = len(fresh_reports) > 1
                 for rep in fresh_reports:
-                    if rep.owner_mismatch_error:
-                        add_err(
-                            tr("err_owner_mismatch_apply", err=sanitize_display_text(rep.owner_mismatch_error)),
-                            code=2,
-                            prefix=st.bold_red("ERROR (fail-closed): "),
-                        )
-                        continue
                     if not rep.summaries_db_exists:
                         continue
                     cleaned_here = cleaned_uuids_by_acp.get(rep.acp_dir, set())
@@ -4336,18 +4358,20 @@ def _run_cleanup(
                         except ContractError as exc:
                             add_warn(str(exc), full_yellow=True)
                         except SummariesPruneError as exc:
-                            code = 130 if exc.interrupted else 1
+                            code = 130 if exc.interrupted else (2 if exc.fail_closed else 1)
                             add_err(f"conversation_summaries.db: {exc.reason}", code=code)
                             if exc.backup_name:
                                 clean_bak = escape_display_path(exc.backup_name)
                                 bak_styled = f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}"
-                                if exc.interrupted:
+                                if exc.interrupted or exc.fail_closed:
                                     out.stderr_lines.append(bak_styled)
                                 else:
                                     out.stdout_lines.append(bak_styled)
                                 out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
                             if exc.interrupted:
                                 interrupted = True
+                                break
+                            if exc.fail_closed:
                                 break
                         except KeyboardInterrupt:
                             add_err(tr("err_interrupted"), code=130)

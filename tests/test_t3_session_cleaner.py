@@ -4609,9 +4609,13 @@ class TestT3SessionCleaner(unittest.TestCase):
         with mock.patch("os.geteuid", return_value=0), mock.patch.object(Path, "lstat", root_owned_lstat):
             self.assertIsNone(mod.inspect_owner_mismatch(state_db, acp))
 
-        # (3) Mixed ownership catches mismatches on EVERY managed write target including acp_dir.parent and .t3-clean-staging.
+        # (3) Mixed ownership catches mismatches on EVERY managed write target including acp_dir.parent, .t3-clean-staging, and SQLite sidecars.
         staging_dir = acp.parent / ".t3-clean-staging"
         staging_dir.mkdir()
+        sdb_wal = acp / "conversation_summaries.db-wal"
+        created_wal = not sdb_wal.exists()
+        if created_wal:
+            sdb_wal.write_bytes(b"")
         try:
             checked_paths = (
                 state_db,
@@ -4620,6 +4624,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 acp,
                 acp / "conversations",
                 acp / "conversation_summaries.db",
+                sdb_wal,
                 jpb,
             )
             for bad_path in checked_paths:
@@ -4634,7 +4639,30 @@ class TestT3SessionCleaner(unittest.TestCase):
                     err_mix = mod.inspect_owner_mismatch(state_db, acp)
                 self.assertIsNotNone(err_mix, f"expected mismatch for {bad_path}")
                 self.assertIn(str(real_uid + 777), err_mix)
+
+            # Symlink owned by current euid pointing to a target owned by another UID is also rejected.
+            sym_target = self.root / "other_user_target.db"
+            sym_target.write_bytes(b"")
+            orig_state_bytes = state_db.read_bytes()
+            state_db.unlink()
+            state_db.symlink_to(sym_target)
+            real_stat = Path.stat
+            try:
+                def sym_target_other_stat(path_self, *a, **kw):
+                    st = real_stat(path_self, *a, **kw)
+                    uid = (real_uid + 888) if path_self == state_db else real_uid
+                    return mock.Mock(st_mode=st.st_mode, st_uid=uid, st_dev=st.st_dev, st_ino=st.st_ino)
+
+                with mock.patch.object(Path, "stat", sym_target_other_stat):
+                    err_sym_t = mod.inspect_owner_mismatch(state_db, acp)
+                self.assertIsNotNone(err_sym_t)
+                self.assertIn(str(real_uid + 888), err_sym_t)
+            finally:
+                state_db.unlink()
+                state_db.write_bytes(orig_state_bytes)
         finally:
+            if created_wal:
+                sdb_wal.unlink(missing_ok=True)
             staging_dir.rmdir()
 
         # (4) Preview passes, then ownership changes before execution -> reverify, index rescan, and post-backup prune all refuse.
@@ -4654,7 +4682,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(out_idx_rev.exit_code, 2)
             self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
 
-        # Ownership flip during backup_summaries_to_trash raises SummariesPruneError preserving backup name and original DB.
+        # Ownership flip during backup_summaries_to_trash raises fail-closed SummariesPruneError (exit 2) preserving backup name and original DB.
         euid_state = {"val": real_uid}
         real_backup = mod.backup_summaries_to_trash
 
@@ -4666,10 +4694,13 @@ class TestT3SessionCleaner(unittest.TestCase):
         with mock.patch("os.geteuid", side_effect=lambda: euid_state["val"]), mock.patch.object(
             mod, "backup_summaries_to_trash", side_effect=backup_then_flip_owner
         ), mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(self.trash_stub)}):
-            with self.assertRaises(mod.SummariesPruneError) as ctx_flip:
-                mod.prune_summaries_db(acp, [u_orph], skip_lsof=True, tr=mod.Translator("en"))
-        self.assertIn("ownership changed", ctx_flip.exception.reason.lower())
-        self.assertTrue(ctx_flip.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
+            out_flip = mod._run_cleanup(
+                t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out_flip.exit_code, 2)
+        err_flip = "\n".join(out_flip.stderr_lines)
+        self.assertIn("ownership changed", err_flip.lower())
+        self.assertIn("t3-session-cleaner-summaries-backup-", err_flip)
         self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
         self.assertEqual(jpb.read_bytes(), jpb_orig)
 
