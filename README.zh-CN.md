@@ -73,6 +73,23 @@ t3-session-cleaner --lang zh -n                              # 单次指定显�
 
 非交互终端下执行 `--apply` 需显式加 `-y` 跳过确认提示。完整参数可运行 `t3-session-cleaner --help` 查看。
 
+### 远程 SSH 清理
+
+无需在远端服务器安装任何文件，直接从本机通过 SSH 清理无头 Linux / macOS 服务器上的 T3 Code 会话：
+
+```bash
+t3-session-cleaner --ssh gpu-box                                 # ~/.ssh/config 别名（TTY 下直接打开 TUI）
+t3-session-cleaner --ssh user@192.168.1.10 -n                    # 远端只读预览（TTY 下保留颜色与列宽）
+t3-session-cleaner --ssh ssh://user@192.168.1.10:2222 --apply    # 通过 URI 指定端口
+t3-session-cleaner --ssh gpu-box --t3-home '~/custom-t3' -n      # 远端 '~' 请加单引号，避免被本机提前展开
+t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
+```
+
+- **单连接、远端零文件残留** — 将脚本压缩内嵌进单次 `ssh` exec 并在远端内存中执行，完全调用本机系统 `ssh`、尊重 `~/.ssh/config` 与 `known_hosts`（用户自有 SSH 配置视为受信前提，绝不关闭主机指纹校验）。远端磁盘零投递临时文件，也不写入远端 `~/.config/t3-session-cleaner`。
+- **服务部署请核对目录** — 非登录 SSH 会话可能继承不到系统服务（如 `t3 service install`）设置的 `T3CODE_HOME`，请从服务配置核对后通过 `--t3-home` 显式指定；远程 TUI/CLI 确认页均会实时显示远端 `user@hostname` 与解析后的根目录。
+- **双 TTY 镜像与状态语义** — 仅当本机 `stdin` 和 `stdout` 同为 TTY 时申请远端 PTY（`-t`），否则传 `-T -o BatchMode=yes`（因此「终端 `stdin` + 重定向 `stdout`」会保守拒绝交互确认，「管道 `stdin` + 终端 `stdout`」会保守关闭颜色）。若断网、非 PTY 中断或未收到清理器专用完成码（含 `ForceCommand` 返回 `0`），本机一律非零退出并提示「远端结果未知」，请先用 `-n` 核对而不要直接重试。
+- **适用范围与可见性** — 须 SSH 登录到与 T3/agy 相同的系统账号和 PID namespace；不支持 Dropbear 等严格限制 exec 命令长度的服务端（本地安全上限 100 KiB），也不支持 `ForceCommand` / `RemoteCommand` 冲突等禁止执行传入命令的目标。经 base64 编码的引导命令（含本开源脚本与透传参数/路径）在远端 `ps` 与命令审计日志可见，「无残留」口径严格指远端磁盘零投递临时文件与零配置写入。
+
 ## 安全机制与还原
 
 - **最小管理范围** — 仅检查和管理 T3 Antigravity 目录下的 `conversations/`、`brain/`、`annotations/` 及（T3 退出时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录。
@@ -87,13 +104,13 @@ t3-session-cleaner --lang zh -n                              # 单次指定显�
 从系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash/files/`）中移出 `t3-session-cleaner-YYYY-MM-DD_HHMMSS` 目录，运行：
 
 ```bash
-bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
+sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 ```
 
-`restore.sh` 会按会话 UUID 整组移回原路径，若目标侧存在冲突则整组跳过、绝不覆盖。
+`restore.sh` 为纯 POSIX `sh` 脚本，会按会话 UUID 整组移回原路径，若目标侧存在冲突则整组跳过、绝不覆盖。
 
 > [!TIP]
-> 还原会话文件不会自动恢复已从 `conversation_summaries.db` 移除的索引行。如果当时同时清理过索引，请先完全退出 T3 Code，再运行对应 `t3-session-cleaner-summaries-backup-*` 目录里的 `restore.sh`，它只会增量补回缺失行（及已备份的 `jetbox_summaries_proto.pb` 条目），不会丢失之后新增的记录。
+> 还原会话文件不会自动恢复已从 `conversation_summaries.db` 移除的索引行。如果当时同时清理过索引，请先完全退出 T3 Code，再运行 `sh ./t3-session-cleaner-summaries-backup-*/restore.sh`，它只会增量补回缺失行（及已备份的 `jetbox_summaries_proto.pb` 条目），不会丢失之后新增的记录。索引 `restore.sh` 会优先使用生成备份时的 Python 解释器（例如通过 `--remote-python` 指定的路径），若该路径已不可执行则自动回退到 `python3`。
 
 <details>
 <summary><strong>技术参考：5 条 Fail-Closed 安全不变量与索引清理规则</strong></summary>
@@ -129,6 +146,7 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 | `1` | 运行时错误 |
 | `2` | Fail-closed 安全/结构契约校验拦截 |
 | `130` | 用户中断（`Ctrl-C`） |
+| `255` | SSH 连接、认证或服务端命令限制失败（`--ssh`） |
 
 </details>
 

@@ -110,6 +110,44 @@ class TestRepoContracts(unittest.TestCase):
             self.script_text,
             "t3-session-cleaner must use Python's stdlib sqlite3 instead of hardcoding /usr/bin/sqlite3",
         )
+        self.assertNotIn(
+            "#!/usr/bin/env bash",
+            self.script_text,
+            "generated restore.sh scripts must use POSIX #!/bin/sh instead of bash",
+        )
+        self.assertNotIn(
+            "set -euo pipefail",
+            self.script_text,
+            "generated restore.sh scripts must use POSIX set -eu instead of pipefail",
+        )
+
+    def test_ssh_remote_payload_size_and_bootstrap_hygiene(self) -> None:
+        cmd = self.mod._build_remote_ssh_command(
+            "gpu-box", "python3", ["-n", "--lang", "en", "--t3-home", "/tmp/t3"], expect_pty=False
+        )
+        cmd_bytes = len(cmd.encode("utf-8")) + 1
+        self.assertLess(
+            cmd_bytes,
+            self.mod.SSH_REMOTE_CMD_MAX_BYTES,
+            f"remote SSH command ({cmd_bytes} B) exceeded hard limit ({self.mod.SSH_REMOTE_CMD_MAX_BYTES} B)",
+        )
+        # Keep >=10 KiB headroom below the 100 KiB hard cap so growth is caught early.
+        self.assertLess(
+            cmd_bytes,
+            92160,
+            f"remote SSH command ({cmd_bytes} B) leaves less than 10 KiB headroom below 100 KiB",
+        )
+        prefix = "python3 -c '"
+        self.assertTrue(cmd.startswith(prefix) and cmd.endswith("'"))
+        outer = cmd[len(prefix) : -1]
+        self.assertTrue(outer.isascii(), "outer SSH bootstrap must be pure ASCII")
+        for forbidden in ("'", "$", "!", "\\", "`", "\n", "\r"):
+            self.assertNotIn(forbidden, outer, f"outer SSH bootstrap must not contain {forbidden!r}")
+        tree = ast.parse(outer)
+        for node in ast.walk(tree):
+            self.assertNotIsInstance(node, ast.JoinedStr, "outer SSH bootstrap must not use f-strings (Python <3.6)")
+            if hasattr(ast, "NamedExpr"):
+                self.assertNotIsInstance(node, ast.NamedExpr, "outer SSH bootstrap must not use walrus operator (Python <3.8)")
 
     def test_messages_i18n_keys_and_placeholders_match(self) -> None:
         messages = self.mod.MESSAGES

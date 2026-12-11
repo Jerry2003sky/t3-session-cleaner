@@ -73,6 +73,23 @@ t3-session-cleaner --lang en -n                              # Override display 
 
 Add `-y` to skip the confirmation prompt in non-interactive CLI `--apply` runs. Run `t3-session-cleaner --help` for all options.
 
+### Remote Cleanup over SSH
+
+Clean a headless Linux or macOS server running T3 Code without installing anything on the remote host:
+
+```bash
+t3-session-cleaner --ssh gpu-box                                 # ~/.ssh/config alias (opens TUI in a TTY)
+t3-session-cleaner --ssh user@192.168.1.10 -n                    # Read-only preview (keeps colors & width in TTY)
+t3-session-cleaner --ssh ssh://user@192.168.1.10:2222 --apply    # Custom SSH port via URI
+t3-session-cleaner --ssh gpu-box --t3-home '~/custom-t3' -n      # Quote '~' so it expands on the remote host
+t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
+```
+
+- **Single-connection, zero remote footprint** — packs this script into one `ssh` exec call and runs the full engine in remote memory using your system `ssh`, `~/.ssh/config`, and `known_hosts` (your own SSH config is trusted; host-key verification is never disabled). Leaves no delivered temp files and never writes remote `~/.config/t3-session-cleaner`.
+- **Verify service paths** — non-login SSH shells may not inherit a service's `T3CODE_HOME` (e.g. `t3 service install`); check your service config and pass `--t3-home` explicitly. Remote TUI/CLI confirmation always displays the live remote `user@hostname` and resolved data root.
+- **TTY mirroring & exit status** — requests a remote PTY (`-t`) only when both local `stdin` and `stdout` are TTYs; otherwise passes `-T -o BatchMode=yes` (so a TTY `stdin` with redirected `stdout` conservatively declines interactive confirmation, and piped `stdin` with a TTY `stdout` disables color). If SSH disconnects or returns without a cleaner completion code (including `ForceCommand` exiting `0` or non-PTY `Ctrl-C`), the tool exits non-zero and reports an unknown remote outcome — re-check with `-n` instead of retrying blindly.
+- **Scope & visibility** — log in as the same OS account and PID namespace as T3/agy; servers with tight exec length limits (such as Dropbear; local guard is 100 KiB) or forced/conflicting commands (`ForceCommand` / `RemoteCommand`) are unsupported. The base64-encoded bootstrap command (containing this open-source script and forwarded CLI arguments) is visible in remote `ps` and command audit logs; "zero footprint" applies strictly to remote disk files and config.
+
 ## Safety & Restore
 
 - **Minimal scope** — only manages `conversations/`, `brain/`, `annotations/`, and (when T3 is closed) `conversation_summaries.db` + `jetbox_summaries_proto.pb` under T3's Antigravity profile. Directories such as `implicit/` are never touched.
@@ -87,13 +104,13 @@ Add `-y` to skip the confirmation prompt in non-interactive CLI `--apply` runs. 
 Move `t3-session-cleaner-YYYY-MM-DD_HHMMSS` out of Trash (macOS Trash or Linux `~/.local/share/Trash/files/`) and run:
 
 ```bash
-bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
+sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 ```
 
-`restore.sh` moves each session back to its exact original paths and skips an entire UUID group if any target conflicts.
+`restore.sh` is a POSIX `sh` script that moves each session back to its exact original paths and skips an entire UUID group if any target conflicts.
 
 > [!TIP]
-> File restoration does not re-insert removed `conversation_summaries.db` rows. If the index was also synced or pruned, quit T3 Code first and run `restore.sh` inside the matching `t3-session-cleaner-summaries-backup-*` folder to merge missing rows (and backed-up `jetbox_summaries_proto.pb` entries) back without losing newer ones.
+> File restoration does not re-insert removed `conversation_summaries.db` rows. If the index was also synced or pruned, quit T3 Code first and run `sh ./t3-session-cleaner-summaries-backup-*/restore.sh` to merge missing rows (and backed-up `jetbox_summaries_proto.pb` entries) back without losing newer ones. Index `restore.sh` prefers the Python interpreter that created the backup (such as one passed via `--remote-python`) and falls back to `python3` if that path is no longer executable.
 
 <details>
 <summary><strong>Reference: 5 Fail-Closed Safety Invariants &amp; Index Pruning Rules</strong></summary>
@@ -129,6 +146,7 @@ bash ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 | `1` | Runtime error |
 | `2` | Fail-closed safety / schema contract violation |
 | `130` | Interrupted (`Ctrl-C`) |
+| `255` | SSH transport / authentication / server command-limit failure (`--ssh`) |
 
 </details>
 
