@@ -2,7 +2,7 @@
 
 # T3 Session Cleaner
 
-**Safely preview, select, and clean orphaned local sessions left behind after deleting threads in T3 Code** *(macOS & Linux, currently focused on Antigravity)*.
+**Safely preview, select, and clean orphaned Antigravity sessions left behind after deleting threads in T3 Code — locally or over SSH** *(macOS & Linux)*.
 
 [![Release](https://img.shields.io/badge/release-v0.4.0-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
 [![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#quick-start)
@@ -85,10 +85,9 @@ t3-session-cleaner --ssh gpu-box --t3-home '~/custom-t3' -n      # Quote '~' so 
 t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ```
 
-- **Single-connection, zero remote footprint** — packs this script into one `ssh` exec call and runs the full engine in remote memory using the first executable `ssh` on `PATH` (falling back to `/usr/bin/ssh`; shell aliases/functions do not apply), respecting your `~/.ssh/config` and `known_hosts` (your own SSH config is trusted; host-key verification is never disabled). Leaves no delivered temp files and never writes remote `~/.config/t3-session-cleaner`.
-- **Verify service paths** — non-login SSH shells may not inherit a service's `T3CODE_HOME` (e.g. `t3 service install`); check your service config and pass `--t3-home` explicitly. Remote TUI/CLI confirmation always displays the live remote `user@hostname` and resolved data root.
-- **TTY mirroring & exit status** — requests a remote PTY (`-t`) only when both local `stdin` and `stdout` are TTYs; otherwise passes `-T` (and adds `-o BatchMode=yes` only when `stdin` is not a TTY, so redirecting `stdout` from a terminal still allows SSH auth/host-key prompts, while TTY `stdin` + redirected `stdout` conservatively declines interactive confirmation and piped `stdin` + TTY `stdout` disables color). Under non-PTY mode, interrupting locally may still let an already-started remote cleanup run to completion; whenever SSH disconnects or returns without a cleaner completion code (including `ForceCommand` exiting `0`), the tool exits non-zero and reports an unknown remote outcome — re-check with `-n` instead of retrying blindly.
-- **Scope & visibility** — log in as the same OS account and PID namespace as T3/agy; servers with tight exec length limits (such as Dropbear; local guard is 100 KiB) or forced/conflicting commands (`ForceCommand` / `RemoteCommand`) are unsupported. The base64-encoded bootstrap command (containing this open-source script and forwarded CLI arguments) is visible in remote `ps` and command audit logs; "zero footprint" applies strictly to remote disk files and config.
+- **Single-connection, zero remote footprint** — runs this script in remote memory over one `ssh` call (respecting `~/.ssh/config` and `known_hosts`), leaving no delivered files or remote config behind.
+- **Live remote confirmation** — always displays the live remote `user@hostname` and resolved data root before writing; pass `--t3-home` explicitly if a service uses a custom `T3CODE_HOME`.
+- **Conservative failure handling** — run as the same OS account and PID namespace as T3/agy; if SSH disconnects or exits without a cleaner completion code, the tool exits non-zero so you can re-check with `-n` instead of retrying blindly.
 
 ## Safety & Restore
 
@@ -126,6 +125,15 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
      - marked deleted or superseded in T3 (including recursively expanded subagents and `/swarm` workers of deleted or superseded threads);
      - an empty shell row (`step_count = 0` and empty `title`, e.g. `t3-antigravity-setup-*` probe entries);
      - a session successfully cleaned during the current run.
+
+</details>
+
+<details>
+<summary><strong>Reference: Remote SSH Transport Details</strong></summary>
+
+- **SSH binary &amp; command limits** — uses the first executable `ssh` on `PATH` (falling back to `/usr/bin/ssh`; shell aliases/functions do not apply) and never disables host-key verification. Servers with tight exec length limits (such as Dropbear; local cap is 100 KiB) or `ForceCommand` / `RemoteCommand` overrides are unsupported.
+- **TTY mirroring &amp; non-PTY interrupts** — allocates a remote PTY (`-t`) only when both local `stdin` and `stdout` are TTYs; otherwise passes `-T` (adding `-o BatchMode=yes` only when `stdin` is not a TTY, so redirecting `stdout` from a terminal still permits SSH auth/host-key prompts, while TTY `stdin` + redirected `stdout` declines interactive confirmation and piped `stdin` + TTY `stdout` disables color). Under non-PTY mode, interrupting locally may still let an already-started remote cleanup finish; `ForceCommand` exiting `0` without a cleaner completion code is treated as an unknown remote outcome.
+- **Process visibility** — the base64-encoded bootstrap command (containing this open-source script and forwarded CLI arguments) is visible in remote `ps` and command audit logs; "zero remote footprint" applies strictly to remote disk files and config.
 
 </details>
 
