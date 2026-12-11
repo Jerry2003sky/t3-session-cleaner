@@ -4399,6 +4399,26 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("unknown", err_u.lower())
         self.assertNotIn("t3-session-cleaner-", err_u)
 
+        # (4) Interrupt inside finally cleanup_empty_staging after Trash succeeded uses neutral notice instead of claiming rollback.
+        t_fin = self.root / "t_int_after_finally"
+        acps_f, del_f = make_fixture(t_fin, del_sizes=(1024,))
+        _, reps_f = mod.build_plan(t_fin, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_f = [s for s in reps_f[0].sessions if s.selected]
+        fin_trash_dir = self.root / "fin_trash_dir"
+        fin_trash_stub = make_stub_trash(self.root / "bin_fin", fin_trash_dir)
+        with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(fin_trash_stub)}), mock.patch.object(
+            mod, "cleanup_empty_staging", side_effect=KeyboardInterrupt()
+        ):
+            out_f = mod._run_cleanup(
+                t_fin, chosen_f, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out_f.exit_code, 130)
+        err_f = "\n".join(out_f.stderr_lines)
+        self.assertNotIn("rolled back cleanly", err_f)
+        self.assertIn("check original location, staging directory, or Trash", err_f)
+        self.assertEqual(len(list(fin_trash_dir.glob("t3-session-cleaner-*"))), 1)
+        self.assertFalse((acps_f[0] / "conversations" / f"{del_f[0]}.db").exists())
+
     def test_interrupt_summaries_commit_close_pb_window_and_tui_130_log_flush(self):
         # (1) Interrupt at conn.close() after commit AND during _write_bytes_atomic both report backup name on stderr, exit 130, and stop before profile 2.
         u_orph = "33333333-3333-3333-3333-000000000001"

@@ -251,6 +251,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "trash_uncertain_unknown": "Profile {p} 移入废纸篓异常，且文件已不在原位与暂存目录（废纸篓中的实际包名未知，请手动检查废纸篓）：{err}",
         "trash_profile_failed": "Profile {p} 移入废纸篓失败（该 Profile 已回滚）：{err}",
         "trash_profile_interrupted": "Profile {p} 清理已中断（该 Profile 已回滚至原位）。",
+        "trash_profile_interrupted_unknown": "Profile {p} 清理已中断，请检查原位、暂存目录或废纸篓。",
         "err_interrupted": "操作已中断 (Ctrl-C)",
         "pruned_rows": "已移除 conversation_summaries.db 中 {n} 条失效记录。",
         "pruned_rows_with_proto": "已移除 conversation_summaries.db 中 {n} 条失效记录（同步清理 jetbox_summaries_proto.pb 中 {p} 条缓存）。",
@@ -458,6 +459,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "trash_uncertain_unknown": "Profile {p} trash failed and file(s) are no longer at source or staging (final Trash bundle name unknown; inspect Trash manually): {err}",
         "trash_profile_failed": "Profile {p} trash failed (this profile rolled back): {err}",
         "trash_profile_interrupted": "Profile {p} cleanup interrupted (this profile rolled back cleanly).",
+        "trash_profile_interrupted_unknown": "Profile {p} cleanup interrupted; check original location, staging directory, or Trash.",
         "err_interrupted": "interrupted (Ctrl-C)",
         "pruned_rows": "Removed {n} stale entry(ies) from conversation_summaries.db.",
         "pruned_rows_with_proto": "Removed {n} stale entry(ies) from conversation_summaries.db (and {p} cached entry(ies) from jetbox_summaries_proto.pb).",
@@ -573,6 +575,10 @@ class ContractError(RuntimeError):
 
 class OwnerMismatchError(ContractError):
     """Raised when T3/Antigravity data ownership does not match the current effective UID."""
+
+
+class InterruptedRollback(KeyboardInterrupt):
+    """Raised when cleanup is interrupted and the profile is confirmed unchanged or rolled back cleanly."""
 
 
 class PartialRollbackError(RuntimeError):
@@ -2250,15 +2256,16 @@ def trash_profile_bundle(
         reason = str(exc) or (tr("err_interrupted") if interrupted else type(exc).__name__)
         if not moved_items:
             shutil.rmtree(bundle_dir, ignore_errors=True)
+            if interrupted:
+                raise InterruptedRollback() from exc
             raise
-
-        moved_by_uid: Dict[str, List[Tuple[Path, Path, Path]]] = {}
-        for uid, rel, src, dst in moved_items:
-            moved_by_uid.setdefault(uid, []).append((rel, src, dst))
 
         failed_rollback: List[Path] = []
         missing_paths: List[Path] = []
         try:
+            moved_by_uid: Dict[str, List[Tuple[Path, Path, Path]]] = {}
+            for uid, rel, src, dst in moved_items:
+                moved_by_uid.setdefault(uid, []).append((rel, src, dst))
             for uid, pairs in moved_by_uid.items():
                 # Detect files gone from both staging and original location (e.g. trash moved bundle then exited non-zero/interrupted).
                 for _rel, src, dst in pairs:
@@ -2310,6 +2317,8 @@ def trash_profile_bundle(
             # Preserve bundle_dir with manifest.json & restore.sh so originals are never lost.
             raise PartialRollbackError(reason, bundle_dir, failed_rollback, interrupted=interrupted) from exc
         shutil.rmtree(bundle_dir, ignore_errors=True)
+        if interrupted:
+            raise InterruptedRollback() from exc
         raise
     finally:
         cleanup_empty_staging(staging_parent)
@@ -2667,6 +2676,8 @@ def backup_summaries_to_trash(
         return send_bundle_to_trash(bundle_dir, label="backup trash", tr=tr)
     except (Exception, KeyboardInterrupt):
         shutil.rmtree(bundle_dir, ignore_errors=True)
+        if interrupted:
+            raise InterruptedRollback() from exc
         raise
     finally:
         cleanup_empty_staging(staging_parent)
@@ -4265,8 +4276,13 @@ def _run_cleanup(
                 if exc.interrupted:
                     interrupted = True
                     break
-            except KeyboardInterrupt:
+            except InterruptedRollback:
                 add_err(tr("trash_profile_interrupted", p=prof_tag), code=130)
+                any_file_error = True
+                interrupted = True
+                break
+            except KeyboardInterrupt:
+                add_err(tr("trash_profile_interrupted_unknown", p=prof_tag), code=130)
                 any_file_error = True
                 interrupted = True
                 break
