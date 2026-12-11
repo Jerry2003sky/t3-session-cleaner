@@ -4,7 +4,7 @@
 
 **Safely preview, select, and clean orphaned local sessions left behind after deleting threads in T3 Code** *(macOS & Linux, currently focused on Antigravity)*.
 
-[![Release](https://img.shields.io/badge/release-v0.3.0-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
+[![Release](https://img.shields.io/badge/release-v0.4.0-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
 [![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#quick-start)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#quick-start)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](#quick-start)
