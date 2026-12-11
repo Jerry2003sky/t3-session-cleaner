@@ -85,7 +85,7 @@ t3-session-cleaner --ssh gpu-box --t3-home '~/custom-t3' -n      # 远端 '~' �
 t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ```
 
-- **单连接、远端零文件残留** — 将脚本压缩内嵌进单次 `ssh` exec 并在远端内存中执行，完全调用本机系统 `ssh`、尊重 `~/.ssh/config` 与 `known_hosts`（用户自有 SSH 配置视为受信前提，绝不关闭主机指纹校验）。远端磁盘零投递临时文件，也不写入远端 `~/.config/t3-session-cleaner`。
+- **单连接、远端零文件残留** — 将脚本压缩内嵌进单次 `ssh` exec 并在远端内存中执行，优先调用当前进程 `PATH` 中第一个可执行的 `ssh`（找不到时回退 `/usr/bin/ssh`，不适用交互式 shell 的 alias/函数），完全尊重 `~/.ssh/config` 与 `known_hosts`（用户自有 SSH 配置视为受信前提，绝不关闭主机指纹校验）。远端磁盘零投递临时文件，也不写入远端 `~/.config/t3-session-cleaner`。
 - **服务部署请核对目录** — 非登录 SSH 会话可能继承不到系统服务（如 `t3 service install`）设置的 `T3CODE_HOME`，请从服务配置核对后通过 `--t3-home` 显式指定；远程 TUI/CLI 确认页均会实时显示远端 `user@hostname` 与解析后的根目录。
 - **双 TTY 镜像与状态语义** — 仅当本机 `stdin` 和 `stdout` 同为 TTY 时申请远端 PTY（`-t`），否则传 `-T`（且仅在 `stdin` 非 TTY 时自动加 `-o BatchMode=yes`，因此终端重定向 `stdout` 仍可完成 SSH 认证与主机指纹确认；同时「终端 `stdin` + 重定向 `stdout`」保守拒绝交互确认，「管道 `stdin` + 终端 `stdout`」保守关闭颜色）。非 PTY 模式下本机中断后，已开始的远端清理仍可能继续跑完；只要断网或未收到清理器专用完成码（含 `ForceCommand` 返回 `0`），本机一律非零退出并提示「远端结果未知」，请先用 `-n` 核对而不要直接重试。
 - **适用范围与可见性** — 须 SSH 登录到与 T3/agy 相同的系统账号和 PID namespace；不支持 Dropbear 等严格限制 exec 命令长度的服务端（本地安全上限 100 KiB），也不支持 `ForceCommand` / `RemoteCommand` 冲突等禁止执行传入命令的目标。经 base64 编码的引导命令（含本开源脚本与透传参数/路径）在远端 `ps` 与命令审计日志可见，「无残留」口径严格指远端磁盘零投递临时文件与零配置写入。

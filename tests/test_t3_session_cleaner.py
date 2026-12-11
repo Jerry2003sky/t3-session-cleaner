@@ -4925,6 +4925,26 @@ class TestT3SessionCleaner(unittest.TestCase):
         acps, del_ids = make_fixture(t, del_sizes=(2048,))
         target_db = acps[0] / "conversations" / f"{del_ids[0]}.db"
 
+        # (0) ssh_bin_path resolves T3_CLEAN_SSH_BIN override -> first executable ssh on PATH -> /usr/bin/ssh fallback.
+        path_bin_dir = self.root / "path_ssh_bin"
+        path_bin_dir.mkdir()
+        path_ssh = path_bin_dir / "ssh"
+        path_ssh.write_text("#!/bin/sh\nexit 80\n", encoding="utf-8")
+        path_ssh.chmod(0o755)
+        override_ssh = self.root / "override_ssh"
+        override_ssh.write_text("#!/bin/sh\nexit 80\n", encoding="utf-8")
+        override_ssh.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(path_bin_dir), "T3_CLEAN_SSH_BIN": str(override_ssh)}, clear=False):
+            self.assertEqual(mod.ssh_bin_path(), override_ssh)
+        with mock.patch.dict(os.environ, {"PATH": str(path_bin_dir)}, clear=False):
+            os.environ.pop("T3_CLEAN_SSH_BIN", None)
+            self.assertEqual(mod.ssh_bin_path().resolve(), path_ssh.resolve())
+        empty_bin = self.root / "empty_path_dir"
+        empty_bin.mkdir()
+        with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}, clear=False):
+            os.environ.pop("T3_CLEAN_SSH_BIN", None)
+            self.assertEqual(mod.ssh_bin_path(), Path("/usr/bin/ssh"))
+
         # (1) Normal non-TTY delivery uses -T -o BatchMode=yes, outputs [SSH: target · host], and has no ANSI colors.
         ssh_exec, log_exec = self._make_mock_ssh("ssh_exec", mode="exec")
         run_env = {**self.env, "T3_CLEAN_SSH_BIN": str(ssh_exec)}
