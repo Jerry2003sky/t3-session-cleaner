@@ -4,7 +4,7 @@
 
 **安全预览、交互筛选并清理 T3 Code 删除对话后残留的 Antigravity 会话数据，支持本机与远程 SSH**（macOS & Linux）。
 
-[![Release](https://img.shields.io/badge/release-v0.4.1-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
+[![Release](https://img.shields.io/badge/release-v0.4.2-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
 [![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#快速开始)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#快速开始)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](#快速开始)
