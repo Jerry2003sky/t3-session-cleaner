@@ -209,7 +209,7 @@ def make_fixture(
     return acp_dirs, [u for u, _ in del_uuids]
 
 
-def run_pty(cmd, env, cols=92, rows=26, steps=()):
+def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
@@ -239,7 +239,7 @@ def run_pty(cmd, env, cols=92, rows=26, steps=()):
                 break
         return out.decode("utf-8", errors="replace")
 
-    captures = [drain(3.0 if steps else 0.6)]
+    captures = [drain(3.0)] if steps else []
     for action in steps:
         expect = None
         if callable(action):
@@ -257,12 +257,46 @@ def run_pty(cmd, env, cols=92, rows=26, steps=()):
                 break
         captures.append(drain(0.45, expect=expect))
 
-    try:
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
+    tail = bytearray()
+    exit_deadline = time.monotonic() + exit_timeout
+    eof = False
+    while time.monotonic() < exit_deadline:
+        rem = exit_deadline - time.monotonic()
+        ready = select.select([master], [], [], min(0.05, max(0.0, rem)))[0] if not eof else []
+        if ready:
+            try:
+                chunk = os.read(master, 65536)
+                if not chunk:
+                    eof = True
+                else:
+                    tail.extend(chunk)
+                    continue
+            except OSError:
+                eof = True
+        if proc.poll() is not None:
+            break
+        if eof:
+            try:
+                proc.wait(timeout=max(0.05, exit_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+            break
+    if proc.poll() is None:
         proc.kill()
         proc.wait()
-    captures.append(drain(0.15))
+    if not eof:
+        flush_deadline = time.monotonic() + 0.15
+        while time.monotonic() < flush_deadline:
+            if not select.select([master], [], [], max(0.01, flush_deadline - time.monotonic()))[0]:
+                break
+            try:
+                chunk = os.read(master, 65536)
+                if not chunk:
+                    break
+                tail.extend(chunk)
+            except OSError:
+                break
+    captures.append(tail.decode("utf-8", errors="replace"))
     os.close(master)
     return proc.returncode, captures
 
@@ -5249,6 +5283,578 @@ class TestT3SessionCleaner(unittest.TestCase):
         for acp in acps:
             self.assertIn(u_orph, _ids(acp))
             self.assertFalse((acp.parent / ".t3-clean-staging").exists())
+
+    def test_multiprofile_subsequent_profile_reverify_and_contract_abort(self):
+        # Two profiles each hold an eligible deleted session; opening profile 2's file during profile 1's trash blocks profile 2.
+        t = self.root / "t_mp_rev"
+        acps, del_ids = make_fixture(t, del_sizes=(2048,), multi_profile=True)
+        u1 = del_ids[0]
+        u2 = "22222222-2222-2222-2222-000000000002"
+        old_ts = time.time() - 72 * 3600
+
+        conn = sqlite3.connect(t / "userdata" / "statev2.sqlite")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-del-p2", "Deleted P2", "antigravity", "antigravity", None, iso_utc_ago(72.0)),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-del-p2", "antigravity", f"native-thread:{u2}", json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u2}})),
+        )
+        conn.commit()
+        conn.close()
+
+        p1_db = acps[0] / "conversations" / f"{u1}.db"
+        p2_db = acps[1] / "conversations" / f"{u2}.db"
+        p2_db.write_bytes(b"D" * 2048)
+        os.utime(p2_db, (old_ts, old_ts))
+        sconn2 = sqlite3.connect(acps[1] / "conversation_summaries.db")
+        sconn2.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)", (u2, "Del P2", 3, "2026-11-20", ""))
+        sconn2.commit()
+        sconn2.close()
+
+        sig_hit = self.root / "p1_trash_started"
+        sig_ack = self.root / "p2_holder_ready"
+        sync_trash = self.root / "bin" / "sync_trash"
+        sync_trash.write_text(
+            f"#!{sys.executable}\n"
+            "import os, shutil, sys, time\n"
+            f"dst = {str(self.trash_dir)!r}\n"
+            f"hit = {str(sig_hit)!r}\n"
+            f"ack = {str(sig_ack)!r}\n"
+            "os.makedirs(dst, exist_ok=True)\n"
+            "for p in sys.argv[1:]:\n"
+            "    if p.startswith('-'):\n"
+            "        continue\n"
+            "    shutil.move(p, os.path.join(dst, os.path.basename(p)))\n"
+            "if not os.path.exists(hit):\n"
+            "    open(hit, 'w').close()\n"
+            "    deadline = time.time() + 10.0\n"
+            "    while not os.path.exists(ack) and time.time() < deadline:\n"
+            "        time.sleep(0.02)\n",
+            encoding="utf-8",
+        )
+        sync_trash.chmod(0o755)
+
+        holder_stop = self.root / "p2_holder_stop"
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys, time\n"
+                "hit, ack, stop, target = sys.argv[1:5]\n"
+                "deadline = time.time() + 15.0\n"
+                "while not os.path.exists(hit) and not os.path.exists(stop) and time.time() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                "if os.path.exists(stop):\n"
+                "    sys.exit(0)\n"
+                "f = open(target, 'rb')\n"
+                "open(ack, 'w').close()\n"
+                "while not os.path.exists(stop) and time.time() < deadline:\n"
+                "    time.sleep(0.05)\n"
+                "f.close()\n",
+                str(sig_hit),
+                str(sig_ack),
+                str(holder_stop),
+                str(p2_db),
+            ]
+        )
+        try:
+            res = subprocess.run(
+                [str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries", "--lang", "en"],
+                env={**self.env, "T3_CLEAN_TRASH_BIN": str(sync_trash)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            holder_stop.write_text("stop")
+            try:
+                holder.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait()
+
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(p1_db.exists())
+        self.assertTrue(p2_db.exists(), "profile 2 session opened during profile 1 trash must remain intact")
+        self.assertIn("Blocked by live re-check", res.stdout)
+        self.assertIn("open by process", res.stdout)
+        self.assertIn("moved 1 session(s) to Trash", res.stdout)
+        c1 = sqlite3.connect(acps[0] / "conversation_summaries.db")
+        c2 = sqlite3.connect(acps[1] / "conversation_summaries.db")
+        try:
+            ids1 = {r[0] for r in c1.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+            ids2 = {r[0] for r in c2.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+        finally:
+            c1.close()
+            c2.close()
+        self.assertNotIn(u1, ids1)
+        self.assertIn(u2, ids2, "profile 2 summary row must remain when its file was kept")
+
+        # Unchanged multi-profile cleanup moves both profiles cleanly.
+        t_ok = self.root / "t_mp_ok"
+        acps_ok, del_ok = make_fixture(t_ok, del_sizes=(2048,), multi_profile=True)
+        conn_ok = sqlite3.connect(t_ok / "userdata" / "statev2.sqlite")
+        conn_ok.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-del-p2", "Deleted P2", "antigravity", "antigravity", None, iso_utc_ago(72.0)),
+        )
+        conn_ok.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-del-p2", "antigravity", f"native-thread:{u2}", json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u2}})),
+        )
+        conn_ok.commit()
+        conn_ok.close()
+        p2_ok = acps_ok[1] / "conversations" / f"{u2}.db"
+        p2_ok.write_bytes(b"D" * 2048)
+        os.utime(p2_ok, (old_ts, old_ts))
+        res_ok = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t_ok), "--apply", "-y", "--skip-lsof", "--lang", "en"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertFalse((acps_ok[0] / "conversations" / f"{del_ok[0]}.db").exists())
+        self.assertFalse(p2_ok.exists())
+        self.assertIn("moved 2 session(s) to Trash", res_ok.stdout)
+
+        # ContractError during second profile re-check aborts subsequent writes with exit 2 while preserving profile 1 result.
+        t_ce = self.root / "t_mp_ce"
+        acps_ce, del_ce = make_fixture(t_ce, del_sizes=(2048,), multi_profile=True)
+        conn_ce = sqlite3.connect(t_ce / "userdata" / "statev2.sqlite")
+        conn_ce.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-del-p2", "Deleted P2", "antigravity", "antigravity", None, iso_utc_ago(72.0)),
+        )
+        conn_ce.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-del-p2", "antigravity", f"native-thread:{u2}", json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u2}})),
+        )
+        conn_ce.commit()
+        conn_ce.close()
+        p2_ce = acps_ce[1] / "conversations" / f"{u2}.db"
+        p2_ce.write_bytes(b"D" * 2048)
+        os.utime(p2_ce, (old_ts, old_ts))
+
+        _, reps_ce = mod.build_plan(t_ce, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_ce = [s for rep in reps_ce for s in rep.sessions if s.selected]
+        self.assertEqual(len(chosen_ce), 2)
+
+        orig_trash_bundle = mod.trash_profile_bundle
+
+        def _break_contract_after_p1(acp_dir, sessions, tr, **kw):
+            name = orig_trash_bundle(acp_dir, sessions, tr, **kw)
+            (t_ce / "userdata" / "statev3.sqlite").write_bytes(b"")
+            return name
+
+        with mock.patch.object(mod, "trash_profile_bundle", side_effect=_break_contract_after_p1):
+            out_ce = mod._run_cleanup(
+                t_ce, chosen_ce, prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out_ce.exit_code, 2)
+        self.assertEqual(out_ce.cleaned_count, 1)
+        self.assertFalse((acps_ce[0] / "conversations" / f"{del_ce[0]}.db").exists())
+        self.assertTrue(p2_ce.exists())
+        self.assertTrue(any("Moved bundle to Trash" in ln for ln in out_ce.stdout_lines))
+        self.assertTrue(any("statev3.sqlite" in ln for ln in out_ce.stderr_lines))
+
+    def test_staging_uncheckable_blocks_index_prune_and_symlink_bundle_creation(self):
+        orphans = ("33333333-3333-3333-3333-000000000001",)
+
+        def _summary_ids(acp: Path) -> set:
+            c = sqlite3.connect(acp / "conversation_summaries.db")
+            try:
+                return {r[0] for r in c.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+            finally:
+                c.close()
+
+        # (1) PermissionError while listing profile 0's .t3-clean-staging blocks profile 0 index prune while profile 1 succeeds.
+        t_perm = self.root / "t_stg_perm"
+        acps_p, _ = make_fixture(t_perm, del_sizes=(), orphan_ids=orphans, multi_profile=True)
+        stg_p0 = acps_p[0].parent / ".t3-clean-staging"
+        stg_p0.mkdir()
+        (stg_p0 / "hidden-leftover").mkdir()
+
+        orig_iterdir = Path.iterdir
+
+        def _deny_p0_staging(p: Path):
+            if p == stg_p0:
+                raise PermissionError("simulated unreadable staging dir")
+            return orig_iterdir(p)
+
+        with mock.patch.object(Path, "iterdir", autospec=True, side_effect=_deny_p0_staging):
+            _, reps_p = mod.build_plan(t_perm, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+            self.assertIsNotNone(reps_p[0].staging_error)
+            self.assertIsNone(reps_p[1].staging_error)
+            self.assertEqual(mod.estimate_pruned_summaries(reps_p, []), 1)
+            out_p = mod._run_cleanup(
+                t_perm, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out_p.exit_code, 0)
+        self.assertIn(orphans[0], _summary_ids(acps_p[0]), "unreadable staging dir must block index prune")
+        self.assertNotIn(orphans[0], _summary_ids(acps_p[1]), "healthy profile must still prune normally")
+        self.assertTrue(any("cannot inspect staging directory" in ln.lower() for ln in out_p.stdout_lines))
+
+        # (2) Same-UID symlink .t3-clean-staging blocks index prune AND refuses bundle creation without touching link target.
+        t_sym = self.root / "t_stg_sym"
+        acps_s, del_s = make_fixture(t_sym, del_sizes=(2048,), orphan_ids=orphans)
+        ext_target = self.root / "ext_staging_target"
+        ext_target.mkdir()
+        (ext_target / "sentinel.txt").write_text("untouched", encoding="utf-8")
+        (acps_s[0].parent / ".t3-clean-staging").symlink_to(ext_target)
+
+        r_prune = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t_sym), "--apply", "-y", "--prune-summaries", "--skip-lsof", "--lang", "en"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # File cleanup hits symlink staging dir and fails closed (exit 2), preserving session, index, and symlink target.
+        self.assertEqual(r_prune.returncode, 2, r_prune.stdout + r_prune.stderr)
+        self.assertTrue((acps_s[0] / "conversations" / f"{del_s[0]}.db").exists())
+        self.assertIn(orphans[0], _summary_ids(acps_s[0]))
+        self.assertEqual([p.name for p in ext_target.iterdir()], ["sentinel.txt"])
+
+        # Index-only apply with symlink .t3-clean-staging warns and preserves index without touching symlink target.
+        (acps_s[0] / "conversations" / f"{del_s[0]}.db").unlink()
+        r_idx = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t_sym), "--apply", "-y", "--prune-summaries", "--skip-lsof", "--lang", "en"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_idx.returncode, 0, r_idx.stdout + r_idx.stderr)
+        self.assertIn(orphans[0], _summary_ids(acps_s[0]))
+        self.assertIn("cannot inspect staging directory", r_idx.stdout.lower())
+        self.assertEqual([p.name for p in ext_target.iterdir()], ["sentinel.txt"])
+
+        # Non-directory regular file at .t3-clean-staging is also rejected cleanly.
+        (acps_s[0].parent / ".t3-clean-staging").unlink()
+        (acps_s[0].parent / ".t3-clean-staging").write_text("not-a-dir", encoding="utf-8")
+        with self.assertRaises(mod.ContractError):
+            mod.create_staging_bundle(acps_s[0], "test-bundle")
+
+    def test_ssh_remote_python_allows_at_sign_and_rejects_shell_metachars(self):
+        homebrew_like = "/opt/homebrew/opt/python@3.15/bin/python3.15"
+        self.assertEqual(mod._validate_remote_python(homebrew_like), homebrew_like)
+
+        parser = mod.build_arg_parser()
+        target, py, fwd = mod._strip_ssh_argv(
+            ["--ssh", "gpu-box", "--remote-python", homebrew_like, "-n", "--lang", "en"], parser
+        )
+        self.assertEqual((target, py), ("gpu-box", homebrew_like))
+        self.assertIn("-n", fwd)
+
+        # End-to-end mock SSH execution using a synthetic interpreter path containing '@'.
+        at_bin_dir = self.root / "python@3.15" / "bin"
+        at_bin_dir.mkdir(parents=True)
+        at_py = at_bin_dir / "python3.15"
+        at_py.symlink_to(sys.executable)
+
+        t = self.root / "t_ssh_at"
+        make_fixture(t, del_sizes=(1024,))
+        ssh_exec, _ = self._make_mock_ssh("ssh_exec_at", mode="exec")
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", str(at_py), "--t3-home", str(t), "-n", "--lang", "en"],
+            env={**self.env, "T3_CLEAN_SSH_BIN": str(ssh_exec)},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("[SSH: gpu-box · ", res.stdout)
+
+        # Leading '-', spaces, quotes, newlines, and shell metacharacters remain rejected.
+        for bad_py in ("-python@3", "/opt/python@3.15/bin/py 3", "py@3'x", 'py@3"x', "py@3;id", "py@3\n"):
+            with self.assertRaises(ValueError, msg=bad_py):
+                mod._validate_remote_python(bad_py)
+
+    def test_run_pty_drains_delayed_large_output_and_kills_hung_child(self):
+        # Delayed first output (>0.6s) followed by >16 KiB output must complete cleanly without SIGKILL.
+        payload_len = 16384
+        rc, caps = run_pty(
+            [
+                sys.executable,
+                "-c",
+                f"import sys, time; time.sleep(0.75); sys.stdout.write('A' * {payload_len} + '\\nEND_MARKER\\n'); sys.stdout.flush()",
+            ],
+            env=self.env,
+            steps=(),
+        )
+        self.assertEqual(rc, 0)
+        joined = "".join(caps)
+        self.assertIn("END_MARKER", joined)
+        self.assertGreaterEqual(joined.count("A"), payload_len)
+
+        # Truly hung child must be killed and reaped within the bounded timeout.
+        t0 = time.monotonic()
+        rc_hung, _ = run_pty(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            env=self.env,
+            steps=(),
+            exit_timeout=0.4,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertNotEqual(rc_hung, 0)
+        self.assertLess(elapsed, 2.5)
+
+    def test_unreadable_summary_index_blocks_unknown_and_avoids_clean_report(self):
+        t = self.root / "t_bad_idx"
+        acps, del_ids = make_fixture(t, del_sizes=(2048,), multi_profile=True)
+        u_act = "11111111-1111-1111-1111-111111111111"
+        u_sub_only_idx = "11111111-1111-1111-1111-333333333333"
+        u_unk_p1 = "99999999-9999-9999-9999-000000000001"
+        old_ts = time.time() - 72 * 3600
+
+        # Profile 0: active subagent linked ONLY via conversation_summaries.db parent_conversation_id.
+        sub_db = acps[0] / "conversations" / f"{u_sub_only_idx}.db"
+        sub_db.write_bytes(b"S" * 1024)
+        os.utime(sub_db, (old_ts, old_ts))
+        sconn0 = sqlite3.connect(acps[0] / "conversation_summaries.db")
+        sconn0.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?)",
+            (u_sub_only_idx, "Idx-only subagent", 4, "2026-11-25", u_act),
+        )
+        sconn0.commit()
+        sconn0.close()
+
+        # Profile 1: healthy index + genuine UNKNOWN session past cooldown.
+        unk_p1_db = acps[1] / "conversations" / f"{u_unk_p1}.db"
+        unk_p1_db.write_bytes(b"U" * 1024)
+        os.utime(unk_p1_db, (old_ts, old_ts))
+
+        # Healthy index protects u_sub_only_idx as ACTIVE.
+        _, reps_ok = mod.build_plan(t, include_superseded=False, include_unknown=True, min_age_hours=24, skip_lsof=True)
+        by_id_p0 = {s.uuid: s for s in reps_ok[0].sessions}
+        self.assertEqual(by_id_p0[u_sub_only_idx].category, "ACTIVE")
+
+        # Corrupt Profile 0's conversation_summaries.db: preview still works, warns instead of reporting clean,
+        # blocks UNKNOWN in Profile 0 (CLI + TUI custom), while DELETED in Profile 0 and UNKNOWN in Profile 1 proceed.
+        for suf in mod.SQLITE_SIDECAR_SUFFIXES:
+            p = Path(str(acps[0] / "conversation_summaries.db") + suf)
+            if p.exists():
+                p.unlink()
+        (acps[0] / "conversation_summaries.db").write_bytes(b"not a valid sqlite database")
+
+        r_dry = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t), "-n", "--include-unknown", "--skip-lsof", "--lang", "en"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_dry.returncode, 0, r_dry.stdout + r_dry.stderr)
+        self.assertIn("Index read failed", r_dry.stdout)
+        p0_section = r_dry.stdout.split("Profile cccc3333")[0]
+        self.assertNotIn("Stale index: clean", p0_section)
+
+        _, reps_bad = mod.build_plan(t, include_superseded=False, include_unknown=True, min_age_hours=24, skip_lsof=True)
+        self.assertIsNotNone(reps_bad[0].summaries_read_error)
+        self.assertIsNone(reps_bad[1].summaries_read_error)
+        bad_p0 = {s.uuid: s for s in reps_bad[0].sessions}
+        bad_p1 = {s.uuid: s for s in reps_bad[1].sessions}
+        self.assertEqual(bad_p0[u_sub_only_idx].category, "UNKNOWN")
+        self.assertFalse(bad_p0[u_sub_only_idx].selected)
+        self.assertFalse(bad_p0[u_sub_only_idx].selectable_in_tui)
+        self.assertTrue(bad_p0[del_ids[0]].selected)
+        self.assertTrue(bad_p1[u_unk_p1].selected)
+        self.assertTrue(bad_p1[u_unk_p1].selectable_in_tui)
+
+        # TUI home card shows read error (not Clean), and custom selector refuses toggling Profile 0's UNKNOWN row.
+        rc_tui, caps_tui = run_pty(
+            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "en", "-i"],
+            env=self.env,
+            cols=100,
+            rows=26,
+            steps=[(b"jjj\r", "Select Sessions"), (b"n", None), (b"q", None), (b"q", None)],
+        )
+        self.assertEqual(rc_tui, 0)
+        home_txt = strip_ansi(caps_tui[0])
+        self.assertIn("Index read failed", home_txt)
+        sel_txt = strip_ansi(caps_tui[1])
+        self.assertIn("Index unread", sel_txt)
+
+        # CLI --apply -y --include-unknown cleans Profile 0's DELETED and Profile 1's UNKNOWN, keeping Profile 0's UNKNOWN.
+        r_apply = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--include-unknown", "--skip-lsof", "--lang", "en"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_apply.returncode, 0, r_apply.stdout + r_apply.stderr)
+        self.assertFalse((acps[0] / "conversations" / f"{del_ids[0]}.db").exists())
+        self.assertFalse(unk_p1_db.exists())
+        self.assertTrue(sub_db.exists(), "UNKNOWN session in profile with unreadable index must remain intact")
+
+        # TOCTOU: preview with healthy DB selects UNKNOWN, then DB corrupts before reverify -> blocked.
+        t_rev = self.root / "t_bad_idx_rev"
+        acps_r, _ = make_fixture(t_rev, del_sizes=())
+        u_unk_r = "99999999-9999-9999-9999-000000000002"
+        unk_r = acps_r[0] / "conversations" / f"{u_unk_r}.db"
+        unk_r.write_bytes(b"U" * 1024)
+        os.utime(unk_r, (old_ts, old_ts))
+        _, reps_r = mod.build_plan(t_rev, include_superseded=False, include_unknown=True, min_age_hours=24, skip_lsof=True)
+        chosen_r = [s for s in reps_r[0].sessions if s.uuid == u_unk_r]
+        self.assertEqual(len(chosen_r), 1)
+        self.assertTrue(chosen_r[0].selected)
+
+        for suf in mod.SQLITE_SIDECAR_SUFFIXES:
+            p = Path(str(acps_r[0] / "conversation_summaries.db") + suf)
+            if p.exists():
+                p.unlink()
+        (acps_r[0] / "conversation_summaries.db").write_bytes(b"corrupted")
+        approved_r, blocked_r = mod.reverify_before_execute(t_rev, mod.Translator("en"), chosen_r, skip_lsof=True)
+        self.assertEqual(approved_r, [])
+        self.assertEqual(len(blocked_r), 1)
+        self.assertIn("index unreadable", blocked_r[0][1].lower())
+
+        # Restoring subagent JSON protects u_sub_only_idx even while conversation_summaries.db stays corrupted.
+        sub_meta = acps[0] / "brain" / u_act / ".system_generated" / "subagents"
+        sub_meta.mkdir(parents=True, exist_ok=True)
+        (sub_meta / f"{u_sub_only_idx}.json").write_text(json.dumps({"conversationId": u_sub_only_idx}))
+        _, reps_json = mod.build_plan(t, include_superseded=False, include_unknown=True, min_age_hours=24, skip_lsof=True)
+        self.assertEqual({s.uuid: s.category for s in reps_json[0].sessions}[u_sub_only_idx], "ACTIVE")
+
+    def test_ssh_apply_yes_prints_remote_identity_and_root_non_tty(self):
+        dep_a = self.root / "ssh_yes_alpha"
+        dep_b = self.root / "ssh_yes_beta"
+        acps_a, ids_a = make_fixture(dep_a, del_sizes=(1024,))
+        acps_b, ids_b = make_fixture(dep_b, del_sizes=(2048,))
+        ssh_exec, _ = self._make_mock_ssh("ssh_yes_exec", mode="exec")
+        run_env = {**self.env, "T3_CLEAN_SSH_BIN": str(ssh_exec)}
+        exp_user, exp_host = mod._remote_identity()
+        exp_id = f"{exp_user}@{exp_host}"
+
+        # Non-TTY remote --apply -y executes without waiting for input and prints live account + resolved root.
+        for dep, acp, uid in ((dep_a, acps_a[0], ids_a[0]), (dep_b, acps_b[0], ids_b[0])):
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--ssh",
+                    "gpu-box",
+                    "--remote-python",
+                    sys.executable,
+                    "--t3-home",
+                    str(dep),
+                    "--apply",
+                    "-y",
+                    "--skip-lsof",
+                    "--lang",
+                    "en",
+                ],
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse((acp / "conversations" / f"{uid}.db").exists())
+            self.assertEqual(res.stdout.count(f"Remote account: {exp_id}"), 1, res.stdout)
+            self.assertEqual(res.stdout.count(f"T3 data root: {dep.resolve()}"), 1, res.stdout)
+
+        # Remote --apply -y with nothing to clean does not emit write identity banner.
+        res_empty = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--ssh",
+                "gpu-box",
+                "--remote-python",
+                sys.executable,
+                "--t3-home",
+                str(dep_a),
+                "--apply",
+                "-y",
+                "--skip-lsof",
+                "--lang",
+                "en",
+            ],
+            env=run_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_empty.returncode, 0, res_empty.stdout + res_empty.stderr)
+        self.assertNotIn("Remote account:", res_empty.stdout)
+        self.assertNotIn("T3 data root:", res_empty.stdout)
+
+        # Local --apply -y and remote -n dry-run keep original output without remote write identity lines.
+        t_loc = self.root / "ssh_yes_local"
+        make_fixture(t_loc, del_sizes=(1024,))
+        res_loc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(t_loc), "--apply", "-y", "--skip-lsof", "--lang", "en"],
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_loc.returncode, 0, res_loc.stdout + res_loc.stderr)
+        self.assertNotIn("Remote account:", res_loc.stdout)
+        self.assertNotIn("T3 data root:", res_loc.stdout)
+
+        res_dry = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--ssh",
+                "gpu-box",
+                "--remote-python",
+                sys.executable,
+                "--t3-home",
+                str(dep_a),
+                "-n",
+                "--skip-lsof",
+                "--lang",
+                "en",
+            ],
+            env=run_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_dry.returncode, 0, res_dry.stdout + res_dry.stderr)
+        self.assertNotIn("Remote account:", res_dry.stdout)
+        self.assertNotIn("T3 data root:", res_dry.stdout)
+
+        # Interactive remote --apply prints identity exactly once (no duplicate).
+        t_int = self.root / "ssh_yes_interactive"
+        make_fixture(t_int, del_sizes=(1024,))
+        rc_int, caps_int = run_pty(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--ssh",
+                "gpu-box",
+                "--remote-python",
+                sys.executable,
+                "--t3-home",
+                str(t_int),
+                "--apply",
+                "--skip-lsof",
+                "--lang",
+                "en",
+            ],
+            env=run_env,
+            cols=100,
+            rows=26,
+            steps=[(b"n\r", "Cancelled")],
+        )
+        self.assertEqual(rc_int, 0)
+        int_txt = strip_ansi("".join(caps_int))
+        self.assertEqual(int_txt.count(f"Remote account: {exp_id}"), 1, int_txt)
+        self.assertEqual(int_txt.count(f"T3 data root: {t_int.resolve()}"), 1, int_txt)
 
 
 if __name__ == "__main__":
