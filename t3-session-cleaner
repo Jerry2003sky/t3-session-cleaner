@@ -285,6 +285,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "pruned_rows": "已移除 conversation_summaries.db 中 {n} 条失效记录。",
         "pruned_rows_with_proto": "已移除 conversation_summaries.db 中 {n} 条失效记录（同步清理 jetbox_summaries_proto.pb 中 {p} 条缓存）。",
         "backup_saved": "改库前原件已备份至废纸篓：{name}（内含 restore.sh）",
+        "skip_idx_scope": "已跳过索引清理：复检后 Profile {p} 已无符合条件的候选记录。",
         "skip_idx_busy": "已跳过索引清理：Profile {p} 正被运行中的 T3/agy 使用，请先退出 T3 Code。",
         "skip_idx_unverified": "已跳过索引清理：无法确认 T3 是否已退出（{err}）。",
         "skip_idx_staging": "已跳过索引清理：Profile {p} 存在残留暂存目录 {path}，请先处理。",
@@ -522,6 +523,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "pruned_rows": "Removed {n} stale entry(ies) from conversation_summaries.db.",
         "pruned_rows_with_proto": "Removed {n} stale entry(ies) from conversation_summaries.db (and {p} cached entry(ies) from jetbox_summaries_proto.pb).",
         "backup_saved": "Pre-prune DB backup moved to Trash: {name} (includes restore.sh)",
+        "skip_idx_scope": "Skipped index prune: no candidates remain eligible for profile {p} after rechecking.",
         "skip_idx_busy": "Skipped index prune: profile {p} is in use by T3/agy. Quit T3 Code first.",
         "skip_idx_unverified": "Skipped index prune: cannot verify T3 is closed ({err}).",
         "skip_idx_staging": "Skipped index prune: profile {p} has leftover staging dir {path}.",
@@ -2899,8 +2901,19 @@ def prune_summaries_db(
                         batch,
                     )
                     deleted += cur.rowcount
-                conn.commit()
-                committed = deleted
+                # Defer Ctrl-C until a successful commit is reflected in the reported count.
+                old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                try:
+                    conn.commit()
+                    committed = deleted
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                try:
+                    conn.execute("PRAGMA busy_timeout=0")
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                except sqlite3.Error:
+                    # shortcut: the deletion is durable in WAL, so cache sync must still run.
+                    pass
             if kept_pb_bytes is not None:
                 _write_bytes_atomic(jpb, kept_pb_bytes)
         except SummariesPruneError:
@@ -4497,12 +4510,16 @@ def _index_jobs(
             # Revalidate after earlier backups without adding newly eligible rows.
             current = scan({path}).get(path)
             if current is None:
-                continue
-            rep = current
-            ids.intersection_update(_index_candidates(rep, here, only_cleaned))
-        if ids or rep.summaries_read_error:
-            yield rep, sorted(ids), len(initial) > 1
-            rescan = True
+                if not ids:
+                    continue
+                ids.clear()
+            else:
+                rep = current
+                if not ids and not rep.summaries_read_error:
+                    continue
+                ids.intersection_update(_index_candidates(rep, here, only_cleaned))
+        yield rep, sorted(ids), len(initial) > 1
+        rescan = True
 
 
 def _index_skip_reason(rep: ProfileReport, tr: Translator) -> Optional[str]:
@@ -4658,6 +4675,9 @@ def _run_cleanup(
                     t3_home, cleaned_uuids_by_acp, tr, only_cleaned=prune_only_cleaned,
                     skip_lsof=skip_lsof, min_age_hours=min_age_hours,
                 ):
+                    if not safe_ids and not rep.summaries_read_error:
+                        add_warn(tr("skip_idx_scope", p=sanitize_display_text(rep.profile_name)[:12]))
+                        continue
                     reason = _index_skip_reason(rep, tr)
                     if reason:
                         add_warn(reason)

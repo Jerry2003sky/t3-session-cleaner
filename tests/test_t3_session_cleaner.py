@@ -4460,9 +4460,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertFalse((acps_f[0] / "conversations" / f"{del_f[0]}.db").exists())
 
     def test_interrupt_summaries_commit_close_pb_window_and_tui_130_log_flush(self):
-        # (1) Interrupt at conn.close() after commit AND during _write_bytes_atomic both report backup name on stderr, exit 130, and stop before profile 2.
         u_orph = "33333333-3333-3333-3333-000000000001"
-        for stage in ("close", "pb_write"):
+        for stage in ("commit", "close", "pb_write"):
             t_idx = self.root / f"t_int_idx_{stage}"
             acps_i, _ = make_fixture(t_idx, del_sizes=(), orphan_ids=(u_orph,), multi_profile=True)
             for acp_i in acps_i:
@@ -4471,23 +4470,27 @@ class TestT3SessionCleaner(unittest.TestCase):
 
             real_connect = sqlite3.connect
 
-            class InterruptCloseConn:
+            class InterruptWriteConn:
                 def __init__(self, inner):
                     self._inner = inner
 
                 def __getattr__(self, key):
                     return getattr(self._inner, key)
 
+                def commit(self):
+                    self._inner.commit()
+                    if stage == "commit":
+                        os.kill(os.getpid(), signal.SIGINT)
+
                 def close(self):
                     self._inner.close()
-                    if not getattr(self, "_raised", False):
-                        self._raised = True
+                    if stage == "close":
                         raise KeyboardInterrupt()
 
             def patched_connect(db_target, *a, **kw):
                 conn = real_connect(db_target, *a, **kw)
-                if stage == "close" and "mode=rw" in str(db_target) and "conversation_summaries.db" in str(db_target):
-                    return InterruptCloseConn(conn)
+                if "mode=rw" in str(db_target) and "conversation_summaries.db" in str(db_target):
+                    return InterruptWriteConn(conn)
                 return conn
 
             patch_pb = mock.patch.object(
@@ -4498,7 +4501,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                     t_idx, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
                 )
             self.assertEqual(out_i.exit_code, 130, f"[{stage}] expected 130, stderr={out_i.stderr_lines}")
+            self.assertNotIn(signal.SIGINT, signal.pthread_sigmask(signal.SIG_BLOCK, []))
             self.assertEqual(out_i.pruned_rows, 1)
+            self.assertIn("committed deletion of 1 row", " ".join(out_i.stderr_lines))
             self.assertTrue(any(kind == "err" and "committed" in msg for kind, msg in out_i.display_items))
             err_i = "\n".join(out_i.stderr_lines)
             self.assertIn("t3-session-cleaner-summaries-backup-", err_i, f"[{stage}] stderr missing backup name: {err_i}")
@@ -5894,6 +5899,43 @@ class TestT3SessionCleaner(unittest.TestCase):
         with self.assertRaisesRegex(mod.ContractError, "circuit breaker"):
             mod.reverify_before_execute(t, tr, chosen, skip_lsof=True)
 
+    def test_darwin_index_handle_pid_groups(self):
+        uid = "33333333-3333-3333-3333-000000000001"
+        db = "conversation_summaries.db"
+        files = (db, db + "-wal", db + "-shm", mod.JETBOX_SUMMARIES_FILENAME)
+        own = f"p{os.getpid()}\nn/data/conversations/{uid}.db\n" + "".join(f"n/data/{f}\n" for f in files)
+        with mock.patch("shutil.which", return_value="lsof"), mock.patch("subprocess.run") as run:
+            for other in ("", *files):
+                text = own + (f"p{os.getpid() + 1}\nn/data/{other}\n" if other else "")
+                run.return_value = subprocess.CompletedProcess([], 0, text, "")
+                self.assertEqual(mod._darwin_inspect_open_handles(self.root), ({uid}, bool(other), None), other)
+
+    def test_index_wal_checkpoint(self):
+        uid = "33333333-3333-3333-3333-000000000001"
+        for held in (False, True):
+            with self.subTest(reader=held):
+                t = self.root / f"checkpoint_{held}"
+                acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(uid,))
+                db = acps[0] / "conversation_summaries.db"
+                query = "SELECT count(*) FROM conversation_summaries WHERE conversation_id=?"
+                if held:
+                    reader = sqlite3.connect(db)
+                    self.addCleanup(reader.close)
+                    reader.execute("BEGIN")
+                    self.assertEqual(reader.execute(query, (uid,)).fetchone(), (1,))
+                out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                self.assertEqual((out.exit_code, out.pruned_rows), (0, 1), out.stderr_lines)
+                if not held:
+                    main = sqlite3.connect(db.as_uri() + "?immutable=1", uri=True)
+                    try:
+                        self.assertEqual(main.execute(query, (uid,)).fetchone(), (0,))
+                    finally:
+                        main.close()
+                else:
+                    self.assertEqual(reader.execute(query, (uid,)).fetchone(), (1,))
+                    reader.close()
+                self.assertNotIn(uid, mod.read_summary_index(acps[0])[1])
+
     def test_index_backup_data_version(self):
         uid = "33333333-3333-3333-3333-000000000001"
         t = self.root / "idx_version"
@@ -5957,11 +5999,16 @@ class TestT3SessionCleaner(unittest.TestCase):
                                 conn.close()
                     return name
 
+                tr = mod.Translator("zh" if case == "active" else "en")
                 with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=change_second):
-                    out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                    out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=tr)
                 self.assertEqual(out.exit_code, 2 if case == "contract" else 0, out.stderr_lines)
                 if case != "contract":
                     self.assertEqual(out.pruned_rows, 1)
+                    self.assertTrue(out.has_warnings)
+                    warning = tr("skip_idx_scope", p=second.parent.name[:12])
+                    self.assertEqual(out.display_items.count(("warn", warning)), 1)
+                    self.assertIn(warning, " ".join(out.stdout_lines))
                 rows = mod.read_summary_index(second)[1]
                 self.assertIn(uid, rows)
                 if case == "no_evidence":
