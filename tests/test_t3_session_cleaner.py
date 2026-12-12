@@ -5637,7 +5637,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         # Corrupt Profile 0's conversation_summaries.db: preview still works, warns instead of reporting clean,
         # blocks UNKNOWN in Profile 0 (CLI + TUI custom), while DELETED in Profile 0 and UNKNOWN in Profile 1 proceed.
         for suf in mod.SQLITE_SIDECAR_SUFFIXES:
-            p = Path(str(acps[0] / "conversation_summaries.db") + suf)
+            p = acps[0] / f"conversation_summaries{suf}"
             if p.exists():
                 p.unlink()
         (acps[0] / "conversation_summaries.db").write_bytes(b"not a valid sqlite database")
@@ -5706,7 +5706,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue(chosen_r[0].selected)
 
         for suf in mod.SQLITE_SIDECAR_SUFFIXES:
-            p = Path(str(acps_r[0] / "conversation_summaries.db") + suf)
+            p = acps_r[0] / f"conversation_summaries{suf}"
             if p.exists():
                 p.unlink()
         (acps_r[0] / "conversation_summaries.db").write_bytes(b"corrupted")
@@ -5855,6 +5855,174 @@ class TestT3SessionCleaner(unittest.TestCase):
         int_txt = strip_ansi("".join(caps_int))
         self.assertEqual(int_txt.count(f"Remote account: {exp_id}"), 1, int_txt)
         self.assertEqual(int_txt.count(f"T3 data root: {t_int.resolve()}"), 1, int_txt)
+
+    def test_post_backup_staging_recheck_blocks_index_mutation(self):
+        u_act = "11111111-1111-1111-1111-111111111111"
+        u_orph = "33333333-3333-3333-3333-000000000001"
+
+        def _make_index_case(name: str):
+            t = self.root / name
+            acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orph,))
+            acp = acps[0]
+            jpb = acp / "jetbox_summaries_proto.pb"
+            pb_bytes = self._pb_summary_entry(u_act, b"\x0a\x03act") + self._pb_summary_entry(u_orph, b"\x0a\x04orph")
+            jpb.write_bytes(pb_bytes)
+            return t, acp, jpb, pb_bytes
+
+        def _summary_ids(acp: Path) -> set:
+            c = sqlite3.connect(acp / "conversation_summaries.db")
+            try:
+                return {r[0] for r in c.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+            finally:
+                c.close()
+
+        # (1) Leftover created in .t3-clean-staging while trash moves the backup must block SQLite & .pb mutation.
+        t1, acp1, jpb1, pb1 = _make_index_case("t_postbak_leftover")
+        stg1 = acp1.parent / ".t3-clean-staging"
+        inject_trash = self.root / "bin" / "inject_staging_trash"
+        inject_trash.write_text(
+            f"#!{sys.executable}\n"
+            "import os, shutil, sys\n"
+            "from pathlib import Path\n"
+            f"dst_root = Path({str(self.trash_dir)!r})\n"
+            f"stg = Path({str(stg1)!r})\n"
+            "dst_root.mkdir(parents=True, exist_ok=True)\n"
+            "for a in sys.argv[1:]:\n"
+            "    if a.startswith('-'): continue\n"
+            "    p = Path(a)\n"
+            "    shutil.move(str(p), str(dst_root / p.name))\n"
+            "rec = stg / 'recovery'\n"
+            "rec.mkdir(parents=True, exist_ok=True)\n"
+            "(rec / 'marker').write_text('keep', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        inject_trash.chmod(0o755)
+        r1 = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t1), "--apply", "-y", "--prune-summaries", "--lang", "en"],
+            env={**self.env, "T3_CLEAN_TRASH_BIN": str(inject_trash)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r1.returncode, 1, r1.stdout + r1.stderr)
+        self.assertIn(u_orph, _summary_ids(acp1))
+        self.assertEqual(jpb1.read_bytes(), pb1)
+        self.assertEqual((stg1 / "recovery" / "marker").read_text(encoding="utf-8"), "keep")
+        self.assertIn("leftover staging directory detected after backup", r1.stderr.lower())
+        self.assertIn("t3-session-cleaner-summaries-backup-", r1.stdout)
+
+        # (2) Unreadable .t3-clean-staging after backup (PermissionError) also blocks mutation and reports backup name.
+        t2, acp2, jpb2, pb2 = _make_index_case("t_postbak_perm")
+        stg2 = acp2.parent / ".t3-clean-staging"
+        orig_backup = mod.backup_summaries_to_trash
+        orig_iterdir = Path.iterdir
+        post_backup = False
+
+        def _backup_then_leave_dir(*a, **kw):
+            nonlocal post_backup
+            name = orig_backup(*a, **kw)
+            (stg2 / "hidden").mkdir(parents=True, exist_ok=True)
+            post_backup = True
+            return name
+
+        def _deny_after_backup(p: Path):
+            if post_backup and p == stg2:
+                raise PermissionError("unreadable after backup")
+            return orig_iterdir(p)
+
+        with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=_backup_then_leave_dir), mock.patch.object(
+            Path, "iterdir", autospec=True, side_effect=_deny_after_backup
+        ):
+            out2 = mod._run_cleanup(
+                t2, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out2.exit_code, 1)
+        self.assertIn(u_orph, _summary_ids(acp2))
+        self.assertEqual(jpb2.read_bytes(), pb2)
+        self.assertTrue(any("cannot inspect staging directory after backup" in ln.lower() for ln in out2.stderr_lines))
+        self.assertTrue(any("t3-session-cleaner-summaries-backup-" in ln for ln in out2.stdout_lines))
+
+        # (3) Regular .DS_Store appearing in .t3-clean-staging after backup still allows pruning.
+        t3, acp3, jpb3, _ = _make_index_case("t_postbak_dsstore")
+        stg3 = acp3.parent / ".t3-clean-staging"
+
+        def _backup_then_ds_store(*a, **kw):
+            name = orig_backup(*a, **kw)
+            stg3.mkdir(parents=True, exist_ok=True)
+            (stg3 / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+            return name
+
+        with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=_backup_then_ds_store):
+            out3 = mod._run_cleanup(
+                t3, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+            )
+        self.assertEqual(out3.exit_code, 0, out3.stderr_lines)
+        self.assertNotIn(u_orph, _summary_ids(acp3))
+        self.assertNotIn(u_orph.encode("ascii"), jpb3.read_bytes())
+
+    def test_execution_phase_unreadable_summary_index_warns_without_silent_skip(self):
+        orphans = ("33333333-3333-3333-3333-000000000001",)
+
+        def _corrupt_sdb(acp: Path) -> None:
+            for suf in mod.SQLITE_SIDECAR_SUFFIXES:
+                p = acp / f"conversation_summaries{suf}"
+                if p.exists():
+                    p.unlink()
+            (acp / "conversation_summaries.db").write_bytes(b"corrupted sqlite payload")
+
+        # (1) Pure index prune: DB becomes unreadable after confirmation -> emits profile warning instead of silent skip.
+        t_pure = self.root / "t_exec_idx_pure"
+        acps_p, _ = make_fixture(t_pure, del_sizes=(), orphan_ids=orphans)
+        _corrupt_sdb(acps_p[0])
+        out_p = mod._run_cleanup(
+            t_pure, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
+        )
+        self.assertEqual(out_p.exit_code, 0)
+        self.assertTrue(out_p.has_warnings)
+        self.assertTrue(
+            any("aaaa1111bbbb" in ln and "failed to read conversation_summaries.db" in ln for ln in out_p.stdout_lines),
+            out_p.stdout_lines,
+        )
+        self.assertEqual((acps_p[0] / "conversation_summaries.db").read_bytes(), b"corrupted sqlite payload")
+
+        # (2) Files + index sync (prune_only_cleaned=True): DB breaks after file bundle moves; warns for cleaned profile
+        # only, preserves file result, and does not expand scope to an unrelated profile with a broken DB.
+        t_mix = self.root / "t_exec_idx_mix"
+        acps_m, del_m = make_fixture(t_mix, del_sizes=(2048,), multi_profile=True)
+        _corrupt_sdb(acps_m[1])
+        _, reps_m = mod.build_plan(t_mix, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_m = [s for s in reps_m[0].sessions if s.selected]
+        self.assertEqual(len(chosen_m), 1)
+
+        orig_trash_bundle = mod.trash_profile_bundle
+
+        def _corrupt_p0_after_trash(acp_dir, sessions, tr, **kw):
+            name = orig_trash_bundle(acp_dir, sessions, tr, **kw)
+            _corrupt_sdb(acps_m[0])
+            return name
+
+        with mock.patch.object(mod, "trash_profile_bundle", side_effect=_corrupt_p0_after_trash):
+            out_m = mod._run_cleanup(
+                t_mix,
+                chosen_m,
+                prune_summaries=True,
+                prune_only_cleaned=True,
+                skip_lsof=True,
+                st=mod.Style(False),
+                tr=mod.Translator("en"),
+            )
+        self.assertEqual(out_m.exit_code, 0)
+        self.assertEqual(out_m.cleaned_count, 1)
+        self.assertFalse((acps_m[0] / "conversations" / f"{del_m[0]}.db").exists())
+        self.assertTrue(out_m.has_warnings)
+        self.assertTrue(
+            any("aaaa1111bbbb" in ln and "failed to read conversation_summaries.db" in ln for ln in out_m.stdout_lines),
+            out_m.stdout_lines,
+        )
+        self.assertFalse(
+            any("cccc3333dddd" in ln for ln in out_m.stdout_lines),
+            "prune_only_cleaned=True must not warn on unrelated profiles with no cleaned sessions",
+        )
 
 
 if __name__ == "__main__":
