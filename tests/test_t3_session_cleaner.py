@@ -3282,7 +3282,9 @@ class TestT3SessionCleaner(unittest.TestCase):
             # Contrast: statev2.sqlite actually open after backup reports started/open.
             with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
                 os.environ, {"T3_CLEAN_TRASH_BIN": str(mac_stub)}, clear=False
-            ), mock.patch.object(mod, "inspect_file_open", return_value=(True, None)):
+            ), mock.patch.object(mod, "inspect_file_open", return_value=(True, None)), mock.patch.object(
+                mod, "inspect_open_handles", return_value=(set(), True, "lsof unavailable")
+            ):
                 with self.assertRaises(mod.SummariesPruneError) as ctx_open:
                     mod.prune_summaries_db(acp_m, [u_orphan], skip_lsof=False, tr=mod.Translator(lang))
             self.assertIn(exp_open_sub, ctx_open.exception.reason)
@@ -5854,6 +5856,43 @@ class TestT3SessionCleaner(unittest.TestCase):
         int_txt = strip_ansi("".join(caps_int))
         self.assertEqual(int_txt.count(f"Remote account: {exp_id}"), 1, int_txt)
         self.assertEqual(int_txt.count(f"T3 data root: {t_int.resolve()}"), 1, int_txt)
+
+    def test_focused_rechecks_keep_global_guards(self):
+        t = self.root / "focused"
+        uid = "33333333-3333-3333-3333-000000000001"
+        acps, _ = make_fixture(t, del_sizes=(24,), orphan_ids=(uid,), multi_profile=True)
+        first, second = acps
+        _, reports = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen = [s for s in reports[0].sessions if s.selected]
+        tr = mod.Translator("en")
+        with mock.patch.object(mod, "inspect_open_handles", return_value=(set(), False, None)) as handles:
+            approved, _ = mod.reverify_before_execute(t, tr, chosen, skip_lsof=False)
+            self.assertEqual(approved, chosen)
+            self.assertEqual([call.args[0] for call in handles.call_args_list], [first])
+            handles.reset_mock()
+            out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=tr)
+            self.assertEqual(out.pruned_rows, 2, out.stderr_lines)
+            self.assertEqual([call.args[0] for call in handles.call_args_list], [first, second, first, second, second])
+
+        # Only the other profile has a live descendant. Losing it must trip the global breaker.
+        for acp in acps:
+            (acp / "conversations" / "11111111-1111-1111-1111-111111111111.db").unlink()
+        child = "11111111-1111-1111-1111-222222222222"
+        (second / "conversations" / f"{child}.db").write_bytes(b"child")
+        conn = sqlite3.connect(second / "conversation_summaries.db")
+        try:
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, '', 1, '', ?)",
+                         (child, "11111111-1111-1111-1111-111111111111"))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(mod.reverify_before_execute(t, tr, chosen, skip_lsof=True)[0], chosen)
+        with mock.patch.object(mod, "inspect_owner_mismatch", side_effect=lambda db, path: "wrong uid" if path == second else None):
+            with self.assertRaises(mod.OwnerMismatchError):
+                mod.reverify_before_execute(t, tr, chosen, skip_lsof=True)
+        (second / "conversations" / f"{child}.db").unlink()
+        with self.assertRaisesRegex(mod.ContractError, "circuit breaker"):
+            mod.reverify_before_execute(t, tr, chosen, skip_lsof=True)
 
     def test_index_backup_data_version(self):
         uid = "33333333-3333-3333-3333-000000000001"
