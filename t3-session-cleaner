@@ -288,6 +288,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "skip_idx_unverified": "已跳过索引清理：无法确认 T3 是否已退出（{err}）。",
         "skip_idx_staging": "已跳过索引清理：Profile {p} 存在残留暂存目录 {path}，请先处理。",
         "skip_idx_staging_err": "已跳过索引清理：Profile {p} 无法检查暂存目录（{err}）。",
+        "skip_idx_read_err": "已跳过索引清理：Profile {p} 读取 conversation_summaries.db 失败（{err}）。",
         "skip_idx_after_err": "已跳过全部索引清理：本次文件清理存在失败项，为保护未完成数据暂不改库。",
         "reverify_blocked": "复检已拦截：{uid} ({title}) — {reason}",
         "rev_removed": "文件已不存在",
@@ -316,6 +317,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_owner_mismatch": "备份期间数据属主发生变化（{err}）",
         "prune_err_sdb_changed": "备份期间 conversation_summaries.db 已被替换或移除",
         "prune_err_pb_changed": "备份期间 jetbox_summaries_proto.pb 已发生变化",
+        "prune_err_staging_leftover": "备份期间检测到残留暂存目录 {path}",
+        "prune_err_staging_err": "备份后无法检查暂存目录（{err}）",
         "no_work": "没有可执行的清理项。",
         "confirm_nontty": "ERROR: 非交互终端下执行 --apply 必须显式传入 -y / --yes。",
         "confirm_trash_prompt": "  确认打包移入废纸篓？[y/N]：",
@@ -520,6 +523,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "skip_idx_unverified": "Skipped index prune: cannot verify T3 is closed ({err}).",
         "skip_idx_staging": "Skipped index prune: profile {p} has leftover staging dir {path}.",
         "skip_idx_staging_err": "Skipped index prune: cannot inspect staging directory for profile {p} ({err}).",
+        "skip_idx_read_err": "Skipped index prune: failed to read conversation_summaries.db for profile {p} ({err}).",
         "skip_idx_after_err": "Skipped all index pruning because file cleanup had failure(s).",
         "reverify_blocked": "Blocked by live re-check: {uid} ({title}) — {reason}",
         "rev_removed": "already removed",
@@ -548,6 +552,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_owner_mismatch": "data ownership changed during backup ({err})",
         "prune_err_sdb_changed": "conversation_summaries.db was replaced or removed during backup",
         "prune_err_pb_changed": "jetbox_summaries_proto.pb changed during backup",
+        "prune_err_staging_leftover": "leftover staging directory detected after backup ({path})",
+        "prune_err_staging_err": "cannot inspect staging directory after backup ({err})",
         "no_work": "Nothing to clean.",
         "confirm_nontty": "ERROR: non-interactive --apply requires -y / --yes.",
         "confirm_trash_prompt": "  Move bundled folder to Trash? [y/N]: ",
@@ -2883,6 +2889,16 @@ def prune_summaries_db(
         raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(proc_err)), backup_name)
     if proc_open:
         raise SummariesPruneError(t("prune_err_started_open", err="agy"), backup_name)
+    stg_leftovers, stg_err = scan_staging_leftovers(acp_dir)
+    if stg_err:
+        raise SummariesPruneError(
+            t("prune_err_staging_err", err=sanitize_message_text(stg_err)), backup_name
+        )
+    if stg_leftovers:
+        raise SummariesPruneError(
+            t("prune_err_staging_leftover", path=escape_display_path(str(acp_dir.parent / ".t3-clean-staging"))),
+            backup_name,
+        )
     if orig_pb_bytes is not None:
         try:
             jpb_st = jpb.lstat()
@@ -4561,6 +4577,15 @@ def _run_cleanup(
                         continue
                     cleaned_here = cleaned_uuids_by_acp.get(rep.acp_dir, set())
                     if prune_only_cleaned and not cleaned_here:
+                        continue
+                    if rep.summaries_read_error:
+                        add_warn(
+                            tr(
+                                "skip_idx_read_err",
+                                p=sanitize_display_text(rep.profile_name)[:12],
+                                err=sanitize_display_text(rep.summaries_read_error),
+                            )
+                        )
                         continue
                     candidates = set() if prune_only_cleaned else set(rep.orphan_summary_ids)
                     candidates |= cleaned_here & rep.summary_ids
