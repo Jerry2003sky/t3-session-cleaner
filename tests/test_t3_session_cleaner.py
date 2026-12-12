@@ -3833,7 +3833,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         stub = make_stub_trash(self.root / "bin_restore_cols", trash_dir)
         fake_proc = self._make_fake_proc("fake_proc_restore_cols")
         with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(stub), "T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False):
-            deleted, removed_pb, bname = mod.prune_summaries_db(acp, [u_orphan], skip_lsof=True)
+            deleted, removed_pb, bname = mod.prune_summaries_db(acp, [u_orphan], cleaned_ids={u_orphan}, skip_lsof=True)
         self.assertEqual((deleted, removed_pb), (1, 1))
         restore_sh = trash_dir / bname / "restore.sh"
         run_env = {**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)}
@@ -4473,11 +4473,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                 def __init__(self, inner):
                     self._inner = inner
 
-                def cursor(self):
-                    return self._inner.cursor()
-
-                def commit(self):
-                    return self._inner.commit()
+                def __getattr__(self, key):
+                    return getattr(self._inner, key)
 
                 def close(self):
                     self._inner.close()
@@ -4499,6 +4496,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                     t_idx, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
                 )
             self.assertEqual(out_i.exit_code, 130, f"[{stage}] expected 130, stderr={out_i.stderr_lines}")
+            self.assertEqual(out_i.pruned_rows, 1)
+            self.assertTrue(any(kind == "err" and "committed" in msg for kind, msg in out_i.display_items))
             err_i = "\n".join(out_i.stderr_lines)
             self.assertIn("t3-session-cleaner-summaries-backup-", err_i, f"[{stage}] stderr missing backup name: {err_i}")
             # Profile 2 must not be touched after profile 1 was interrupted.
@@ -5855,6 +5854,115 @@ class TestT3SessionCleaner(unittest.TestCase):
         int_txt = strip_ansi("".join(caps_int))
         self.assertEqual(int_txt.count(f"Remote account: {exp_id}"), 1, int_txt)
         self.assertEqual(int_txt.count(f"T3 data root: {t_int.resolve()}"), 1, int_txt)
+
+    def test_index_backup_data_version(self):
+        uid = "33333333-3333-3333-3333-000000000001"
+        t = self.root / "idx_version"
+        acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(uid,))
+        acp = acps[0]
+        db = acp / "conversation_summaries.db"
+        pb = acp / mod.JETBOX_SUMMARIES_FILENAME
+        original = self._pb_summary_entry(uid, b"old")
+        pb.write_bytes(original)
+        backup = mod.backup_summaries_to_trash
+
+        def update_after_backup(*args, **kwargs):
+            name = backup(*args, **kwargs)
+            conn = sqlite3.connect(db)
+            try:
+                conn.execute("UPDATE conversation_summaries SET title='new', step_count=7 WHERE conversation_id=?", (uid,))
+                conn.commit()
+            finally:
+                conn.close()
+            return name
+
+        with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=update_after_backup):
+            with self.assertRaises(mod.SummariesPruneError) as ctx:
+                mod.prune_summaries_db(acp, [uid], cleaned_ids={uid}, skip_lsof=True)
+        self.assertIn("conversation_summaries.db changed", ctx.exception.reason)
+        self.assertTrue((self.trash_dir / ctx.exception.backup_name / db.name).is_file())
+        self.assertEqual(mod.read_summary_index(acp)[1][uid].step_count, 7)
+        self.assertEqual(pb.read_bytes(), original)
+
+    def test_index_rechecks_profile_evidence(self):
+        uid = "33333333-3333-3333-3333-000000000001"
+        extra = "33333333-3333-3333-3333-000000000002"
+        backup = mod.backup_summaries_to_trash
+        for case in ("disk", "active", "no_evidence", "contract"):
+            with self.subTest(case=case):
+                t = self.root / case
+                acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(uid,), multi_profile=True)
+                first, second = acps
+                pb = second / mod.JETBOX_SUMMARIES_FILENAME
+                original = self._pb_summary_entry(uid, b"old")
+                pb.write_bytes(original)
+
+                def change_second(acp, **kwargs):
+                    name = backup(acp, **kwargs)
+                    if acp == first:
+                        if case == "disk":
+                            (second / "conversations" / f"{uid}.db").write_bytes(b"new")
+                        elif case == "active":
+                            sub = second / "brain" / "11111111-1111-1111-1111-111111111111" / ".system_generated" / "subagents"
+                            sub.mkdir(parents=True)
+                            (sub / f"{uid}.json").write_text("{}")
+                        elif case == "contract":
+                            (t / "userdata" / "statev3.sqlite").touch()
+                        else:
+                            conn = sqlite3.connect(second / "conversation_summaries.db")
+                            try:
+                                conn.execute("UPDATE conversation_summaries SET step_count=7 WHERE conversation_id=?", (uid,))
+                                conn.execute("INSERT INTO conversation_summaries VALUES (?, '', 0, '', '')", (extra,))
+                                conn.commit()
+                            finally:
+                                conn.close()
+                    return name
+
+                with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=change_second):
+                    out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                self.assertEqual(out.exit_code, 2 if case == "contract" else 0, out.stderr_lines)
+                if case != "contract":
+                    self.assertEqual(out.pruned_rows, 1)
+                rows = mod.read_summary_index(second)[1]
+                self.assertIn(uid, rows)
+                if case == "no_evidence":
+                    self.assertIn(extra, rows)
+                self.assertEqual(pb.read_bytes(), original)
+
+    def test_index_session_returns_during_own_backup(self):
+        uid = "33333333-3333-3333-3333-000000000001"
+        t = self.root / "idx_return"
+        acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(uid,))
+        acp = acps[0]
+        backup = mod.backup_summaries_to_trash
+
+        def restore_file(*args, **kwargs):
+            name = backup(*args, **kwargs)
+            (acp / "conversations" / f"{uid}.db").write_bytes(b"restored")
+            return name
+
+        with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=restore_file):
+            out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("zh"))
+        self.assertIn(uid, mod.read_summary_index(acp)[1])
+        self.assertEqual(out.exit_code, 1)
+        self.assertTrue(any("t3-session-cleaner-summaries-backup-" in msg for _, msg in out.display_items))
+
+    def test_index_partial_commit(self):
+        uid = "33333333-3333-3333-3333-000000000001"
+        t = self.root / "idx_partial"
+        acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(uid,))
+        pb = acps[0] / mod.JETBOX_SUMMARIES_FILENAME
+        original = self._pb_summary_entry(uid, b"old")
+        pb.write_bytes(original)
+        with mock.patch.object(mod, "_write_bytes_atomic", side_effect=OSError("disk full")):
+            out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        self.assertEqual(out.exit_code, 1)
+        self.assertNotIn(uid, mod.read_summary_index(acps[0])[1])
+        self.assertEqual(pb.read_bytes(), original)
+        self.assertEqual(out.pruned_rows, 1)
+        self.assertIn("committed", " ".join(out.stderr_lines))
+        self.assertTrue(any(kind == "err" and "committed" in msg and pb.name in msg for kind, msg in out.display_items))
+        self.assertIn("t3-session-cleaner-summaries-backup-", " ".join(out.stdout_lines + out.stderr_lines))
 
     def test_post_backup_staging_recheck_blocks_index_mutation(self):
         u_act = "11111111-1111-1111-1111-111111111111"
