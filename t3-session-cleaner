@@ -50,6 +50,7 @@ import tty
 import unicodedata
 import urllib.parse
 import zlib
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -315,7 +316,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_unverified": "备份后无法确认 T3 是否已退出（{err}）",
         "prune_err_started_open": "备份期间检测到 T3 Code 已启动或文件被占用（{err}）",
         "prune_err_owner_mismatch": "备份期间数据属主发生变化（{err}）",
-        "prune_err_sdb_changed": "备份期间 conversation_summaries.db 已被替换或移除",
+        "prune_err_sdb_changed": "备份期间 conversation_summaries.db 已发生变化",
+        "prune_err_scope": "备份期间会话状态或索引清理依据发生变化，已停止清理该 Profile",
+        "prune_err_partial": "SQLite 已提交删除 {n} 行，未能确认 jetbox_summaries_proto.pb 更新完成（{err}）。请检查备份。",
         "prune_err_pb_changed": "备份期间 jetbox_summaries_proto.pb 已发生变化",
         "prune_err_staging_leftover": "备份期间检测到残留暂存目录 {path}",
         "prune_err_staging_err": "备份后无法检查暂存目录（{err}）",
@@ -550,7 +553,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_unverified": "cannot verify T3 is closed after backup ({err})",
         "prune_err_started_open": "T3 Code started during backup ({err})",
         "prune_err_owner_mismatch": "data ownership changed during backup ({err})",
-        "prune_err_sdb_changed": "conversation_summaries.db was replaced or removed during backup",
+        "prune_err_sdb_changed": "conversation_summaries.db changed during backup",
+        "prune_err_scope": "Session or index eligibility changed during backup. Stopped pruning this profile.",
+        "prune_err_partial": "SQLite committed deletion of {n} row(s). Could not confirm the jetbox_summaries_proto.pb update ({err}). Check the backup.",
         "prune_err_pb_changed": "jetbox_summaries_proto.pb changed during backup",
         "prune_err_staging_leftover": "leftover staging directory detected after backup ({path})",
         "prune_err_staging_err": "cannot inspect staging directory after backup ({err})",
@@ -687,16 +692,18 @@ class UncertainTrashError(RuntimeError):
 
 
 class SummariesPruneError(RuntimeError):
-    """Raised when DELETE fails on conversation_summaries.db after backup succeeded."""
+    """Index cleanup failed after backup, possibly after the SQLite commit."""
 
     def __init__(
-        self, reason: str, backup_name: str, *, interrupted: bool = False, fail_closed: bool = False
+        self, reason: str, backup_name: str, *, interrupted: bool = False, fail_closed: bool = False,
+        committed_rows: int = 0,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.backup_name = backup_name
         self.interrupted = interrupted
         self.fail_closed = fail_closed
+        self.committed_rows = committed_rows
 
 
 @dataclass
@@ -1664,11 +1671,15 @@ def _darwin_inspect_open_handles(acp_dir: Path) -> Tuple[Set[str], bool, Optiona
         return set(), True, res.stderr.strip() or f"lsof exited with code {res.returncode}"
     open_uuids: Set[str] = set()
     summaries_open = False
+    own_process = False
     for line in res.stdout.splitlines():
+        if line.startswith("p"):
+            own_process = line[1:] == str(os.getpid())
         if not line.startswith("n"):
             continue
         p = line[1:]
-        if "conversation_summaries.db" in p or JETBOX_SUMMARIES_FILENAME in p:
+        # The data_version observer stays open during post-backup verification.
+        if not own_process and ("conversation_summaries.db" in p or JETBOX_SUMMARIES_FILENAME in p):
             summaries_open = True
         if "/conversations/" in p or "/brain/" in p or "/annotations/" in p:
             open_uuids.update(UUID_RE.findall(p))
@@ -2818,6 +2829,7 @@ def prune_summaries_db(
     acp_dir: Path,
     remove_ids: List[str],
     *,
+    cleaned_ids: Optional[Set[str]] = None,
     multi_profile: bool = False,
     skip_lsof: bool = False,
     tr: Optional[Translator] = None,
@@ -2842,12 +2854,6 @@ def prune_summaries_db(
         raise ContractError("conversation_summaries.db is not a regular file; skipped index prune.")
     sdb_ident = (sdb_st.st_dev, sdb_st.st_ino)
 
-    ro_conn = open_readonly_sqlite(sdb)
-    try:
-        verify_summaries_contract(ro_conn)
-    finally:
-        ro_conn.close()
-
     jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
     remove_set = set(remove_ids)
     orig_pb_bytes: Optional[bytes] = None
@@ -2864,31 +2870,84 @@ def prune_summaries_db(
             removed_pb_summaries = sum(1 for fn, k, _ in pb_entries if fn == 1 and k in remove_set)
             removed_pb_count = removed_pb_summaries or (len(pb_entries) - len(kept_chunks))
 
-    backup_name = backup_summaries_to_trash(
-        acp_dir, multi_profile=multi_profile, include_jetbox=(kept_pb_bytes is not None), tr=tr
-    )
-    # Re-check T3/agy ownership and target file identities right after backup so concurrent changes block writes cleanly.
-    owner_err_post = inspect_owner_mismatch(userdata_dir / "statev2.sqlite", acp_dir)
-    if owner_err_post:
-        raise SummariesPruneError(
-            t("prune_err_owner_mismatch", err=sanitize_display_text(owner_err_post)), backup_name, fail_closed=True
+    # data_version is comparable only on the same connection. Keep the observer
+    # open until BEGIN IMMEDIATE excludes further writers, including WAL writers.
+    with closing(open_readonly_sqlite(sdb)) as observer:
+        version = observer.execute("PRAGMA data_version").fetchone()[0]
+        verify_summaries_contract(observer)
+        backup_name = backup_summaries_to_trash(
+            acp_dir, multi_profile=multi_profile, include_jetbox=(kept_pb_bytes is not None), tr=tr
         )
+        committed = None
+        try:
+            _verify_index_after_backup(
+                acp_dir, sdb_ident, orig_pb_bytes, backup_name, skip_lsof, t,
+                remove_set, cleaned_ids or set(),
+            )
+            sdb_uri = f"file:{urllib.parse.quote(sdb.resolve().as_posix(), safe='/')}?mode=rw"
+            with closing(sqlite3.connect(sdb_uri, uri=True, timeout=5.0)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if observer.execute("PRAGMA data_version").fetchone()[0] != version:
+                    raise SummariesPruneError(t("prune_err_sdb_changed"), backup_name)
+                verify_summaries_contract(conn)
+                cur = conn.cursor()
+                deleted = 0
+                for i in range(0, len(remove_ids), 400):
+                    batch = remove_ids[i : i + 400]
+                    cur.execute(
+                        f"DELETE FROM conversation_summaries WHERE conversation_id IN ({','.join('?' for _ in batch)})",
+                        batch,
+                    )
+                    deleted += cur.rowcount
+                conn.commit()
+                committed = deleted
+            if kept_pb_bytes is not None:
+                _write_bytes_atomic(jpb, kept_pb_bytes)
+        except SummariesPruneError:
+            raise
+        except (KeyboardInterrupt, Exception) as exc:
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            msg = t("err_interrupted") if interrupted else str(exc)
+            if committed is not None and kept_pb_bytes is not None:
+                msg = t("prune_err_partial", n=committed, err=msg)
+            raise SummariesPruneError(
+                msg, backup_name, interrupted=interrupted, fail_closed=isinstance(exc, ContractError),
+                committed_rows=committed or 0,
+            ) from exc
+
+    return deleted, removed_pb_count, backup_name
+
+
+def _verify_index_after_backup(
+    acp_dir: Path, sdb_ident: Tuple[int, int], orig_pb_bytes: Optional[bytes],
+    backup_name: str, skip_lsof: bool, t: Translator, remove_ids: Set[str], cleaned_ids: Set[str],
+) -> None:
+    userdata_dir = acp_dir.parents[3]
+    sdb = acp_dir / "conversation_summaries.db"
+    jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
+    _, reports = build_plan(
+        userdata_dir.parent, include_superseded=True, include_unknown=True, min_age_hours=0, skip_lsof=skip_lsof,
+    )
+    for rep in reports:
+        if rep.owner_mismatch_error:
+            raise SummariesPruneError(
+                t("prune_err_owner_mismatch", err=sanitize_display_text(rep.owner_mismatch_error)), backup_name,
+                fail_closed=True,
+            )
+    current = next((rep for rep in reports if rep.acp_dir == acp_dir), None)
+    if current is None or not remove_ids <= _index_candidates(current, cleaned_ids, False):
+        raise SummariesPruneError(t("prune_err_scope"), backup_name)
     owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
     if owner_busy:
         raise SummariesPruneError(t("prune_err_started_lock"), backup_name)
     if owner_err:
         raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(owner_err)), backup_name)
-    if platform_family() == "darwin" and not (userdata_dir / OWNER_LOCK_FILENAME).exists() and not skip_lsof:
-        state_open, state_err = inspect_file_open(userdata_dir / "statev2.sqlite")
-        if state_err:
-            raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(state_err)), backup_name)
-        if state_open:
-            raise SummariesPruneError(t("prune_err_started_open", err="statev2.sqlite"), backup_name)
-    proc_open, proc_err = is_profile_in_use_by_process(acp_dir.parent)
-    if proc_err:
-        raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(proc_err)), backup_name)
-    if proc_open:
-        raise SummariesPruneError(t("prune_err_started_open", err="agy"), backup_name)
+    busy, err = _index_usage(current)
+    if err:
+        raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(err)), backup_name)
+    if busy:
+        source = "statev2.sqlite" if current.t3_db_open else ("conversation_summaries.db / .pb" if current.summaries_open else "agy")
+        raise SummariesPruneError(t("prune_err_started_open", err=source), backup_name)
     stg_leftovers, stg_err = scan_staging_leftovers(acp_dir)
     if stg_err:
         raise SummariesPruneError(
@@ -2924,38 +2983,6 @@ def prune_summaries_db(
         or (sdb_st_after.st_dev, sdb_st_after.st_ino) != sdb_ident
     ):
         raise SummariesPruneError(t("prune_err_sdb_changed"), backup_name)
-
-    sdb_uri = f"file:{urllib.parse.quote(sdb.resolve().as_posix(), safe='/')}?mode=rw"
-    conn: Optional[sqlite3.Connection] = None
-    in_pb_stage = False
-    try:
-        conn = sqlite3.connect(sdb_uri, uri=True, timeout=5.0)
-        cur = conn.cursor()
-        deleted = 0
-        for i in range(0, len(remove_ids), 400):
-            batch = remove_ids[i : i + 400]
-            cur.execute(
-                f"DELETE FROM conversation_summaries WHERE conversation_id IN ({','.join('?' for _ in batch)})",
-                batch,
-            )
-            deleted += cur.rowcount
-        conn.commit()
-        conn.close()
-        conn = None
-        if kept_pb_bytes is not None:
-            in_pb_stage = True
-            _write_bytes_atomic(jpb, kept_pb_bytes)
-    except KeyboardInterrupt as exc:
-        msg = f"{JETBOX_SUMMARIES_FILENAME}: {t('err_interrupted')}" if in_pb_stage else t("err_interrupted")
-        raise SummariesPruneError(msg, backup_name, interrupted=True) from exc
-    except Exception as exc:
-        msg = f"{JETBOX_SUMMARIES_FILENAME}: {exc}" if in_pb_stage else str(exc)
-        raise SummariesPruneError(msg, backup_name) from exc
-    finally:
-        if conn is not None:
-            conn.close()
-
-    return deleted, removed_pb_count, backup_name
 
 
 # ------------------------- Plan building & live re-verification -------------------------
@@ -3891,6 +3918,14 @@ class MenuSnapshot:
         return self.del_old + self.del_recent + self.superseded
 
 
+def _index_usage(rep: ProfileReport) -> Tuple[bool, Optional[str]]:
+    proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
+    return (
+        rep.t3_db_open or rep.summaries_open or (proc_open and not proc_err),
+        rep.t3_lsof_error or rep.lsof_error or proc_err,
+    )
+
+
 def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     all_s = [s for rep in reports for s in rep.sessions]
     in_use = False
@@ -3899,13 +3934,10 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     for rep in reports:
         if owner_mismatch_error is None and rep.owner_mismatch_error:
             owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
-        proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
-        if rep.t3_db_open or rep.summaries_open or (proc_open and not proc_err):
-            in_use = True
-        if unverified_reason is None:
-            raw_reason = rep.t3_lsof_error or rep.lsof_error or proc_err
-            if raw_reason:
-                unverified_reason = sanitize_display_text(raw_reason) or "process/open-file check failed"
+        busy, raw_reason = _index_usage(rep)
+        in_use = in_use or busy
+        if unverified_reason is None and raw_reason:
+            unverified_reason = sanitize_display_text(raw_reason) or "process/open-file check failed"
     return MenuSnapshot(
         all_sessions=all_s,
         total_bytes=sum(s.size_bytes for s in all_s),
@@ -4414,6 +4446,64 @@ def confirm_execution(
         return "no"
 
 
+def _index_candidates(rep: ProfileReport, cleaned: Set[str], only_cleaned: bool) -> Set[str]:
+    ids = cleaned & rep.summary_ids
+    if not only_cleaned:
+        ids.update(rep.orphan_summary_ids)
+    return ids - rep.active_ids - {s.uuid for s in rep.sessions}
+
+
+def _index_jobs(
+    t3_home: Path, cleaned: Dict[Path, Set[str]], tr: Translator, *,
+    only_cleaned: bool, skip_lsof: bool, min_age_hours: float,
+) -> Iterable[Tuple[ProfileReport, List[str], bool]]:
+    def scan() -> Dict[Path, ProfileReport]:
+        _, reports = build_plan(
+            t3_home, include_superseded=True, include_unknown=True,
+            min_age_hours=min_age_hours, skip_lsof=skip_lsof,
+        )
+        for rep in reports:
+            if rep.owner_mismatch_error:
+                raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(rep.owner_mismatch_error)))
+        return {rep.acp_dir: rep for rep in reports}
+
+    initial = scan()
+    rescan = False
+    for path, rep in initial.items():
+        here = cleaned.get(path, set())
+        if not rep.summaries_db_exists or (only_cleaned and not here):
+            continue
+        ids = _index_candidates(rep, here, only_cleaned)
+        if not ids and not rep.summaries_read_error:
+            continue
+        if rescan:
+            # Revalidate after earlier backups without adding newly eligible rows.
+            current = scan().get(path)
+            if current is None:
+                continue
+            rep = current
+            ids.intersection_update(_index_candidates(rep, here, only_cleaned))
+        if ids or rep.summaries_read_error:
+            yield rep, sorted(ids), len(initial) > 1
+            rescan = True
+
+
+def _index_skip_reason(rep: ProfileReport, tr: Translator) -> Optional[str]:
+    profile = sanitize_display_text(rep.profile_name)[:12]
+    if rep.summaries_read_error:
+        return tr("skip_idx_read_err", p=profile, err=sanitize_display_text(rep.summaries_read_error))
+    if rep.staging_error:
+        return tr("skip_idx_staging_err", p=profile, err=sanitize_message_text(rep.staging_error))
+    if rep.staging_leftovers:
+        return tr("skip_idx_staging", p=profile, path=escape_display_path(str(rep.acp_dir.parent / ".t3-clean-staging")))
+    busy, err = _index_usage(rep)
+    if busy:
+        return tr("skip_idx_busy", p=profile)
+    if err:
+        return tr("skip_idx_unverified", err=sanitize_display_text(err) or "process/open-file check failed")
+    return None
+
+
 def _run_cleanup(
     t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
@@ -4546,13 +4636,53 @@ def _run_cleanup(
         if any_file_error:
             add_warn(tr("skip_idx_after_err"))
         else:
-            fresh_reports: List[ProfileReport] = []
             try:
-                # Full rescan: same contract check, subagent expansion, circuit breaker and lsof as the preview.
-                _, fresh_reports = build_plan(
-                    t3_home, include_superseded=True, include_unknown=True,
-                    min_age_hours=min_age_hours, skip_lsof=skip_lsof,
-                )
+                for rep, safe_ids, multi_profile in _index_jobs(
+                    t3_home, cleaned_uuids_by_acp, tr, only_cleaned=prune_only_cleaned,
+                    skip_lsof=skip_lsof, min_age_hours=min_age_hours,
+                ):
+                    reason = _index_skip_reason(rep, tr)
+                    if reason:
+                        add_warn(reason)
+                        continue
+                    try:
+                        removed_rows, removed_proto, backup_name = prune_summaries_db(
+                            rep.acp_dir, safe_ids, cleaned_ids=cleaned_uuids_by_acp.get(rep.acp_dir),
+                            multi_profile=multi_profile, skip_lsof=skip_lsof, tr=tr,
+                        )
+                        out.pruned_rows += removed_rows
+                        if removed_proto > 0:
+                            add_ok(tr("pruned_rows_with_proto", n=removed_rows, p=removed_proto))
+                        else:
+                            add_ok(tr("pruned_rows", n=removed_rows))
+                        if backup_name:
+                            clean_bak = escape_display_path(backup_name)
+                            out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}")
+                            out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
+                    except OwnerMismatchError as exc:
+                        add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+                        break
+                    except ContractError as exc:
+                        add_warn(str(exc), full_yellow=True)
+                    except SummariesPruneError as exc:
+                        out.pruned_rows += exc.committed_rows
+                        code = 130 if exc.interrupted else (2 if exc.fail_closed else 1)
+                        add_err(f"conversation_summaries.db: {exc.reason}", code=code)
+                        if exc.backup_name:
+                            clean_bak = escape_display_path(exc.backup_name)
+                            bak_styled = f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}"
+                            if exc.interrupted or exc.fail_closed:
+                                out.stderr_lines.append(bak_styled)
+                            else:
+                                out.stdout_lines.append(bak_styled)
+                            out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
+                        if exc.interrupted:
+                            interrupted = True
+                            break
+                        if exc.fail_closed:
+                            break
+                    except Exception as exc:
+                        add_err(f"conversation_summaries.db: {exc}")
             except KeyboardInterrupt:
                 add_err(tr("err_interrupted"), code=130)
                 interrupted = True
@@ -4560,107 +4690,6 @@ def _run_cleanup(
                 add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
             except Exception as exc:
                 add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
-
-            if fresh_reports and not interrupted:
-                owner_err_rep = next((r for r in fresh_reports if r.owner_mismatch_error), None)
-                if owner_err_rep is not None:
-                    add_err(
-                        tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err_rep.owner_mismatch_error or "")),
-                        code=2,
-                        prefix=st.bold_red("ERROR (fail-closed): "),
-                    )
-                    fresh_reports = []
-            if fresh_reports and not interrupted:
-                multi_profile = len(fresh_reports) > 1
-                for rep in fresh_reports:
-                    if not rep.summaries_db_exists:
-                        continue
-                    cleaned_here = cleaned_uuids_by_acp.get(rep.acp_dir, set())
-                    if prune_only_cleaned and not cleaned_here:
-                        continue
-                    if rep.summaries_read_error:
-                        add_warn(
-                            tr(
-                                "skip_idx_read_err",
-                                p=sanitize_display_text(rep.profile_name)[:12],
-                                err=sanitize_display_text(rep.summaries_read_error),
-                            )
-                        )
-                        continue
-                    candidates = set() if prune_only_cleaned else set(rep.orphan_summary_ids)
-                    candidates |= cleaned_here & rep.summary_ids
-                    safe_ids = sorted(candidates - rep.active_ids - {s.uuid for s in rep.sessions})
-                    if not safe_ids:
-                        continue
-
-                    if rep.staging_error:
-                        add_warn(
-                            tr(
-                                "skip_idx_staging_err",
-                                p=sanitize_display_text(rep.profile_name)[:12],
-                                err=sanitize_message_text(rep.staging_error),
-                            )
-                        )
-                        continue
-                    if rep.staging_leftovers:
-                        add_warn(
-                            tr(
-                                "skip_idx_staging",
-                                p=sanitize_display_text(rep.profile_name)[:12],
-                                path=escape_display_path(str(rep.acp_dir.parent / ".t3-clean-staging")),
-                            )
-                        )
-                        continue
-
-                    proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
-                    if rep.t3_db_open or rep.summaries_open or (proc_open and not proc_err):
-                        add_warn(tr("skip_idx_busy", p=sanitize_display_text(rep.profile_name)[:12]))
-                    elif rep.t3_lsof_error or rep.lsof_error or proc_err:
-                        raw_err = rep.t3_lsof_error or rep.lsof_error or proc_err
-                        add_warn(
-                            tr("skip_idx_unverified", err=sanitize_display_text(raw_err) or "process/open-file check failed")
-                        )
-                    else:
-                        try:
-                            removed_rows, removed_proto, backup_name = prune_summaries_db(
-                                rep.acp_dir, safe_ids, multi_profile=multi_profile, skip_lsof=skip_lsof, tr=tr
-                            )
-                            out.pruned_rows += removed_rows
-                            if removed_proto > 0:
-                                add_ok(tr("pruned_rows_with_proto", n=removed_rows, p=removed_proto))
-                            else:
-                                add_ok(tr("pruned_rows", n=removed_rows))
-                            if backup_name:
-                                clean_bak = escape_display_path(backup_name)
-                                out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}")
-                                out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
-                        except OwnerMismatchError as exc:
-                            add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-                            break
-                        except ContractError as exc:
-                            add_warn(str(exc), full_yellow=True)
-                        except SummariesPruneError as exc:
-                            code = 130 if exc.interrupted else (2 if exc.fail_closed else 1)
-                            add_err(f"conversation_summaries.db: {exc.reason}", code=code)
-                            if exc.backup_name:
-                                clean_bak = escape_display_path(exc.backup_name)
-                                bak_styled = f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}"
-                                if exc.interrupted or exc.fail_closed:
-                                    out.stderr_lines.append(bak_styled)
-                                else:
-                                    out.stdout_lines.append(bak_styled)
-                                out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
-                            if exc.interrupted:
-                                interrupted = True
-                                break
-                            if exc.fail_closed:
-                                break
-                        except KeyboardInterrupt:
-                            add_err(tr("err_interrupted"), code=130)
-                            interrupted = True
-                            break
-                        except Exception as exc:
-                            add_err(f"conversation_summaries.db: {exc}")
 
     if (chosen or not prune_summaries) and not interrupted:
         out.stdout_lines.append("\n" + tr("done_trash", n=st.hi(str(out.cleaned_count)), sz=st.green(format_bytes(out.cleaned_bytes))))
