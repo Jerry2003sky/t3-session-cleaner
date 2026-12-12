@@ -99,7 +99,7 @@ SCRIPT_VERSION_RE = re.compile(r'^__version__\s*=\s*"(\d+\.\d+\.\d+)"\s*$', re.M
 SHA256_SUM_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](?:\./)?t3-session-cleaner$")
 SSH_REMOTE_CMD_MAX_BYTES = 102400
 SSH_SIMPLE_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]+")
-SSH_REMOTE_PYTHON_RE = re.compile(r"[A-Za-z0-9_./+-]+")
+SSH_REMOTE_PYTHON_RE = re.compile(r"[A-Za-z0-9_./@+-]+")
 SSH_EXIT_OK = 80
 SSH_EXIT_ERR = 81
 SSH_EXIT_FAIL_CLOSED = 82
@@ -140,11 +140,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "idx_unverified": "无法确认状态",
         "idx_owner": "属主不匹配",
         "idx_staging": "有暂存残留",
+        "idx_staging_err": "暂存异常",
+        "idx_read_err": "读取失败",
         "idx_ready": "可清理",
         "idx_clean": "已干净",
         "locked_warn": "有 {n} 个会话正被进程占用，将自动跳过",
         "staging_warn_restore": "发现残留暂存包：{path}（先运行其中的 restore.sh，确认还原后再删除该目录）",
         "staging_warn_plain": "发现残留暂存项：{path}（请先检查内容，勿直接删除）",
+        "staging_warn_err": "无法检查暂存目录：{err}（已暂禁该 Profile 的索引清理）",
         "act_std": "标准清理",
         "act_std_desc": "清理已删对话 (>{h}h)",
         "act_std_desc_idx": "已删对话 (>{h}h) 及对应索引",
@@ -185,6 +188,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_idx_unverified": "无法确认 T3 是否已退出（{err}），暂不清理索引。",
         "notice_owner_mismatch": "数据属主与当前账号不一致（{err}），已禁用清理与索引改写；请切换到数据属主账号运行（勿用 sudo）。",
         "notice_idx_staging": "检测到残留暂存目录 .t3-clean-staging，请先处理后再清理索引。",
+        "notice_idx_staging_err": "无法检查暂存目录 .t3-clean-staging（{err}），暂不清理索引。",
+        "notice_idx_read_err": "conversation_summaries.db 读取失败（{err}），无法确认索引状态。",
         "notice_none_sel": "未选中任何项目。",
         "notice_cancelled": "已取消操作。",
         "notice_refreshed": "已重新扫描磁盘与运行状态。",
@@ -196,6 +201,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_idx_busy": "同步删索引: T3 运行中",
         "v_custom_idx_unverified": "同步删索引: 无法确认状态",
         "v_custom_idx_staging": "同步删索引: 暂存阻断",
+        "v_custom_idx_staging_err": "同步删索引: 暂存异常",
+        "v_custom_idx_read_err": "同步删索引: 索引异常",
         "v_custom_empty": "当前没有非活跃会话，按 s 可查看活跃会话",
         "v_details_title": "全部本地会话",
         "v_details_empty": "当前没有任何 Antigravity 本地会话",
@@ -208,6 +215,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_busy": "T3 运行中，暂不清理对应的 {n} 条索引（退出 T3 后可清理）",
         "v_confirm_idx_unverified": "无法确认 T3 是否已退出（{err}），暂不清理对应的 {n} 条索引",
         "v_confirm_idx_staging": "存在暂存残留，暂不清理对应的 summaries.db 索引",
+        "v_confirm_idx_staging_err": "无法检查暂存目录，暂不清理对应的 summaries.db 索引",
         "v_confirm_ok": "确认清理并打包移入废纸篓",
         "v_confirm_cancel": "取消，返回主菜单",
         "v_result_title_warn": "清理完成（含提示）",
@@ -244,6 +252,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_unknown": "无线程关联",
         "note_locked": "占用中",
         "note_cooldown": "冷静期内",
+        "note_idx_read_err": "索引读取失败",
         "note_deleted_on": "{d} 已删",
         "cli_preview": "预览模式 · 只读",
         "cli_apply_trash": "执行清理 · 废纸篓",
@@ -261,6 +270,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "cli_no_free": "当前无待释放项",
         "cli_idx_left": "失效索引：{n} 条记录（每条 <1 KB，退出 T3 后可用 --prune-summaries 清理）",
         "cli_idx_clean": "失效索引：已干净（0 条记录）",
+        "cli_idx_read_err": "索引读取失败：{err}（已暂禁该 Profile 的未关联会话清理）",
         "exit_clean": "已退出，未改动任何文件。",
         "done_trash": "完成：打包移入废纸篓 {n} 个会话，释放 {sz}。",
         "trashed_bundle": "已打包移入废纸篓：{name}（内含 manifest.json 与 restore.sh）",
@@ -277,6 +287,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "skip_idx_busy": "已跳过索引清理：Profile {p} 正被运行中的 T3/agy 使用，请先退出 T3 Code。",
         "skip_idx_unverified": "已跳过索引清理：无法确认 T3 是否已退出（{err}）。",
         "skip_idx_staging": "已跳过索引清理：Profile {p} 存在残留暂存目录 {path}，请先处理。",
+        "skip_idx_staging_err": "已跳过索引清理：Profile {p} 无法检查暂存目录（{err}）。",
         "skip_idx_after_err": "已跳过全部索引清理：本次文件清理存在失败项，为保护未完成数据暂不改库。",
         "reverify_blocked": "复检已拦截：{uid} ({title}) — {reason}",
         "rev_removed": "文件已不存在",
@@ -286,6 +297,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_modified": "预览后有新写入",
         "rev_cooldown": "已进入冷静期",
         "rev_open_check": "文件占用检测失败 ({err})",
+        "rev_idx_read_err": "索引读取失败，禁止清理未关联会话 ({err})",
         "open_check_warn": "文件占用检测异常：{err}",
         "err_open_check_apply": "文件占用检测失败（{err}），已拒绝执行 --apply。",
         "owner_mismatch_warn": "数据属主与当前账号不一致（{err}）；请使用实际运行 T3/agy 的系统账号执行（勿用 sudo）",
@@ -360,11 +372,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "idx_unverified": "Unverified",
         "idx_owner": "Owner mismatch",
         "idx_staging": "Staging leftover",
+        "idx_staging_err": "Staging error",
+        "idx_read_err": "Read error",
         "idx_ready": "Ready",
         "idx_clean": "Clean",
         "locked_warn": "{n} session(s) currently open by a process (auto-skipped)",
         "staging_warn_restore": "Leftover staging bundle: {path} (run restore.sh inside it first, verify restored, then remove)",
         "staging_warn_plain": "Leftover staging item: {path} (inspect contents first; do not delete directly)",
+        "staging_warn_err": "Cannot inspect staging directory: {err} (index pruning blocked for this profile)",
         "act_std": "Standard clean",
         "act_std_desc": "Clean deleted sessions (>{h}h)",
         "act_std_desc_idx": "Deleted (>{h}h) & its index",
@@ -405,6 +420,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_idx_unverified": "Cannot verify T3 is closed ({err}); index pruning skipped.",
         "notice_owner_mismatch": "Data ownership mismatch ({err}); cleanup and index pruning disabled. Run as the owning account (do not use sudo).",
         "notice_idx_staging": "Leftover .t3-clean-staging found. Resolve it before pruning the index.",
+        "notice_idx_staging_err": "Cannot inspect .t3-clean-staging ({err}); index pruning skipped.",
+        "notice_idx_read_err": "Failed to read conversation_summaries.db ({err}); index status unavailable.",
         "notice_none_sel": "No items selected.",
         "notice_cancelled": "Cancelled.",
         "notice_refreshed": "Rescanned disk and process status.",
@@ -416,6 +433,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_idx_busy": "Sync index: T3 running",
         "v_custom_idx_unverified": "Sync index: unverified",
         "v_custom_idx_staging": "Sync index: staging",
+        "v_custom_idx_staging_err": "Sync index: staging error",
+        "v_custom_idx_read_err": "Sync index: read error",
         "v_custom_empty": "No inactive sessions. Press s to view active sessions.",
         "v_details_title": "All Local Sessions",
         "v_details_empty": "No Antigravity sessions found on disk.",
@@ -428,6 +447,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_busy": "T3 running: {n} matching index row(s) kept (quit T3 to prune)",
         "v_confirm_idx_unverified": "Cannot verify T3 is closed ({err}): {n} matching index row(s) kept",
         "v_confirm_idx_staging": "Staging leftover: matching summaries.db rows kept",
+        "v_confirm_idx_staging_err": "Cannot inspect staging dir: matching summaries.db rows kept",
         "v_confirm_ok": "Move bundled folder to Trash",
         "v_confirm_cancel": "Cancel and go back",
         "v_result_title_warn": "Cleanup Completed with Notices",
@@ -464,6 +484,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_unknown": "Unlinked",
         "note_locked": "In use",
         "note_cooldown": "Cooldown",
+        "note_idx_read_err": "Index unread",
         "note_deleted_on": "Del {d}",
         "cli_preview": "Dry-run · Read-only",
         "cli_apply_trash": "Apply · Trash",
@@ -481,6 +502,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "cli_no_free": "nothing to free",
         "cli_idx_left": "Stale index: {n} entry(ies) (<1 KB each; quit T3 then run --prune-summaries)",
         "cli_idx_clean": "Stale index: clean (0 entries)",
+        "cli_idx_read_err": "Index read failed: {err} (unlinked session cleanup blocked for this profile)",
         "exit_clean": "Exited without changing any files.",
         "done_trash": "Done: moved {n} session(s) to Trash, freed {sz}.",
         "trashed_bundle": "Moved bundle to Trash: {name} (includes manifest.json & restore.sh)",
@@ -497,6 +519,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "skip_idx_busy": "Skipped index prune: profile {p} is in use by T3/agy. Quit T3 Code first.",
         "skip_idx_unverified": "Skipped index prune: cannot verify T3 is closed ({err}).",
         "skip_idx_staging": "Skipped index prune: profile {p} has leftover staging dir {path}.",
+        "skip_idx_staging_err": "Skipped index prune: cannot inspect staging directory for profile {p} ({err}).",
         "skip_idx_after_err": "Skipped all index pruning because file cleanup had failure(s).",
         "reverify_blocked": "Blocked by live re-check: {uid} ({title}) — {reason}",
         "rev_removed": "already removed",
@@ -506,6 +529,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_modified": "modified after preview",
         "rev_cooldown": "entered cooldown",
         "rev_open_check": "open-file check failed ({err})",
+        "rev_idx_read_err": "index unreadable; refusing unlinked cleanup ({err})",
         "open_check_warn": "Open-file check: {err}",
         "err_open_check_apply": "Open-file check failed ({err}); refusing --apply.",
         "owner_mismatch_warn": "Data ownership mismatch ({err}); run as the OS account owning T3/agy data (do not use sudo)",
@@ -706,10 +730,11 @@ class SessionRecord:
     too_recent: bool = False
     selected: bool = False
     skip_reason: Optional[str] = None
+    unknown_blocked: bool = False
 
     @property
     def selectable_in_tui(self) -> bool:
-        return self.category != "ACTIVE" and not self.locked
+        return self.category != "ACTIVE" and not self.locked and not self.unknown_blocked
 
 
 @dataclass
@@ -727,6 +752,12 @@ class ProfileReport:
     t3_lsof_error: Optional[str] = None
     owner_mismatch_error: Optional[str] = None
     active_ids: Set[str] = field(default_factory=set)
+    staging_error: Optional[str] = None
+    summaries_read_error: Optional[str] = None
+
+    @property
+    def staging_blocked(self) -> bool:
+        return bool(self.staging_leftovers or self.staging_error)
 
 
 @dataclass
@@ -1256,17 +1287,25 @@ def discover_antigravity_profiles(userdata_dir: Path) -> List[Tuple[str, Path]]:
     return out
 
 
-def read_summary_index(acp_dir: Path) -> Tuple[bool, Dict[str, SummaryRow]]:
+def read_summary_index(acp_dir: Path) -> Tuple[bool, Dict[str, SummaryRow], Optional[str]]:
     sdb = acp_dir / "conversation_summaries.db"
-    if not sdb.is_file():
-        return False, {}
+    try:
+        st = sdb.lstat()
+    except FileNotFoundError:
+        return False, {}, None
+    except OSError as exc:
+        return True, {}, sanitize_display_text(str(exc)) or "stat failed"
+    if stat.S_ISLNK(st.st_mode):
+        return True, {}, "conversation_summaries.db is a symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return True, {}, "conversation_summaries.db is not a regular file"
     out: Dict[str, SummaryRow] = {}
     try:
         conn = open_readonly_sqlite(sdb)
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
             if "conversation_id" not in cols:
-                return True, {}
+                return True, {}, "missing conversation_summaries.conversation_id"
             has_title = "title" in cols
             has_step = "step_count" in cols
             t_col = "title" if has_title else "NULL"
@@ -1291,9 +1330,9 @@ def read_summary_index(acp_dir: Path) -> Tuple[bool, Dict[str, SummaryRow]]:
                     )
         finally:
             conn.close()
-    except sqlite3.Error:
-        return True, {}
-    return True, out
+    except sqlite3.Error as exc:
+        return True, {}, sanitize_display_text(str(exc)) or "sqlite3 error"
+    return True, out, None
 
 
 def collect_subagent_graph(
@@ -2096,35 +2135,68 @@ def curl_bin_path() -> Path:
 
 def create_staging_bundle(acp_dir: Path, bundle_name: str) -> Tuple[Path, Path]:
     staging_parent = acp_dir.parent / ".t3-clean-staging"
-    staging_parent.mkdir(parents=True, exist_ok=True)
+    try:
+        st = staging_parent.lstat()
+    except FileNotFoundError:
+        try:
+            staging_parent.mkdir(parents=False, exist_ok=False)
+        except FileExistsError:
+            pass
+        try:
+            st = staging_parent.lstat()
+        except OSError as exc:
+            raise ContractError(
+                f"Cannot inspect staging directory {escape_display_path(str(staging_parent))}: {sanitize_display_text(str(exc))}"
+            ) from exc
+    except OSError as exc:
+        raise ContractError(
+            f"Cannot inspect staging directory {escape_display_path(str(staging_parent))}: {sanitize_display_text(str(exc))}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ContractError(f"Staging directory {escape_display_path(str(staging_parent))} is a symlink; refusing to write.")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ContractError(f"Staging path {escape_display_path(str(staging_parent))} is not a directory; refusing to write.")
+
     bundle_dir = staging_parent / bundle_name
     counter = 1
-    while bundle_dir.exists():
+    while bundle_dir.exists() or bundle_dir.is_symlink():
         bundle_dir = staging_parent / f"{bundle_name}-{counter}"
         counter += 1
-    bundle_dir.mkdir(parents=True, exist_ok=False)
+    bundle_dir.mkdir(parents=False, exist_ok=False)
     return staging_parent, bundle_dir
 
 
 def cleanup_empty_staging(staging_parent: Path) -> None:
     try:
-        if staging_parent.exists() and not any(staging_parent.iterdir()):
+        if staging_parent.exists() and not staging_parent.is_symlink() and not any(staging_parent.iterdir()):
             staging_parent.rmdir()
     except OSError:
         pass
 
 
-def scan_staging_leftovers(acp_dir: Path) -> List[Path]:
+def scan_staging_leftovers(acp_dir: Path) -> Tuple[List[Path], Optional[str]]:
     staging_dir = acp_dir.parent / ".t3-clean-staging"
-    if not staging_dir.is_dir() or staging_dir.is_symlink():
-        return []
     try:
-        return sorted(
-            p for p in staging_dir.iterdir()
-            if not (p.name == ".DS_Store" and not p.is_symlink() and p.is_file())
-        )
-    except OSError:
-        return []
+        st = staging_dir.lstat()
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return [], f"{escape_display_path(str(staging_dir))}: {sanitize_display_text(str(exc))}"
+    if stat.S_ISLNK(st.st_mode):
+        return [], f"{escape_display_path(str(staging_dir))} is a symlink"
+    if not stat.S_ISDIR(st.st_mode):
+        return [], f"{escape_display_path(str(staging_dir))} is not a directory"
+    try:
+        leftovers: List[Path] = []
+        for p in sorted(staging_dir.iterdir()):
+            if p.name == ".DS_Store":
+                pst = p.lstat()
+                if stat.S_ISREG(pst.st_mode):
+                    continue
+            leftovers.append(p)
+        return leftovers, None
+    except OSError as exc:
+        return [], f"{escape_display_path(str(staging_dir))}: {sanitize_display_text(str(exc))}"
 
 
 def format_staging_warnings(leftovers: Sequence[Path], tr: Translator) -> List[str]:
@@ -2897,7 +2969,7 @@ def estimate_pruned_summaries(
         chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
     total = 0
     for rep in reports:
-        if rep.staging_leftovers:
+        if rep.staging_blocked:
             continue
         ids = set() if only_cleaned else set(rep.orphan_summary_ids)
         ids.update(uid for uid in chosen_by_acp.get(rep.acp_dir, ()) if uid in rep.summary_ids)
@@ -2930,7 +3002,7 @@ def build_plan(
     collect_inodes = (not skip_lsof) and platform_family() == "linux"
 
     for profile_name, acp_dir in profiles:
-        summaries_exists, summaries = read_summary_index(acp_dir)
+        summaries_exists, summaries, summaries_read_err = read_summary_index(acp_dir)
         subagent_graph = collect_subagent_graph(acp_dir, summaries)
         active_map = expand_descendants(state.active_uuids, subagent_graph, "@note_subagent")
         # The breaker counts only T3-backed actives: the env fallback must not mask a broken whitelist.
@@ -2963,7 +3035,7 @@ def build_plan(
             (set(), False, None) if skip_lsof else inspect_open_handles(acp_dir, session_inodes=session_inodes)
         )
         summaries_open = summaries_open and not lsof_err
-        staging_leftovers = scan_staging_leftovers(acp_dir)
+        staging_leftovers, staging_err = scan_staging_leftovers(acp_dir)
         owner_mismatch_err = inspect_owner_mismatch(state_db, acp_dir)
 
         sessions: List[SessionRecord] = []
@@ -2996,12 +3068,18 @@ def build_plan(
                 or (cat == "SUPERSEDED" and include_superseded)
                 or (cat == "UNKNOWN" and include_unknown)
             )
-            skip_reason = "@note_locked" if (eligible and locked) else ("@note_cooldown" if (eligible and too_recent) else None)
+            unknown_blocked = cat == "UNKNOWN" and summaries_read_err is not None
+            skip_reason = (
+                "@note_locked" if (eligible and locked)
+                else ("@note_idx_read_err" if (eligible and unknown_blocked)
+                else ("@note_cooldown" if (eligible and too_recent) else None))
+            )
             selected = eligible and skip_reason is None
 
             sessions.append(SessionRecord(
                 profile_name, acp_dir, uid, cat, detail, pick_best_title(t3_title, agy_title),
                 sorted(paths), size_bytes, latest_mtime, locked, too_recent, selected, skip_reason,
+                unknown_blocked=unknown_blocked,
             ))
 
         order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
@@ -3019,6 +3097,8 @@ def build_plan(
             summaries_exists, summaries_open, staging_leftovers, lsof_err, t3_db_open, t3_lsof_err,
             owner_mismatch_error=owner_mismatch_err,
             active_ids=set(active_map),
+            staging_error=staging_err,
+            summaries_read_error=summaries_read_err,
         ))
 
     if state.has_live_antigravity_threads and total_disk_sessions > 0 and total_active_matches == 0:
@@ -3042,6 +3122,7 @@ def reverify_before_execute(
             raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(rep.owner_mismatch_error)))
     fresh_by_key = {(rep.acp_dir, s.uuid): s for rep in fresh_reports for s in rep.sessions}
     lsof_errors = {rep.acp_dir: rep.lsof_error for rep in fresh_reports}
+    summaries_read_errors = {rep.acp_dir: rep.summaries_read_error for rep in fresh_reports}
 
     approved: List[SessionRecord] = []
     blocked: List[Tuple[SessionRecord, str]] = []
@@ -3057,6 +3138,8 @@ def reverify_before_execute(
             blocked.append((s, tr("rev_active")))
         elif cur.category != s.category:
             blocked.append((s, tr("rev_cat_changed", old=s.category, new=cur.category)))
+        elif cur.unknown_blocked:
+            blocked.append((s, tr("rev_idx_read_err", err=sanitize_display_text(summaries_read_errors.get(s.acp_dir) or ""))))
         elif cur.locked:
             blocked.append((s, tr("rev_locked")))
         elif cur.latest_mtime > s.latest_mtime or bool(set(cur.paths) - set(s.paths)):
@@ -3089,6 +3172,8 @@ def session_note(s: SessionRecord, tr: Translator) -> str:
         return tr("note_locked")
     if s.skip_reason:
         return resolve_note(s.skip_reason, tr)
+    if s.unknown_blocked:
+        return tr("note_idx_read_err")
     if s.too_recent and s.category != "ACTIVE":
         return tr("note_cooldown")
     return resolve_note(s.detail, tr)
@@ -3194,6 +3279,8 @@ def print_report(
             print(f"  {st.yellow('⚠ ' + tr('owner_mismatch_warn', err=sanitize_display_text(rep.owner_mismatch_error)))}")
         if rep.lsof_error:
             print(f"  {st.yellow('⚠ ' + tr('open_check_warn', err=sanitize_display_text(rep.lsof_error)))}")
+        if rep.staging_error:
+            print(f"  {st.yellow('⚠ ' + tr('staging_warn_err', err=sanitize_message_text(rep.staging_error)))}")
         if rep.staging_leftovers:
             for warn in format_staging_warnings(rep.staging_leftovers, tr):
                 print(f"  {st.yellow('⚠ ' + warn)}")
@@ -3221,8 +3308,11 @@ def print_report(
         free_txt = st.green(f"({tr('cli_free_est', sz=format_bytes(sel_bytes))})") if sel_bytes > 0 else st.dim(f"({tr('cli_no_free')})")
         print(f"\n  {st.subtle(tr('cli_space') + tr('colon'))}{format_bytes(total_bytes)}  →  {st.hi(format_bytes(total_bytes - sel_bytes))}  {free_txt}")
         if rep.summaries_db_exists:
-            n_idx = len(rep.orphan_summary_ids)
-            print(f"  {st.subtle(tr('cli_idx_left', n=n_idx) if n_idx > 0 else tr('cli_idx_clean'))}")
+            if rep.summaries_read_error:
+                print(f"  {st.yellow('⚠ ' + tr('cli_idx_read_err', err=sanitize_display_text(rep.summaries_read_error)))}")
+            else:
+                n_idx = len(rep.orphan_summary_ids)
+                print(f"  {st.subtle(tr('cli_idx_left', n=n_idx) if n_idx > 0 else tr('cli_idx_clean'))}")
 
 
 # ------------------------- Modern Arrow-Key TUI -------------------------
@@ -3373,8 +3463,10 @@ def tui_per_session_selector(
     all_sessions = [s for rep in reports for s in rep.sessions]
     checked: Set[Tuple[Path, str]] = {(s.acp_dir, s.uuid) for s in all_sessions if s.selected}
     can_prune_any = (not snap.profiles_busy) and any(
-        r.summaries_db_exists and not r.staging_leftovers for r in reports
+        r.summaries_db_exists and not r.staging_blocked and not r.summaries_read_error for r in reports
     )
+    has_staging_leftover = any(r.summaries_db_exists and r.staging_leftovers for r in reports)
+    has_staging_err = any(r.summaries_db_exists and r.staging_error for r in reports)
     prune_summaries = can_prune_any
     show_active = args.verbose
     cursor = 0
@@ -3409,7 +3501,10 @@ def tui_per_session_selector(
         elif snap.profiles_unverified_reason:
             idx_badge = st.subtle(tr("v_custom_idx_unverified"))
         elif not can_prune_any:
-            idx_badge = st.subtle(tr("v_custom_idx_staging"))
+            idx_badge = st.subtle(
+                tr("v_custom_idx_staging") if has_staging_leftover
+                else (tr("v_custom_idx_staging_err") if has_staging_err else tr("v_custom_idx_read_err"))
+            )
         elif prune_summaries:
             idx_badge = st.yellow(tr("v_custom_idx_on", n=est_idx))
         else:
@@ -3640,6 +3735,8 @@ def tui_confirm_cleanup(
             )
         elif prune_block_reason == "staging":
             idx_spec = (tr("v_confirm_idx_staging"), st.yellow, st.subtle)
+        elif prune_block_reason == "staging_err":
+            idx_spec = (tr("v_confirm_idx_staging_err"), st.yellow, st.subtle)
         if idx_spec is not None:
             idx_line, dot_fn, txt_fn = idx_spec
             for i, wl in enumerate(wrap_display_lines(idx_line, body_w - 2)):
@@ -3762,6 +3859,8 @@ class MenuSnapshot:
     profiles_in_use: bool
     profiles_unverified_reason: Optional[str] = None
     owner_mismatch_error: Optional[str] = None
+    staging_errors: List[str] = field(default_factory=list)
+    summaries_read_errors: List[str] = field(default_factory=list)
 
     @property
     def profiles_busy(self) -> bool:
@@ -3801,12 +3900,14 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
         superseded=[s for s in all_s if s.category == "SUPERSEDED" and not s.locked],
         unknown=[s for s in all_s if s.category == "UNKNOWN" and not s.locked],
         orphan_summary_cnt=sum(len(r.orphan_summary_ids) for r in reports),
-        prunable_orphan_cnt=sum(len(r.orphan_summary_ids) for r in reports if not r.staging_leftovers),
+        prunable_orphan_cnt=sum(len(r.orphan_summary_ids) for r in reports if not r.staging_blocked),
         any_summaries_db=any(r.summaries_db_exists for r in reports),
         staging_leftovers=[p for r in reports for p in r.staging_leftovers],
         profiles_in_use=in_use,
         profiles_unverified_reason=unverified_reason,
         owner_mismatch_error=owner_mismatch_error,
+        staging_errors=[sanitize_message_text(r.staging_error) for r in reports if r.staging_error],
+        summaries_read_errors=[sanitize_display_text(r.summaries_read_error) for r in reports if r.summaries_read_error],
     )
 
 
@@ -3873,13 +3974,16 @@ def _render_home_card(
             )
             idx_style = st.subtle
         elif staging_blocked:
-            idx_val, idx_style = f"{snap.orphan_summary_cnt} · {tr('idx_staging')}", st.subtle
+            stg_lbl = tr("idx_staging") if snap.staging_leftovers else tr("idx_staging_err")
+            idx_val, idx_style = f"{snap.orphan_summary_cnt} · {stg_lbl}", st.subtle
         elif n_idx > 0 and snap.profiles_in_use:
             idx_val, idx_style = f"{n_idx} · {tr('idx_busy')}", st.subtle
         elif n_idx > 0 and snap.profiles_unverified_reason:
             idx_val, idx_style = f"{n_idx} · {tr('idx_unverified')}", st.subtle
         elif n_idx > 0:
             idx_val, idx_style = f"{n_idx} · {tr('idx_ready')}", st.lavender
+        elif snap.summaries_read_errors:
+            idx_val, idx_style = tr("idx_read_err"), st.yellow
         else:
             idx_val, idx_style = tr("idx_clean"), None
         idx_cell = flex_metric_cell(st, tr("m_index"), idx_val, right_w, idx_style)
@@ -3904,8 +4008,14 @@ def _render_home_card(
             buf.append(box_row(st, st.yellow(wl), inner_w))
     if snap.del_locked:
         buf.append(box_row(st, st.yellow("⚠ " + tr("locked_warn", n=len(snap.del_locked))), inner_w))
+    for stg_err in snap.staging_errors:
+        for wl in wrap_display_lines("⚠ " + tr("staging_warn_err", err=stg_err), body_w):
+            buf.append(box_row(st, st.yellow(wl), inner_w))
     for warn in format_staging_warnings(snap.staging_leftovers, tr):
         for wl in wrap_display_lines("⚠ " + warn, body_w):
+            buf.append(box_row(st, st.yellow(wl), inner_w))
+    for idx_err in snap.summaries_read_errors:
+        for wl in wrap_display_lines("⚠ " + tr("cli_idx_read_err", err=idx_err), body_w):
             buf.append(box_row(st, st.yellow(wl), inner_w))
     buf.append(box_bottom(st, inner_w))
     return buf
@@ -3924,14 +4034,17 @@ def can_prune_summaries_now(
     chosen_by_acp: Dict[Path, Set[str]] = {}
     for s in chosen:
         chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
-    has_staging_blocked = any(
-        rep.staging_leftovers and (
+    def _has_blocked_idx(rep: ProfileReport) -> bool:
+        return (
             (not only_cleaned and bool(rep.orphan_summary_ids))
             or any(uid in rep.summary_ids for uid in chosen_by_acp.get(rep.acp_dir, ()))
         )
-        for rep in reports
-    )
-    return (False, 0, "staging") if has_staging_blocked else (False, 0, None)
+
+    if any(rep.staging_leftovers and _has_blocked_idx(rep) for rep in reports):
+        return False, 0, "staging"
+    if any(rep.staging_error and _has_blocked_idx(rep) for rep in reports):
+        return False, 0, "staging_err"
+    return False, 0, None
 
 
 def _summarize_cleanup_notice(outcome: CleanupOutcome, tr: Translator) -> Tuple[str, str]:
@@ -4173,10 +4286,16 @@ def run_interactive_menu(
                 can_toggle_prune = can_prune
             elif action_key == "summaries":
                 if snap.orphan_summary_cnt == 0:
-                    status_notice = ("warn", tr("notice_idx_clean"))
+                    if snap.summaries_read_errors:
+                        status_notice = ("warn", tr("notice_idx_read_err", err=snap.summaries_read_errors[0]))
+                    else:
+                        status_notice = ("warn", tr("notice_idx_clean"))
                     continue
                 if snap.prunable_orphan_cnt == 0:
-                    status_notice = ("warn", tr("notice_idx_staging"))
+                    if snap.staging_leftovers:
+                        status_notice = ("warn", tr("notice_idx_staging"))
+                    else:
+                        status_notice = ("warn", tr("notice_idx_staging_err", err=snap.staging_errors[0] if snap.staging_errors else ""))
                     continue
                 if snap.profiles_in_use:
                     status_notice = ("warn", tr("notice_idx_busy"))
@@ -4238,12 +4357,23 @@ def run_interactive_menu(
 # ------------------------- Confirmation & Execution -------------------------
 
 
+def _print_remote_write_identity(st: Style, tr: Translator, t3_home: Optional[Path]) -> None:
+    r_user, r_host = _remote_identity()
+    print("  " + st.bold_cyan(tr("ssh_confirm_target", identity=f"{r_user}@{r_host}")))
+    if t3_home is not None:
+        print("  " + st.bold_cyan(tr("ssh_confirm_root", path=escape_display_path(str(t3_home.resolve())))))
+
+
 def confirm_execution(
     chosen: List[SessionRecord], *, prune_summaries: bool, orphan_summary_count: int,
     assume_yes: bool, st: Style, tr: Translator, t3_home: Optional[Path] = None,
 ) -> str:
     """Returns 'yes', 'no', or 'nontty'."""
     if assume_yes:
+        if is_remote_ssh_session():
+            print()
+            _print_remote_write_identity(st, tr, t3_home)
+            sys.stdout.flush()
         return "yes"
     if not sys.stdin.isatty():
         print(tr("confirm_nontty"), file=sys.stderr)
@@ -4251,10 +4381,7 @@ def confirm_execution(
 
     print("\n" + st.border("  " + "─" * min(72, term_width() - 4)))
     if is_remote_ssh_session():
-        r_user, r_host = _remote_identity()
-        print("  " + st.bold_cyan(tr("ssh_confirm_target", identity=f"{r_user}@{r_host}")))
-        if t3_home is not None:
-            print("  " + st.bold_cyan(tr("ssh_confirm_root", path=escape_display_path(str(t3_home.resolve())))))
+        _print_remote_write_identity(st, tr, t3_home)
     if chosen:
         total_bytes = sum(s.size_bytes for s in chosen)
         print("  " + tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))))
@@ -4323,8 +4450,31 @@ def _run_cleanup(
             by_profile.setdefault(s.acp_dir, []).append(s)
         ts = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
         multi_profile = len(by_profile) > 1
-        for acp_dir, prof_sessions in by_profile.items():
+        for prof_idx, (acp_dir, prof_sessions) in enumerate(by_profile.items()):
             prof_tag = sanitize_display_text(acp_dir.parent.name)[:12]
+            if prof_idx > 0:
+                # Re-verify subsequent profiles right before touching disk to close cross-profile TOCTOU gaps.
+                try:
+                    prof_sessions, prof_blocked = reverify_before_execute(
+                        t3_home, tr, prof_sessions, skip_lsof=skip_lsof, min_age_hours=min_age_hours
+                    )
+                except KeyboardInterrupt:
+                    add_err(tr("err_interrupted"), code=130)
+                    any_file_error = True
+                    interrupted = True
+                    break
+                except ContractError as exc:
+                    add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+                    any_file_error = True
+                    break
+                except Exception as exc:
+                    add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
+                    any_file_error = True
+                    break
+                for s, reason in prof_blocked:
+                    add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
+                if not prof_sessions:
+                    continue
             try:
                 bname = trash_profile_bundle(acp_dir, prof_sessions, tr, ts=ts, multi_profile=multi_profile)
                 clean_bname = escape_display_path(bname)
@@ -4418,6 +4568,15 @@ def _run_cleanup(
                     if not safe_ids:
                         continue
 
+                    if rep.staging_error:
+                        add_warn(
+                            tr(
+                                "skip_idx_staging_err",
+                                p=sanitize_display_text(rep.profile_name)[:12],
+                                err=sanitize_message_text(rep.staging_error),
+                            )
+                        )
+                        continue
                     if rep.staging_leftovers:
                         add_warn(
                             tr(
@@ -4795,7 +4954,7 @@ def _strip_ssh_argv(
         except ValueError:
             full_parser.error(
                 f"Invalid --remote-python path {tp_args.remote_python!r}: "
-                "allowed characters are [A-Za-z0-9_./+-] and it must not start with '-'."
+                "allowed characters are [A-Za-z0-9_./@+-] and it must not start with '-'."
             )
     out_argv = list(forward_argv)
     if fwd_args.lang is None:
@@ -5031,7 +5190,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         printed_staging_skip = False
         if args.prune_summaries:
             for rep in reports:
-                if rep.staging_leftovers and rep.orphan_summary_ids:
+                if rep.staging_error and rep.orphan_summary_ids:
+                    print(
+                        f"\n  {st.yellow('⚠')} "
+                        + tr(
+                            "skip_idx_staging_err",
+                            p=sanitize_display_text(rep.profile_name)[:12],
+                            err=sanitize_message_text(rep.staging_error),
+                        )
+                    )
+                    printed_staging_skip = True
+                elif rep.staging_leftovers and rep.orphan_summary_ids:
                     print(
                         f"\n  {st.yellow('⚠')} "
                         + tr(
