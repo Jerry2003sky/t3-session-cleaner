@@ -92,6 +92,11 @@ def make_stub_trash(bin_dir: Path, trash_dir: Path, *, fail: bool = False, name:
     return stub
 
 
+def profile_name(prefix: str) -> str:
+    # Process probes also match the logical profile name across independent test roots.
+    return prefix + os.urandom(4).hex()
+
+
 def make_fixture(
     root: Path,
     *,
@@ -164,7 +169,7 @@ def make_fixture(
     conn.commit()
     conn.close()
 
-    profiles = ["aaaa1111bbbb2222"] + (["cccc3333dddd4444"] if multi_profile else [])
+    profiles = [profile_name("aaaa1111")] + ([profile_name("cccc3333")] if multi_profile else [])
     old_ts = time.time() - del_age_hours * 3600
     acp_dirs = []
     for p_idx, pname in enumerate(profiles):
@@ -215,7 +220,7 @@ def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
     proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
     os.close(slave)
 
-    def drain(wait=0.25, expect=None, timeout=5.0):
+    def drain(wait=0.25, expect=None, wrapped=False, timeout=5.0):
         out = bytearray()
         deadline = time.time() + (timeout if expect else wait)
         matched = False
@@ -228,7 +233,10 @@ def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
                     break
                 out.extend(chunk)
                 if expect:
-                    if not matched and expect in strip_ansi(out.decode("utf-8", errors="replace")):
+                    text = strip_ansi(out.decode("utf-8", errors="replace"))
+                    if wrapped:
+                        text = "".join(text.split())
+                    if not matched and expect in text:
                         matched = True
                         deadline = min(deadline, time.time() + 0.12)
                     elif matched:
@@ -237,26 +245,35 @@ def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
                     deadline = min(deadline, time.time() + 0.08)
             except OSError:
                 break
-        return out.decode("utf-8", errors="replace")
+        return out.decode("utf-8", errors="replace"), matched
 
-    captures = [drain(3.0)] if steps else []
-    for action in steps:
+    captures = [drain(3.0)[0]] if steps else []
+    failure = None
+    for step, action in enumerate(steps, 1):
         expect = None
+        wrapped = False
         if callable(action):
             action(proc, master)
-        elif isinstance(action, tuple):
-            data, expect = action
+        else:
+            if isinstance(action, tuple):
+                data, expect = action[:2]
+                wrapped = len(action) == 3 and action[2]
+            else:
+                data = action
             try:
                 os.write(master, data)
-            except OSError:
+            except OSError as exc:
+                failure = f"PTY step {step}: write failed ({exc}), expected {expect!r}"
                 break
-        else:
-            try:
-                os.write(master, action)
-            except OSError:
-                break
-        captures.append(drain(0.45, expect=expect))
+        needle = "".join(expect.split()) if wrapped else expect
+        capture, matched = drain(0.45, expect=needle, wrapped=wrapped)
+        captures.append(capture)
+        if needle and not matched:
+            failure = f"PTY step {step}: expected {expect!r}, tail={strip_ansi(capture)[-400:]!r}"
+            break
 
+    if failure and proc.poll() is None:
+        proc.kill()
     tail = bytearray()
     exit_deadline = time.monotonic() + exit_timeout
     eof = False
@@ -298,6 +315,8 @@ def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
                 break
     captures.append(tail.decode("utf-8", errors="replace"))
     os.close(master)
+    if failure:
+        raise AssertionError(failure)
     return proc.returncode, captures
 
 
@@ -3654,17 +3673,17 @@ class TestT3SessionCleaner(unittest.TestCase):
         acps_real, _ = make_fixture(real_root, del_sizes=())
         link_root = self.root / "linked_t3_home"
         link_root.symlink_to(real_root)
-        pdir_via_link = link_root / "userdata" / "providers" / "antigravity" / "aaaa1111bbbb2222"
+        pdir_via_link = link_root / "userdata" / "providers" / "antigravity" / acps_real[0].parent.name
         pdir_real = acps_real[0].parent
 
         # Direct symlinked providers/antigravity pointing to external storage directory.
         t_p_sym = self.root / "t_prov_sym"
         (t_p_sym / "userdata" / "providers").mkdir(parents=True)
         ext_agy_root = self.root / "ext_agy_中文"
-        ext_prof = ext_agy_root / "aaaa1111bbbb2222" / "antigravity-acp"
+        ext_prof = ext_agy_root / profile_name("aaaa1111") / "antigravity-acp"
         ext_prof.mkdir(parents=True)
         (t_p_sym / "userdata" / "providers" / "antigravity").symlink_to(ext_agy_root)
-        pdir_prov_sym = t_p_sym / "userdata" / "providers" / "antigravity" / "aaaa1111bbbb2222"
+        pdir_prov_sym = t_p_sym / "userdata" / "providers" / "antigravity" / ext_prof.parent.name
 
         # Linux /proc fixture: symlinked path, resolved path under symlinked providers/, and prefix boundary.
         fake_proc = self._make_fake_proc("fake_proc_proc_boundary")
@@ -3940,8 +3959,8 @@ class TestT3SessionCleaner(unittest.TestCase):
             t_mp = self.root / f"t_bak_esc_{'fail' if fail_prune else 'ok'}"
             acps_mp, _ = make_fixture(t_mp, del_sizes=(), orphan_ids=(u_orphan,), multi_profile=True)
             prof_root = t_mp / "userdata" / "providers" / "antigravity"
-            ctrl_name = "p\n\x1b[1m\u202e"
-            space_name = "a  b1234"
+            ctrl_name = profile_name("p\n\x1b[1m\u202e")
+            space_name = profile_name("a  b1234")
             acps_mp[0].parent.rename(prof_root / ctrl_name)
             acps_mp[1].parent.rename(prof_root / space_name)
             real_connect = sqlite3.connect
@@ -4777,6 +4796,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             f"os.geteuid = lambda: {real_uid + 1000}; "
             f"sys.exit(m.main(['--t3-home', {str(t)!r}, '--skip-lsof', '--lang', 'en', '-i']))"
         )
+        disabled = "cleanup and index pruning disabled"
         rc_tui, caps_tui = run_pty(
             [sys.executable, "-c", tui_runner],
             env=self.env,
@@ -4784,13 +4804,17 @@ class TestT3SessionCleaner(unittest.TestCase):
             rows=26,
             steps=[
                 # Cursor starts on 'View all sessions' (index 4); move up to Standard clean (index 0) and press Enter -> blocked!
-                (b"kkkk\r", "cleanup and index pruning disabled"),
+                (b"kkkk\r", disabled, True),
                 # Move down to Custom (index 3) and press Enter -> blocked!
-                (b"jjj\r", "cleanup and index pruning disabled"),
+                (b"jjj\r", disabled, True),
                 (b"q", None),
             ],
         )
         self.assertEqual(rc_tui, 0, "\n".join(strip_ansi(c) for c in caps_tui))
+        for index, label in enumerate(("Standard clean", "Select manually"), 1):
+            frame = strip_ansi(caps_tui[index].split("\x1b[H")[-1])
+            self.assertIn("❯ " + label, frame)
+            self.assertIn("".join(disabled.split()), "".join(frame.split()))
         home_frame = strip_ansi(caps_tui[0])
         self.assertIn("Data ownership mismatch", home_frame)
         self.assertIn("Owner mismatch", home_frame)
@@ -5078,10 +5102,13 @@ class TestT3SessionCleaner(unittest.TestCase):
             (0, 1, "unknown"),
             (42, 1, "unknown"),
         )
+        stub = self.root / "ssh_exit"
+        stub.write_text('#!/bin/sh\nprintf "%s\\000" "$@" > "$0.argv"\nexit "$TEST_SSH_RC"\n')
+        stub.chmod(0o755)
         for remote_rc, expected_rc, expected_err in cases:
-            stub, _ = self._make_mock_ssh(f"ssh_rc_{remote_rc}", mode="fixed", fixed_rc=remote_rc)
             err = io.StringIO()
-            with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(stub)}), redirect_stderr(err):
+            env = {"T3_CLEAN_SSH_BIN": str(stub), "TEST_SSH_RC": str(remote_rc)}
+            with mock.patch.dict(os.environ, env), redirect_stderr(err):
                 got_rc = mod.run_remote_ssh(
                     "gpu-box", "python3", ["-n"], mod.Style(False), mod.Translator("en")
                 )
@@ -5123,7 +5150,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         for dep, acp, uid in ((dep_a, acps_a[0], ids_a[0]), (dep_b, acps_b[0], ids_b[0])):
             rc_cli, caps_cli = run_pty(
-                [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(dep), "--apply", "--lang", "en"],
+                [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(dep), "--skip-lsof", "--apply", "--lang", "en"],
                 env=run_env, cols=100, rows=26,
                 steps=[(b"n\r", "Cancelled")],
             )
@@ -5134,7 +5161,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertTrue((acp / "conversations" / f"{uid}.db").exists())
 
             rc_tui, caps_tui = run_pty(
-                [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(dep), "--lang", "en", "-i"],
+                [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(dep), "--skip-lsof", "--lang", "en", "-i"],
                 env=run_env, cols=100, rows=26,
                 steps=[(b"\r", "Confirm Cleanup"), (b"n", None), (b"q", None)],
             )
@@ -6174,7 +6201,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(out_p.exit_code, 0)
         self.assertTrue(out_p.has_warnings)
         self.assertTrue(
-            any("aaaa1111bbbb" in ln and "failed to read conversation_summaries.db" in ln for ln in out_p.stdout_lines),
+            any(acps_p[0].parent.name[:12] in ln and "failed to read conversation_summaries.db" in ln for ln in out_p.stdout_lines),
             out_p.stdout_lines,
         )
         self.assertEqual((acps_p[0] / "conversation_summaries.db").read_bytes(), b"corrupted sqlite payload")
@@ -6210,11 +6237,11 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertFalse((acps_m[0] / "conversations" / f"{del_m[0]}.db").exists())
         self.assertTrue(out_m.has_warnings)
         self.assertTrue(
-            any("aaaa1111bbbb" in ln and "failed to read conversation_summaries.db" in ln for ln in out_m.stdout_lines),
+            any(acps_m[0].parent.name[:12] in ln and "failed to read conversation_summaries.db" in ln for ln in out_m.stdout_lines),
             out_m.stdout_lines,
         )
         self.assertFalse(
-            any("cccc3333dddd" in ln for ln in out_m.stdout_lines),
+            any(acps_m[1].parent.name[:12] in ln for ln in out_m.stdout_lines),
             "prune_only_cleaned=True must not warn on unrelated profiles with no cleaned sessions",
         )
 
