@@ -2926,7 +2926,8 @@ def _verify_index_after_backup(
     sdb = acp_dir / "conversation_summaries.db"
     jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
     _, reports = build_plan(
-        userdata_dir.parent, include_superseded=True, include_unknown=True, min_age_hours=0, skip_lsof=skip_lsof,
+        userdata_dir.parent, include_superseded=True, include_unknown=True, min_age_hours=0,
+        skip_lsof=skip_lsof, focus={acp_dir},
     )
     for rep in reports:
         if rep.owner_mismatch_error:
@@ -2943,11 +2944,11 @@ def _verify_index_after_backup(
     if owner_err:
         raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(owner_err)), backup_name)
     busy, err = _index_usage(current)
-    if err:
-        raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(err)), backup_name)
     if busy:
         source = "statev2.sqlite" if current.t3_db_open else ("conversation_summaries.db / .pb" if current.summaries_open else "agy")
         raise SummariesPruneError(t("prune_err_started_open", err=source), backup_name)
+    if err:
+        raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(err)), backup_name)
     stg_leftovers, stg_err = scan_staging_leftovers(acp_dir)
     if stg_err:
         raise SummariesPruneError(
@@ -3027,6 +3028,7 @@ def build_plan(
     include_unknown: bool,
     min_age_hours: float,
     skip_lsof: bool,
+    focus: Optional[Set[Path]] = None,
 ) -> Tuple[T3State, List[ProfileReport]]:
     userdata_dir = t3_home / "userdata"
     state_db = verify_t3_contract(userdata_dir)
@@ -3041,17 +3043,35 @@ def build_plan(
     min_age_secs = max(0.0, min_age_hours) * 3600.0
     reports: List[ProfileReport] = []
     total_disk_sessions = 0
-    total_active_matches = 0
+    # The environment fallback must never satisfy the global whitelist breaker.
+    t3_seeds = {u: v for u, v in state.active_uuids.items() if v[0] != "@note_cur_env"}
+    active_match = False
     collect_inodes = (not skip_lsof) and platform_family() == "linux"
 
     for profile_name, acp_dir in profiles:
+        disk_map = scan_disk_sessions(acp_dir)
+        total_disk_sessions += len(disk_map)
+        if not active_match:
+            active_match = not t3_seeds.keys().isdisjoint(disk_map)
+
+        # Even an unrelated profile can block writes or supply the only live match.
+        focused = focus is None or acp_dir in focus
+        need_descendants = state.has_live_antigravity_threads and bool(disk_map) and not active_match
+        if not focused:
+            owner_err = inspect_owner_mismatch(state_db, acp_dir)
+            if owner_err:
+                reports.append(ProfileReport(profile_name, acp_dir, owner_mismatch_error=owner_err))
+            if not need_descendants:
+                continue
+
         summaries_exists, summaries, summaries_read_err = read_summary_index(acp_dir)
         subagent_graph = collect_subagent_graph(acp_dir, summaries)
+        if need_descendants:
+            t3_active = expand_descendants(t3_seeds, subagent_graph, "@note_subagent")
+            active_match = not t3_active.keys().isdisjoint(disk_map)
+        if not focused:
+            continue
         active_map = expand_descendants(state.active_uuids, subagent_graph, "@note_subagent")
-        # The breaker counts only T3-backed actives: the env fallback must not mask a broken whitelist.
-        t3_active = expand_descendants(
-            {u: v for u, v in state.active_uuids.items() if v[0] != "@note_cur_env"}, subagent_graph, "@note_subagent"
-        )
         deleted_map, deleted_ts_map = expand_deleted_descendants(
             state.deleted_uuids, state.deleted_timestamps, subagent_graph, "@note_del_subagent"
         )
@@ -3064,8 +3084,6 @@ def build_plan(
         for u in deleted_map:
             superseded_map.pop(u, None)
 
-        disk_map = scan_disk_sessions(acp_dir)
-        total_disk_sessions += len(disk_map)
         measured: Dict[str, Tuple[int, float]] = {}
         session_inodes: Optional[Dict[Tuple[int, int], Set[str]]] = {} if collect_inodes else None
         for uid, paths in disk_map.items():
@@ -3088,8 +3106,6 @@ def build_plan(
             agy_title = agy_row.title if agy_row else ""
             if uid in active_map:
                 cat, (detail, t3_title) = "ACTIVE", active_map[uid]
-                if uid in t3_active:
-                    total_active_matches += 1
             elif uid in deleted_map:
                 cat, (detail, t3_title) = "DELETED", deleted_map[uid]
             elif uid in superseded_map:
@@ -3144,7 +3160,7 @@ def build_plan(
             summaries_read_error=summaries_read_err,
         ))
 
-    if state.has_live_antigravity_threads and total_disk_sessions > 0 and total_active_matches == 0:
+    if state.has_live_antigravity_threads and total_disk_sessions > 0 and not active_match:
         raise ContractError(
             f"Safety circuit breaker triggered: T3 reports live Antigravity threads and "
             f"{total_disk_sessions} session(s) exist on disk, but 0 matched the active whitelist."
@@ -3158,7 +3174,8 @@ def reverify_before_execute(
     if not chosen:
         return [], []
     _, fresh_reports = build_plan(
-        t3_home, include_superseded=True, include_unknown=True, min_age_hours=min_age_hours, skip_lsof=skip_lsof
+        t3_home, include_superseded=True, include_unknown=True, min_age_hours=min_age_hours,
+        skip_lsof=skip_lsof, focus={s.acp_dir for s in chosen},
     )
     for rep in fresh_reports:
         if rep.owner_mismatch_error:
@@ -4457,10 +4474,10 @@ def _index_jobs(
     t3_home: Path, cleaned: Dict[Path, Set[str]], tr: Translator, *,
     only_cleaned: bool, skip_lsof: bool, min_age_hours: float,
 ) -> Iterable[Tuple[ProfileReport, List[str], bool]]:
-    def scan() -> Dict[Path, ProfileReport]:
+    def scan(focus: Optional[Set[Path]] = None) -> Dict[Path, ProfileReport]:
         _, reports = build_plan(
             t3_home, include_superseded=True, include_unknown=True,
-            min_age_hours=min_age_hours, skip_lsof=skip_lsof,
+            min_age_hours=min_age_hours, skip_lsof=skip_lsof, focus=focus,
         )
         for rep in reports:
             if rep.owner_mismatch_error:
@@ -4478,7 +4495,7 @@ def _index_jobs(
             continue
         if rescan:
             # Revalidate after earlier backups without adding newly eligible rows.
-            current = scan().get(path)
+            current = scan({path}).get(path)
             if current is None:
                 continue
             rep = current
