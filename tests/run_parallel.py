@@ -54,13 +54,16 @@ def run(cmds, jobs):
     failed = False
     running = {}
     with contextlib.ExitStack() as stack:
+        # Workers killed on interrupt cannot clean up their own fixtures.
+        root = stack.enter_context(tempfile.TemporaryDirectory(prefix="t3sc-"))
+        env = {**os.environ, "TMPDIR": root}
         try:
             while cmds or running:
                 while cmds and len(running) < jobs:
                     cmd = cmds.pop(0)
                     log = stack.enter_context(tempfile.TemporaryFile())
                     proc = subprocess.Popen(cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-                                            start_new_session=True)
+                                            env=env, start_new_session=True)
                     running[proc] = cmd, log
                 for proc in list(running):
                     if proc.poll() is None:
@@ -84,6 +87,8 @@ def run(cmds, jobs):
 
 
 def main():
+    # Background shells can pass down SIG_IGN, causing interrupt tests to time out.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pythons", nargs="*", default=[sys.executable])
     parser.add_argument("-j", type=int, default=os.cpu_count() or 1, help="total worker limit")
