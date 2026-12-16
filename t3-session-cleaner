@@ -25,6 +25,7 @@ import argparse
 import base64
 import datetime as dt
 import errno
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -53,7 +54,7 @@ import zlib
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 __version__ = "0.4.3"
 
@@ -353,6 +354,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "ssh_err_not_found": "远端解释器可能不可用（{py}，可用 --remote-python 指定）；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
         "ssh_err_transport": "SSH 连接、认证、PTY 或服务端命令限制异常（可能包含服务端拒绝长命令）；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
         "ssh_err_unknown_status": "未收到清理器完成状态（退出码 {code}），远端结果未知，请先用 -n 核对，不要直接重试。",
+        "v_working_title": "正在处理",
+        "stage_trash": "正在复检并移入废纸篓…",
+        "stage_index_prune": "正在备份并同步索引…",
+        "stage_refresh": "正在刷新状态…",
     },
     "en": {
         "app_sub": "Antigravity Cleanup",
@@ -591,6 +596,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "ssh_err_not_found": "Remote interpreter may be unavailable ({py}; use --remote-python to override); no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
         "ssh_err_transport": "SSH transport, authentication, PTY, or server command limit failed (some servers reject long commands); no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
         "ssh_err_unknown_status": "No cleaner completion status received (exit code {code}); remote outcome is unknown — verify with -n before retrying.",
+        "v_working_title": "Working",
+        "stage_trash": "Verifying and moving to Trash…",
+        "stage_index_prune": "Backing up and syncing index…",
+        "stage_refresh": "Refreshing status…",
     },
 }
 
@@ -767,8 +776,12 @@ class ProfileReport:
     t3_lsof_error: Optional[str] = None
     owner_mismatch_error: Optional[str] = None
     active_ids: Set[str] = field(default_factory=set)
+    disk_ids: Set[str] = field(default_factory=set)
     staging_error: Optional[str] = None
     summaries_read_error: Optional[str] = None
+    proc_checked: bool = False
+    proc_in_use: bool = False
+    proc_error: Optional[str] = None
 
     @property
     def staging_blocked(self) -> bool:
@@ -1098,7 +1111,7 @@ def wrap_display_lines(text: str, max_cols: int) -> List[str]:
 # ------------------------- T3 contract & state loading -------------------------
 
 
-def verify_t3_contract(userdata_dir: Path) -> Path:
+def _find_state_db(userdata_dir: Path) -> Path:
     if not userdata_dir.is_dir():
         raise ContractError(f"T3 userdata directory not found: {userdata_dir}")
 
@@ -1115,19 +1128,27 @@ def verify_t3_contract(userdata_dir: Path) -> Path:
     db_path = userdata_dir / "statev2.sqlite"
     if not db_path.is_file():
         raise ContractError(f"Expected T3 state DB not found: {db_path}")
+    return db_path
 
+
+def _verify_t3_schema(conn: sqlite3.Connection, db_path: Path) -> None:
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    for table, required_cols in REQUIRED_SCHEMA.items():
+        if table not in tables:
+            raise ContractError(f"Missing required table '{table}' in {db_path}; refusing to clean.")
+        actual_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
+        missing = sorted(required_cols - actual_cols)
+        if missing:
+            raise ContractError(
+                f"Table '{table}' missing required column(s): {', '.join(missing)}; refusing to clean."
+            )
+
+
+def verify_t3_contract(userdata_dir: Path) -> Path:
+    db_path = _find_state_db(userdata_dir)
     conn = open_readonly_sqlite(db_path)
     try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        for table, required_cols in REQUIRED_SCHEMA.items():
-            if table not in tables:
-                raise ContractError(f"Missing required table '{table}' in {db_path}; refusing to clean.")
-            actual_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
-            missing = sorted(required_cols - actual_cols)
-            if missing:
-                raise ContractError(
-                    f"Table '{table}' missing required column(s): {', '.join(missing)}; refusing to clean."
-                )
+        _verify_t3_schema(conn, db_path)
     finally:
         conn.close()
     return db_path
@@ -1161,7 +1182,7 @@ def is_later_ts(cand: Optional[float], current: Optional[float]) -> bool:
     return cand > current
 
 
-def load_t3_state(db_path: Path) -> T3State:
+def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
     live_threads: Dict[str, Tuple[str, Optional[str]]] = {}
     deleted_threads: Dict[str, Tuple[str, str]] = {}
     active_uuids: Dict[str, Tuple[str, str]] = {}
@@ -1187,131 +1208,134 @@ def load_t3_state(db_path: Path) -> T3State:
         elif title and not deleted_uuids[u][1]:
             deleted_uuids[u] = (deleted_uuids[u][0], title)
 
-    conn = open_readonly_sqlite(db_path)
-    try:
-        # Hold one read-only snapshot across all table queries while T3 may write concurrently.
-        conn.execute("BEGIN")
-        cur = conn.cursor()
-        live_thread_hints: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
-        live_threads_with_driver: Set[str] = set()
-        for tid, title, dprov, pinst, archived_at, deleted_at in cur.execute(
-            "SELECT thread_id, title, default_provider, provider_instance_id, archived_at, deleted_at "
-            "FROM orchestration_v2_projection_threads"
-        ).fetchall():
-            if deleted_at is None:
-                live_threads[tid] = (title or "", archived_at)
-                live_thread_hints[tid] = (dprov, pinst)
-            else:
-                # T3's purgeDeletedThread overwrites deleted titles with a fixed placeholder.
-                del_title = "" if (title or "").strip() == PURGED_THREAD_TITLE else (title or "")
-                deleted_threads[tid] = (del_title, str(deleted_at))
+    cur = conn.cursor()
+    live_thread_hints: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+    live_threads_with_driver: Set[str] = set()
+    for tid, title, dprov, pinst, archived_at, deleted_at in cur.execute(
+        "SELECT thread_id, title, default_provider, provider_instance_id, archived_at, deleted_at "
+        "FROM orchestration_v2_projection_threads"
+    ):
+        if deleted_at is None:
+            live_threads[tid] = (title or "", archived_at)
+            live_thread_hints[tid] = (dprov, pinst)
+        else:
+            # T3's purgeDeletedThread overwrites deleted titles with a fixed placeholder.
+            del_title = "" if (title or "").strip() == PURGED_THREAD_TITLE else (title or "")
+            deleted_threads[tid] = (del_title, str(deleted_at))
 
-        recovered_deleted_titles: Dict[str, str] = {}
-        for tid, provider, ptid, pjson in cur.execute(
-            "SELECT thread_id, provider, provider_thread_id, payload_json "
-            "FROM orchestration_v2_projection_provider_threads"
-        ).fetchall():
-            payload = parse_json_safe(pjson)
-            native_ref = payload.get("nativeThreadRef")
-            native_id = native_ref.get("nativeId") if isinstance(native_ref, dict) else None
-            is_agy = _is_antigravity_row(provider, payload, native_ref)
-            if tid in live_threads:
-                title, archived_at = live_threads[tid]
-                tag = "@note_archived" if archived_at else "@note_active"
-                if _explicit_driver(payload, native_ref) is not None:
-                    live_threads_with_driver.add(tid)
-                if is_agy or (provider or "").lower() == "antigravity":
-                    has_live_agy = True
-                mark(active_uuids, native_id, tag, title)
-                for u in extract_uuids((ptid or "") + " " + (pjson or ""), exclude=[tid]):
-                    mark(active_uuids, u, tag, title)
-            elif tid in deleted_threads and is_agy:
-                title, deleted_at = deleted_threads[tid]
-                if not title:
-                    native_meta = payload.get("nativeMetadata")
-                    meta_title = native_meta.get("title") if isinstance(native_meta, dict) else None
-                    if isinstance(meta_title, str) and meta_title.strip() and meta_title.strip() != PURGED_THREAD_TITLE:
-                        title = meta_title
-                        # Defer backfill until all provider_threads rows are read so sibling sessions keep their own titles.
-                        recovered_deleted_titles.setdefault(tid, meta_title)
-                detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
-                if is_uuid(native_id):
-                    mark_deleted(native_id, detail, title, deleted_at)
-                elif m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
-                    mark_deleted(m.group(1), detail, title, deleted_at)
+    recovered_deleted_titles: Dict[str, str] = {}
+    for tid, provider, ptid, pjson in cur.execute(
+        "SELECT thread_id, provider, provider_thread_id, payload_json "
+        "FROM orchestration_v2_projection_provider_threads"
+    ):
+        payload = parse_json_safe(pjson)
+        native_ref = payload.get("nativeThreadRef")
+        native_id = native_ref.get("nativeId") if isinstance(native_ref, dict) else None
+        is_agy = _is_antigravity_row(provider, payload, native_ref)
+        if tid in live_threads:
+            title, archived_at = live_threads[tid]
+            tag = "@note_archived" if archived_at else "@note_active"
+            if _explicit_driver(payload, native_ref) is not None:
+                live_threads_with_driver.add(tid)
+            if is_agy or (provider or "").lower() == "antigravity":
+                has_live_agy = True
+            mark(active_uuids, native_id, tag, title)
+            for u in extract_uuids((ptid or "") + " " + (pjson or ""), exclude=[tid]):
+                mark(active_uuids, u, tag, title)
+        elif tid in deleted_threads and is_agy:
+            title, deleted_at = deleted_threads[tid]
+            if not title:
+                native_meta = payload.get("nativeMetadata")
+                meta_title = native_meta.get("title") if isinstance(native_meta, dict) else None
+                if isinstance(meta_title, str) and meta_title.strip() and meta_title.strip() != PURGED_THREAD_TITLE:
+                    title = meta_title
+                    # Defer backfill until all provider_threads rows are read so sibling sessions keep their own titles.
+                    recovered_deleted_titles.setdefault(tid, meta_title)
+            detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
+            if is_uuid(native_id):
+                mark_deleted(native_id, detail, title, deleted_at)
+            elif m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
+                mark_deleted(m.group(1), detail, title, deleted_at)
 
-        if not has_live_agy:
-            for tid, (dprov, pinst) in live_thread_hints.items():
-                if tid not in live_threads_with_driver and is_antigravity_provider(dprov, pinst):
-                    has_live_agy = True
-                    break
+    if not has_live_agy:
+        for tid, (dprov, pinst) in live_thread_hints.items():
+            if tid not in live_threads_with_driver and is_antigravity_provider(dprov, pinst):
+                has_live_agy = True
+                break
 
-        for tid, recovered_title in recovered_deleted_titles.items():
-            cur_title, deleted_at = deleted_threads[tid]
-            if not cur_title:
-                deleted_threads[tid] = (recovered_title, deleted_at)
+    for tid, recovered_title in recovered_deleted_titles.items():
+        cur_title, deleted_at = deleted_threads[tid]
+        if not cur_title:
+            deleted_threads[tid] = (recovered_title, deleted_at)
 
-        active_native_subagent_runs: Set[Tuple[str, str]] = set()
-        for tid, provider, pjson in cur.execute(
-            "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
-        ).fetchall():
-            payload = parse_json_safe(pjson)
-            is_agy = _is_antigravity_row(provider, payload)
-            if tid in live_threads:
-                title, _ = live_threads[tid]
-                for u in extract_uuids(pjson, exclude=[tid]):
-                    mark(active_uuids, u, "@note_subagent", title)
-                run_id = payload.get("runId")
-                if is_agy and payload.get("origin") == "provider_native" and isinstance(run_id, str) and run_id:
-                    active_native_subagent_runs.add((tid, run_id))
-            elif tid in deleted_threads and is_agy:
-                title, deleted_at = deleted_threads[tid]
-                for key in ("childSessionId", "nativeThreadId"):
-                    if is_uuid(payload.get(key)):
-                        mark_deleted(payload[key], "@note_del_subagent", title, deleted_at)
+    active_native_subagent_runs: Set[Tuple[str, str]] = set()
+    for tid, provider, pjson in cur.execute(
+        "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
+    ):
+        payload = parse_json_safe(pjson)
+        is_agy = _is_antigravity_row(provider, payload)
+        if tid in live_threads:
+            title, _ = live_threads[tid]
+            for u in extract_uuids(pjson, exclude=[tid]):
+                mark(active_uuids, u, "@note_subagent", title)
+            run_id = payload.get("runId")
+            if is_agy and payload.get("origin") == "provider_native" and isinstance(run_id, str) and run_id:
+                active_native_subagent_runs.add((tid, run_id))
+        elif tid in deleted_threads and is_agy:
+            title, deleted_at = deleted_threads[tid]
+            for key in ("childSessionId", "nativeThreadId"):
+                if is_uuid(payload.get(key)):
+                    mark_deleted(payload[key], "@note_del_subagent", title, deleted_at)
 
-        for tid, status, pjson in cur.execute(
-            "SELECT thread_id, status, payload_json FROM orchestration_v2_projection_context_handoffs"
-        ).fetchall():
-            if tid in live_threads and status not in TERMINAL_HANDOFF_STATUSES:
-                for u in extract_uuids(pjson, exclude=[tid]):
-                    mark(active_uuids, u, "@note_handoff", live_threads[tid][0])
+    h_ph = ",".join("?" for _ in TERMINAL_HANDOFF_STATUSES)
+    for tid, status, pjson in cur.execute(
+        f"SELECT thread_id, status, payload_json FROM orchestration_v2_projection_context_handoffs "
+        f"WHERE status IS NULL OR status COLLATE BINARY NOT IN ({h_ph})",
+        tuple(TERMINAL_HANDOFF_STATUSES),
+    ):
+        if tid in live_threads and status not in TERMINAL_HANDOFF_STATUSES:
+            for u in extract_uuids(pjson, exclude=[tid]):
+                mark(active_uuids, u, "@note_handoff", live_threads[tid][0])
 
-        for src_tid, dst_tid, status, pjson in cur.execute(
-            "SELECT source_thread_id, target_thread_id, status, payload_json "
-            "FROM orchestration_v2_projection_context_transfers"
-        ).fetchall():
-            if (src_tid in live_threads or dst_tid in live_threads) and status not in TERMINAL_TRANSFER_STATUSES:
-                title = live_threads.get(dst_tid, ("", None))[0] or live_threads.get(src_tid, ("", None))[0]
-                for u in extract_uuids(pjson, exclude=[src_tid, dst_tid]):
-                    mark(active_uuids, u, "@note_transfer", title)
+    t_ph = ",".join("?" for _ in TERMINAL_TRANSFER_STATUSES)
+    for src_tid, dst_tid, status, pjson in cur.execute(
+        f"SELECT source_thread_id, target_thread_id, status, payload_json "
+        f"FROM orchestration_v2_projection_context_transfers "
+        f"WHERE status IS NULL OR status COLLATE BINARY NOT IN ({t_ph})",
+        tuple(TERMINAL_TRANSFER_STATUSES),
+    ):
+        if (src_tid in live_threads or dst_tid in live_threads) and status not in TERMINAL_TRANSFER_STATUSES:
+            title = live_threads.get(dst_tid, ("", None))[0] or live_threads.get(src_tid, ("", None))[0]
+            for u in extract_uuids(pjson, exclude=[src_tid, dst_tid]):
+                mark(active_uuids, u, "@note_transfer", title)
 
-        for tid, status, pjson in cur.execute(
-            "SELECT thread_id, status, payload_json FROM orchestration_v2_effect_outbox"
-        ).fetchall():
-            if status not in TERMINAL_OUTBOX_STATUSES:
-                title = live_threads.get(tid, ("", None))[0]
-                for u in extract_uuids(pjson, exclude=[tid]):
-                    mark(active_uuids, u, "@note_outbox", title)
+    o_ph = ",".join("?" for _ in TERMINAL_OUTBOX_STATUSES)
+    for tid, status, pjson in cur.execute(
+        f"SELECT thread_id, status, payload_json FROM orchestration_v2_effect_outbox "
+        f"WHERE status IS NULL OR status COLLATE BINARY NOT IN ({o_ph})",
+        tuple(TERMINAL_OUTBOX_STATUSES),
+    ):
+        if status not in TERMINAL_OUTBOX_STATUSES:
+            title = live_threads.get(tid, ("", None))[0]
+            for u in extract_uuids(pjson, exclude=[tid]):
+                mark(active_uuids, u, "@note_outbox", title)
 
-        for tid, _provider, pjson in cur.execute(
-            "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_run_attempts"
-        ).fetchall():
-            payload = parse_json_safe(pjson)
-            native_tid = payload.get("nativeThreadId")
-            if not is_uuid(native_tid):
-                continue
-            if tid in live_threads:
-                run_id = payload.get("runId")
-                if isinstance(run_id, str) and (tid, run_id) in active_native_subagent_runs:
-                    mark(active_uuids, native_tid, "@note_subagent", live_threads[tid][0])
-                elif native_tid not in active_uuids:
-                    mark(superseded_uuids, native_tid, "@note_super", live_threads[tid][0])
-            elif tid in deleted_threads:
-                title, deleted_at = deleted_threads[tid]
-                mark_deleted(native_tid, f"@note_deleted_on:{format_deleted_date(deleted_at)}", title, deleted_at)
-    finally:
-        conn.close()
+    for tid, _provider, pjson in cur.execute(
+        "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_run_attempts"
+    ):
+        payload = parse_json_safe(pjson)
+        native_tid = payload.get("nativeThreadId")
+        if not is_uuid(native_tid):
+            continue
+        if tid in live_threads:
+            run_id = payload.get("runId")
+            if isinstance(run_id, str) and (tid, run_id) in active_native_subagent_runs:
+                mark(active_uuids, native_tid, "@note_subagent", live_threads[tid][0])
+            elif native_tid not in active_uuids:
+                mark(superseded_uuids, native_tid, "@note_super", live_threads[tid][0])
+        elif tid in deleted_threads:
+            title, deleted_at = deleted_threads[tid]
+            mark_deleted(native_tid, f"@note_deleted_on:{format_deleted_date(deleted_at)}", title, deleted_at)
 
     env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     mark(active_uuids, env_conv, "@note_cur_env", "")
@@ -1324,6 +1348,28 @@ def load_t3_state(db_path: Path) -> T3State:
         superseded_uuids.pop(u, None)
 
     return T3State(active_uuids, deleted_uuids, deleted_timestamps, superseded_uuids, has_live_agy)
+
+
+def load_t3_state(db_path: Path) -> T3State:
+    conn = open_readonly_sqlite(db_path)
+    try:
+        # Hold one read-only snapshot across all table queries while T3 may write concurrently.
+        conn.execute("BEGIN")
+        return _load_t3_state_conn(conn)
+    finally:
+        conn.close()
+
+
+def _open_verified_t3_state(userdata_dir: Path) -> Tuple[Path, T3State]:
+    """Verify T3 schema contract and load its state snapshot over one read-only connection."""
+    db_path = _find_state_db(userdata_dir)
+    conn = open_readonly_sqlite(db_path)
+    try:
+        conn.execute("BEGIN")
+        _verify_t3_schema(conn, db_path)
+        return db_path, _load_t3_state_conn(conn)
+    finally:
+        conn.close()
 
 
 def discover_antigravity_profiles(userdata_dir: Path) -> List[Tuple[str, Path]]:
@@ -1521,28 +1567,32 @@ def measure_paths(
         try:
             st = p.lstat()
             if inode_sink is not None:
-                inode_sink.add((st.st_dev, st.st_ino))
-            latest_mtime = max(latest_mtime, st.st_mtime)
+                inode_sink.add((st.st_dev & 0xFFFFFFFF, st.st_ino))
+            if st.st_mtime > latest_mtime:
+                latest_mtime = st.st_mtime
             if stat.S_ISREG(st.st_mode):
                 total_size += st.st_size
             elif stat.S_ISDIR(st.st_mode):
-                for root, _dirs, files in os.walk(p):
+                stack = [str(p)]
+                while stack:
+                    cur_dir = stack.pop()
                     try:
-                        rst = os.lstat(root)
-                        latest_mtime = max(latest_mtime, rst.st_mtime)
-                        if inode_sink is not None:
-                            inode_sink.add((rst.st_dev, rst.st_ino))
+                        with os.scandir(cur_dir) as it:
+                            for entry in it:
+                                try:
+                                    est = entry.stat(follow_symlinks=False)
+                                    if est.st_mtime > latest_mtime:
+                                        latest_mtime = est.st_mtime
+                                    if inode_sink is not None:
+                                        inode_sink.add((est.st_dev & 0xFFFFFFFF, est.st_ino))
+                                    if stat.S_ISDIR(est.st_mode):
+                                        stack.append(entry.path)
+                                    else:
+                                        total_size += est.st_size
+                                except OSError:
+                                    pass
                     except OSError:
                         pass
-                    for fn in files:
-                        try:
-                            fst = os.lstat(os.path.join(root, fn))
-                            total_size += fst.st_size
-                            latest_mtime = max(latest_mtime, fst.st_mtime)
-                            if inode_sink is not None:
-                                inode_sink.add((fst.st_dev, fst.st_ino))
-                        except OSError:
-                            pass
         except OSError:
             pass
     return total_size, latest_mtime
@@ -1666,23 +1716,112 @@ def inspect_t3_owner_lock(userdata_dir: Path) -> Tuple[bool, Optional[str]]:
             conn.close()
 
 
-def _collect_acp_summary_inodes(acp_dir: Path) -> Set[Tuple[int, int]]:
+def _canonical_fs_path(path: Path) -> str:
+    """Resolve symlinks and, on macOS, recover exact kernel on-disk casing via F_GETPATH."""
+    resolved = path.resolve()
+    if platform_family() == "darwin":
+        f_getpath = getattr(fcntl, "F_GETPATH", 50)
+        try:
+            fd = os.open(str(resolved), os.O_RDONLY)
+        except OSError:
+            return str(resolved)
+        try:
+            raw = fcntl.fcntl(fd, f_getpath, bytes(1024))
+            canon = raw.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+            if canon:
+                return canon
+        except (OSError, ValueError):
+            pass
+        finally:
+            os.close(fd)
+    return str(resolved)
+
+
+def _stat_ident(path: Path, *, follow_symlinks: bool = True) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(path) if follow_symlinks else path.lstat()
+        return (st.st_dev & 0xFFFFFFFF, st.st_ino)
+    except OSError:
+        return None
+
+
+class _AsyncSubprocess:
+    """Run a read-only probe into TemporaryFiles so large stdout never blocks on pipe buffers."""
+
+    def __init__(self, cmd: List[str], *, env: Optional[Dict[str, str]] = None) -> None:
+        self.cmd = cmd
+        self.out_f = tempfile.TemporaryFile()
+        self.err_f = tempfile.TemporaryFile()
+        self.proc: Optional[subprocess.Popen] = None
+        self.start_error: Optional[str] = None
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=self.out_f, stderr=self.err_f, env=env)
+        except OSError as exc:
+            self.start_error = str(exc) or f"failed to start {cmd[0]}"
+            self.close()
+
+    def wait(self) -> Tuple[int, str, str, Optional[str]]:
+        if self.start_error is not None or self.proc is None:
+            return -1, "", "", self.start_error or "process not started"
+        try:
+            rc = self.proc.wait()
+            self.out_f.seek(0)
+            self.err_f.seek(0)
+            out = self.out_f.read().decode("utf-8", errors="replace")
+            err = self.err_f.read().decode("utf-8", errors="replace")
+            return rc, out, err, None
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except OSError:
+                    pass
+        for fh in (self.out_f, self.err_f):
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+SUMMARY_FILENAMES = (
+    "conversation_summaries.db",
+    "conversation_summaries.db-wal",
+    "conversation_summaries.db-shm",
+    "conversation_summaries.db-journal",
+    JETBOX_SUMMARIES_FILENAME,
+)
+
+
+def _collect_acp_summary_targets(acp_dir: Path) -> Tuple[List[Path], Set[Tuple[int, int]]]:
+    paths: List[Path] = []
     inodes: Set[Tuple[int, int]] = set()
-    for name in (
-        "conversation_summaries.db",
-        "conversation_summaries.db-wal",
-        "conversation_summaries.db-shm",
-        "conversation_summaries.db-journal",
-        JETBOX_SUMMARIES_FILENAME,
-    ):
+    for name in SUMMARY_FILENAMES:
         p = acp_dir / name
         try:
             st = p.lstat()
-            if not stat.S_ISLNK(st.st_mode):
-                inodes.add((st.st_dev, st.st_ino))
         except OSError:
-            pass
-    return inodes
+            continue
+        paths.append(p)
+        if not stat.S_ISLNK(st.st_mode):
+            inodes.add((st.st_dev & 0xFFFFFFFF, st.st_ino))
+    return paths, inodes
+
+
+def _collect_acp_summary_inodes(acp_dir: Path) -> Set[Tuple[int, int]]:
+    return _collect_acp_summary_targets(acp_dir)[1]
 
 
 def _collect_acp_session_inodes(
@@ -1730,59 +1869,12 @@ def _linux_inspect_open_handles(
     proc_root: Optional[Path] = None,
     session_inodes: Optional[Dict[Tuple[int, int], Set[str]]] = None,
 ) -> Tuple[Set[str], bool, Optional[str]]:
-    root = proc_root if proc_root is not None else _proc_root()
-    err = _verify_proc_readable(root)
-    if err:
-        return set(), True, err
-    acp_resolved = str(acp_dir.resolve()).rstrip("/")
-    prefix = acp_resolved + "/"
     sess_inodes = session_inodes if session_inodes is not None else _collect_acp_session_inodes(acp_dir)
-    summary_inodes = _collect_acp_summary_inodes(acp_dir)
-    my_pid = str(os.getpid())
-    open_uuids: Set[str] = set()
-    summaries_open = False
-    try:
-        entries = list(os.scandir(root))
-    except OSError as exc:
-        return set(), True, f"cannot scan {root}: {exc}"
-
-    def inspect_proc_link(link_path: str) -> None:
-        nonlocal summaries_open
-        try:
-            st = os.stat(link_path)
-            key = (st.st_dev, st.st_ino)
-            if key in summary_inodes:
-                summaries_open = True
-            matched = sess_inodes.get(key)
-            if matched:
-                open_uuids.update(matched)
-        except OSError:
-            pass
-        try:
-            target = _strip_proc_deleted(os.readlink(link_path))
-        except OSError:
-            return
-        if not target.startswith(prefix):
-            return
-        rel = target[len(prefix):]
-        if "conversation_summaries.db" in rel or JETBOX_SUMMARIES_FILENAME in rel:
-            summaries_open = True
-        if rel.startswith(("conversations/", "brain/", "annotations/")):
-            open_uuids.update(UUID_RE.findall(rel))
-
-    for entry in entries:
-        if not entry.name.isdigit() or entry.name == my_pid:
-            continue
-        inspect_proc_link(os.path.join(entry.path, "cwd"))
-        fd_dir = os.path.join(entry.path, "fd")
-        try:
-            fd_entries = os.scandir(fd_dir)
-        except OSError:
-            continue
-        with fd_entries:
-            for fd_entry in fd_entries:
-                inspect_proc_link(fd_entry.path)
-    return open_uuids, summaries_open, None
+    _, _, per_p, _ = _linux_inspect_plan_probes(
+        acp_dir, check_state_open=False, profile_inodes={acp_dir: sess_inodes},
+        need_summaries=True, need_session_handles=True, check_procs=False, proc_root=proc_root,
+    )
+    return per_p[acp_dir]
 
 
 def inspect_open_handles(
@@ -1814,39 +1906,11 @@ def _darwin_inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
 
 
 def _linux_inspect_file_open(path: Path, proc_root: Optional[Path] = None) -> Tuple[bool, Optional[str]]:
-    root = proc_root if proc_root is not None else _proc_root()
-    err = _verify_proc_readable(root)
-    if err:
-        return True, err
-    try:
-        target_st = os.stat(path)
-    except FileNotFoundError:
-        return False, None
-    except OSError as exc:
-        return True, str(exc)
-    target_key = (target_st.st_dev, target_st.st_ino)
-    my_pid = str(os.getpid())
-    try:
-        entries = list(os.scandir(root))
-    except OSError as exc:
-        return True, f"cannot scan {root}: {exc}"
-    for entry in entries:
-        if not entry.name.isdigit() or entry.name == my_pid:
-            continue
-        fd_dir = os.path.join(entry.path, "fd")
-        try:
-            fd_entries = os.scandir(fd_dir)
-        except OSError:
-            continue
-        with fd_entries:
-            for fd_entry in fd_entries:
-                try:
-                    st = os.stat(fd_entry.path)
-                    if (st.st_dev, st.st_ino) == target_key:
-                        return True, None
-                except OSError:
-                    continue
-    return False, None
+    s_open, s_err, _, _ = _linux_inspect_plan_probes(
+        path, check_state_open=True, profile_inodes={},
+        need_summaries=False, need_session_handles=False, check_procs=False, proc_root=proc_root,
+    )
+    return s_open, s_err
 
 
 def inspect_file_open(path: Path) -> Tuple[bool, Optional[str]]:
@@ -1866,6 +1930,61 @@ def _profile_proc_needles(profile_dir: Path) -> List[str]:
     return needles
 
 
+def _darwin_parse_ps_output(
+    stdout: str, profile_dirs: Sequence[Path]
+) -> Dict[Path, Tuple[bool, Optional[str]]]:
+    compiled = [
+        (pdir, [re.compile(re.escape(n) + r"(?![A-Za-z0-9_.-])") for n in _profile_proc_needles(pdir)])
+        for pdir in profile_dirs
+    ]
+    found: Dict[Path, bool] = {pdir: False for pdir in profile_dirs}
+    remaining = len(compiled)
+    my_pid = os.getpid()
+    for line in stdout.splitlines():
+        if remaining <= 0:
+            break
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid == my_pid:
+            continue
+        cmd = parts[1]
+        for pdir, pats in compiled:
+            if not found[pdir] and any(pat.search(cmd) for pat in pats):
+                found[pdir] = True
+                remaining -= 1
+    return {pdir: (found[pdir], None) for pdir in profile_dirs}
+
+
+def _darwin_start_ps_async() -> Tuple[Optional[_AsyncSubprocess], Optional[str]]:
+    ps_bin = shutil.which("ps")
+    if not ps_bin:
+        return None, "ps not found in PATH"
+    ps_env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
+    return _AsyncSubprocess([ps_bin, "-e", "-o", "pid=,args="], env=ps_env), None
+
+
+def _darwin_finish_ps_async(
+    proc: Optional[_AsyncSubprocess],
+    start_err: Optional[str],
+    profile_dirs: Sequence[Path],
+) -> Dict[Path, Tuple[bool, Optional[str]]]:
+    if start_err is not None or proc is None:
+        err = start_err or "failed to start ps"
+        return {pdir: (True, err) for pdir in profile_dirs}
+    rc, out, stderr_txt, run_err = proc.wait()
+    if run_err is not None:
+        return {pdir: (True, run_err) for pdir in profile_dirs}
+    if rc != 0:
+        err = stderr_txt.strip() or f"ps exited with code {rc}"
+        return {pdir: (True, err) for pdir in profile_dirs}
+    return _darwin_parse_ps_output(out, profile_dirs)
+
+
 def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optional[str]]:
     ps_bin = shutil.which("ps")
     if not ps_bin:
@@ -1881,49 +2000,54 @@ def _darwin_is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optio
         return True, str(exc) or "failed to start ps"
     if res.returncode != 0:
         return True, res.stderr.strip() or f"ps exited with code {res.returncode}"
-    patterns = [re.compile(re.escape(n) + r"(?![A-Za-z0-9_.-])") for n in _profile_proc_needles(profile_dir)]
-    my_pid = os.getpid()
-    for line in res.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) < 2:
-            continue
-        try:
-            pid = int(parts[0])
-        except ValueError:
-            continue
-        if pid == my_pid:
-            continue
-        if any(pat.search(parts[1]) for pat in patterns):
-            return True, None
-    return False, None
+    return _darwin_parse_ps_output(res.stdout, [profile_dir])[profile_dir]
 
 
-def _linux_is_profile_in_use_by_process(
-    profile_dir: Path, proc_root: Optional[Path] = None
-) -> Tuple[bool, Optional[str]]:
+def _linux_inspect_profiles_in_use_by_process(
+    profile_dirs: Sequence[Path], proc_root: Optional[Path] = None
+) -> Dict[Path, Tuple[bool, Optional[str]]]:
     root = proc_root if proc_root is not None else _proc_root()
     err = _verify_proc_readable(root)
     if err is not None:
-        return True, err
-    patterns = [
-        re.compile(re.escape(n.encode("utf-8", errors="surrogateescape")) + rb"(?![A-Za-z0-9_.-])")
-        for n in _profile_proc_needles(profile_dir)
+        return {pdir: (True, err) for pdir in profile_dirs}
+    compiled = [
+        (
+            pdir,
+            [
+                re.compile(re.escape(n.encode("utf-8", errors="surrogateescape")) + rb"(?![A-Za-z0-9_.-])")
+                for n in _profile_proc_needles(pdir)
+            ],
+        )
+        for pdir in profile_dirs
     ]
+    found: Dict[Path, bool] = {pdir: False for pdir in profile_dirs}
+    remaining = len(compiled)
     my_pid = str(os.getpid())
     try:
         entries = list(os.scandir(root))
     except OSError as exc:
-        return True, f"cannot scan {root}: {exc}"
+        err_msg = f"cannot scan {root}: {exc}"
+        return {pdir: (True, err_msg) for pdir in profile_dirs}
     for entry in entries:
+        if remaining <= 0:
+            break
         if not entry.name.isdigit() or entry.name == my_pid:
             continue
         try:
             raw = Path(entry.path, "cmdline").read_bytes()
         except OSError:
             continue
-        if any(pat.search(raw) for pat in patterns):
-            return True, None
-    return False, None
+        for pdir, pats in compiled:
+            if not found[pdir] and any(pat.search(raw) for pat in pats):
+                found[pdir] = True
+                remaining -= 1
+    return {pdir: (found[pdir], None) for pdir in profile_dirs}
+
+
+def _linux_is_profile_in_use_by_process(
+    profile_dir: Path, proc_root: Optional[Path] = None
+) -> Tuple[bool, Optional[str]]:
+    return _linux_inspect_profiles_in_use_by_process([profile_dir], proc_root=proc_root)[profile_dir]
 
 
 def is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optional[str]]:
@@ -1931,6 +2055,418 @@ def is_profile_in_use_by_process(profile_dir: Path) -> Tuple[bool, Optional[str]
     if platform_family() == "linux":
         return _linux_is_profile_in_use_by_process(profile_dir)
     return _darwin_is_profile_in_use_by_process(profile_dir)
+
+
+def inspect_profiles_in_use_by_process(
+    profile_dirs: Sequence[Path],
+) -> Dict[Path, Tuple[bool, Optional[str]]]:
+    """Batch-check whether any other process references each profile dir in a single OS scan."""
+    unique = list(dict.fromkeys(profile_dirs))
+    if not unique:
+        return {}
+    if len(unique) == 1:
+        return {unique[0]: is_profile_in_use_by_process(unique[0])}
+    if platform_family() == "linux":
+        return _linux_inspect_profiles_in_use_by_process(unique)
+    proc, start_err = _darwin_start_ps_async()
+    return _darwin_finish_ps_async(proc, start_err, unique)
+
+
+def _darwin_parse_lsof_batch(
+    stdout: str,
+    *,
+    state_canon: Optional[str],
+    state_ident: Optional[Tuple[int, int]],
+    check_state_open: bool,
+    profile_specs: Dict[Path, Tuple[str, Set[Tuple[int, int]], Dict[Tuple[int, int], Set[str]]]],
+    need_summaries: bool,
+    need_session_handles: bool,
+) -> Tuple[bool, Dict[Path, Tuple[Set[str], bool]]]:
+    my_pid = str(os.getpid())
+    state_open = False
+    open_uuids_by_acp: Dict[Path, Set[str]] = {acp: set() for acp in profile_specs}
+    summaries_open_by_acp: Dict[Path, bool] = {acp: False for acp in profile_specs}
+    cur_pid = ""
+    cur_dev: Optional[int] = None
+    cur_ino: Optional[int] = None
+
+    for line in stdout.splitlines():
+        if not line:
+            continue
+        tag = line[0]
+        val = line[1:]
+        if tag == "p":
+            cur_pid = val.strip()
+            cur_dev = None
+            cur_ino = None
+        elif tag == "f":
+            cur_dev = None
+            cur_ino = None
+        elif tag == "D":
+            try:
+                cur_dev = int(val, 0) & 0xFFFFFFFF
+            except ValueError:
+                cur_dev = None
+        elif tag == "i":
+            try:
+                cur_ino = int(val)
+            except ValueError:
+                cur_ino = None
+        elif tag == "n":
+            key = (cur_dev, cur_ino) if (cur_dev is not None and cur_ino is not None) else None
+            is_own = cur_pid == my_pid
+            if check_state_open and not is_own and not state_open:
+                if (key is not None and state_ident is not None and key == state_ident) or (
+                    state_canon is not None and val == state_canon
+                ):
+                    state_open = True
+            for acp_dir, (prefix, summary_inodes, sess_inodes) in profile_specs.items():
+                rel: Optional[str] = val[len(prefix):] if val.startswith(prefix) else None
+                # The data_version observer stays open during post-backup verification.
+                if need_summaries and not is_own and not summaries_open_by_acp[acp_dir]:
+                    if (key is not None and key in summary_inodes) or (
+                        rel is not None and ("conversation_summaries.db" in rel or JETBOX_SUMMARIES_FILENAME in rel)
+                    ):
+                        summaries_open_by_acp[acp_dir] = True
+                if need_session_handles:
+                    if key is not None and sess_inodes:
+                        matched = sess_inodes.get(key)
+                        if matched:
+                            open_uuids_by_acp[acp_dir].update(matched)
+                    if rel is not None and rel.startswith(("conversations/", "brain/", "annotations/")):
+                        open_uuids_by_acp[acp_dir].update(UUID_RE.findall(rel))
+    return state_open, {acp: (open_uuids_by_acp[acp], summaries_open_by_acp[acp]) for acp in profile_specs}
+
+
+def _darwin_start_lsof_async(
+    args: List[str],
+) -> Tuple[Optional[_AsyncSubprocess], Optional[str]]:
+    lsof_bin = shutil.which("lsof")
+    if not lsof_bin:
+        return None, "lsof not found in PATH"
+    lsof_env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
+    return _AsyncSubprocess([lsof_bin, "-n", "-P", "-F", "pfDin", *args], env=lsof_env), None
+
+
+def _darwin_finish_lsof_batch(
+    proc: Optional[_AsyncSubprocess],
+    start_err: Optional[str],
+    *,
+    is_global: bool,
+    state_canon: Optional[str],
+    state_ident: Optional[Tuple[int, int]],
+    check_state_open: bool,
+    profile_specs: Dict[Path, Tuple[str, Set[Tuple[int, int]], Dict[Tuple[int, int], Set[str]]]],
+    need_summaries: bool,
+    need_session_handles: bool,
+) -> Tuple[bool, Optional[str], Dict[Path, Tuple[Set[str], bool, Optional[str]]]]:
+    def fail_all(msg: str) -> Tuple[bool, Optional[str], Dict[Path, Tuple[Set[str], bool, Optional[str]]]]:
+        return (
+            check_state_open,
+            msg if check_state_open else None,
+            {acp: (set(), True, msg) for acp in profile_specs},
+        )
+
+    if start_err is not None or proc is None:
+        return fail_all(start_err or "failed to start lsof")
+    rc, out, stderr_txt, run_err = proc.wait()
+    if run_err is not None:
+        return fail_all(run_err)
+    bad_rc = (rc != 0) if is_global else (rc not in (0, 1))
+    if bad_rc or stderr_txt.strip():
+        return fail_all(stderr_txt.strip() or f"lsof exited with code {rc}")
+    state_open, parsed = _darwin_parse_lsof_batch(
+        out,
+        state_canon=state_canon,
+        state_ident=state_ident,
+        check_state_open=check_state_open,
+        profile_specs=profile_specs,
+        need_summaries=need_summaries,
+        need_session_handles=need_session_handles,
+    )
+    return state_open, None, {acp: (uuids, s_open, None) for acp, (uuids, s_open) in parsed.items()}
+
+
+def _linux_inspect_plan_probes(
+    state_db: Path,
+    *,
+    check_state_open: bool,
+    profile_inodes: Dict[Path, Dict[Tuple[int, int], Set[str]]],
+    need_summaries: bool,
+    need_session_handles: bool,
+    check_procs: bool,
+    proc_root: Optional[Path] = None,
+) -> Tuple[
+    bool,
+    Optional[str],
+    Dict[Path, Tuple[Set[str], bool, Optional[str]]],
+    Dict[Path, Tuple[bool, Optional[str]]],
+]:
+    root = proc_root if proc_root is not None else _proc_root()
+    err = _verify_proc_readable(root)
+    profile_dirs = [acp.parent for acp in profile_inodes]
+    if err:
+        return (
+            check_state_open,
+            err if check_state_open else None,
+            {acp: (set(), True, err) for acp in profile_inodes},
+            {pdir: (True, err) for pdir in profile_dirs} if check_procs else {},
+        )
+
+    state_ident: Optional[Tuple[int, int]] = None
+    state_stat_err: Optional[str] = None
+    if check_state_open:
+        try:
+            st = os.stat(state_db)
+            state_ident = (st.st_dev & 0xFFFFFFFF, st.st_ino)
+        except FileNotFoundError:
+            state_ident = None
+        except OSError as exc:
+            state_stat_err = str(exc)
+
+    specs: Dict[Path, Tuple[str, Set[Tuple[int, int]], Dict[Tuple[int, int], Set[str]]]] = {}
+    for acp_dir, sess_inodes in profile_inodes.items():
+        prefix = str(acp_dir.resolve()).rstrip("/") + "/"
+        summary_inodes = _collect_acp_summary_inodes(acp_dir) if need_summaries else set()
+        specs[acp_dir] = (prefix, summary_inodes, sess_inodes if need_session_handles else {})
+
+    proc_compiled = [
+        (
+            acp.parent,
+            [
+                re.compile(re.escape(n.encode("utf-8", errors="surrogateescape")) + rb"(?![A-Za-z0-9_.-])")
+                for n in _profile_proc_needles(acp.parent)
+            ],
+        )
+        for acp in profile_inodes
+    ] if check_procs else []
+    proc_found: Dict[Path, bool] = {pdir: False for pdir, _ in proc_compiled}
+    proc_remaining = len(proc_compiled)
+
+    my_pid = str(os.getpid())
+    state_open = False
+    open_uuids_by_acp: Dict[Path, Set[str]] = {acp: set() for acp in profile_inodes}
+    summaries_open_by_acp: Dict[Path, bool] = {acp: False for acp in profile_inodes}
+    try:
+        entries = list(os.scandir(root))
+    except OSError as exc:
+        scan_err = f"cannot scan {root}: {exc}"
+        return (
+            check_state_open,
+            scan_err if check_state_open else None,
+            {acp: (set(), True, scan_err) for acp in profile_inodes},
+            {pdir: (True, scan_err) for pdir in profile_dirs} if check_procs else {},
+        )
+
+    need_fd_scan = (check_state_open and state_ident is not None) or need_summaries or need_session_handles
+
+    def inspect_proc_link(link_path: str) -> None:
+        nonlocal state_open
+        key: Optional[Tuple[int, int]] = None
+        try:
+            st = os.stat(link_path)
+            key = (st.st_dev & 0xFFFFFFFF, st.st_ino)
+        except OSError:
+            pass
+        if key is not None:
+            if state_ident is not None and key == state_ident:
+                state_open = True
+            for acp_dir, (_prefix, summary_inodes, sess_inodes) in specs.items():
+                if need_summaries and key in summary_inodes:
+                    summaries_open_by_acp[acp_dir] = True
+                if need_session_handles and sess_inodes:
+                    matched = sess_inodes.get(key)
+                    if matched:
+                        open_uuids_by_acp[acp_dir].update(matched)
+        if not (need_summaries or need_session_handles):
+            return
+        try:
+            target = _strip_proc_deleted(os.readlink(link_path))
+        except OSError:
+            return
+        for acp_dir, (prefix, _summary_inodes, _sess_inodes) in specs.items():
+            if not target.startswith(prefix):
+                continue
+            rel = target[len(prefix):]
+            if need_summaries and ("conversation_summaries.db" in rel or JETBOX_SUMMARIES_FILENAME in rel):
+                summaries_open_by_acp[acp_dir] = True
+            if need_session_handles and rel.startswith(("conversations/", "brain/", "annotations/")):
+                open_uuids_by_acp[acp_dir].update(UUID_RE.findall(rel))
+
+    for entry in entries:
+        if not entry.name.isdigit() or entry.name == my_pid:
+            continue
+        if proc_remaining > 0:
+            try:
+                raw_cmd = Path(entry.path, "cmdline").read_bytes()
+            except OSError:
+                raw_cmd = b""
+            if raw_cmd:
+                for pdir, pats in proc_compiled:
+                    if not proc_found[pdir] and any(pat.search(raw_cmd) for pat in pats):
+                        proc_found[pdir] = True
+                        proc_remaining -= 1
+        if not need_fd_scan:
+            continue
+        inspect_proc_link(os.path.join(entry.path, "cwd"))
+        fd_dir = os.path.join(entry.path, "fd")
+        try:
+            fd_entries = os.scandir(fd_dir)
+        except OSError:
+            continue
+        with fd_entries:
+            for fd_entry in fd_entries:
+                inspect_proc_link(fd_entry.path)
+
+    return (
+        state_open if state_stat_err is None else True,
+        state_stat_err,
+        {acp: (open_uuids_by_acp[acp], summaries_open_by_acp[acp], None) for acp in profile_inodes},
+        {pdir: (proc_found[pdir], None) for pdir, _ in proc_compiled},
+    )
+
+
+def inspect_plan_probes(
+    state_db: Path,
+    *,
+    mode: str,
+    check_state_open: bool,
+    profile_inodes: Dict[Path, Dict[Tuple[int, int], Set[str]]],
+    chosen_paths: Optional[Dict[Path, List[Path]]] = None,
+    need_summaries: bool,
+    need_session_handles: bool,
+    check_procs: bool,
+    prestarted_lsof: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None,
+    prestarted_ps: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None,
+) -> Tuple[
+    bool,
+    Optional[str],
+    Dict[Path, Tuple[Set[str], bool, Optional[str]]],
+    Dict[Path, Tuple[bool, Optional[str]]],
+]:
+    """Run one unified open-handle (+ optional process) probe for a build_plan pass."""
+    if platform_family() == "linux":
+        return _linux_inspect_plan_probes(
+            state_db,
+            check_state_open=check_state_open,
+            profile_inodes=profile_inodes,
+            need_summaries=need_summaries,
+            need_session_handles=need_session_handles,
+            check_procs=check_procs,
+        )
+
+    lsof_proc: Optional[_AsyncSubprocess] = prestarted_lsof[0] if prestarted_lsof is not None else None
+    lsof_start_err: Optional[str] = prestarted_lsof[1] if prestarted_lsof is not None else None
+    ps_proc: Optional[_AsyncSubprocess] = prestarted_ps[0] if prestarted_ps is not None else None
+    ps_start_err: Optional[str] = prestarted_ps[1] if prestarted_ps is not None else None
+    is_global = True
+    no_targets_skip = False
+
+    try:
+        profile_dirs = [acp.parent for acp in profile_inodes]
+        profile_specs: Dict[Path, Tuple[str, Set[Tuple[int, int]], Dict[Tuple[int, int], Set[str]]]] = {}
+        summary_target_paths: List[Path] = []
+        for acp_dir, sess_inodes in profile_inodes.items():
+            prefix = _canonical_fs_path(acp_dir).rstrip("/") + "/"
+            if need_summaries:
+                s_paths, s_inodes = _collect_acp_summary_targets(acp_dir)
+                summary_target_paths.extend(s_paths)
+            else:
+                s_inodes = set()
+            profile_specs[acp_dir] = (prefix, s_inodes, sess_inodes if need_session_handles else {})
+
+        state_canon = _canonical_fs_path(state_db) if check_state_open else None
+        state_ident = _stat_ident(state_db) if check_state_open else None
+
+        if prestarted_lsof is not None:
+            is_global = True
+        elif mode == "index":
+            target_files: List[str] = []
+            if check_state_open and state_db.exists():
+                target_files.append(str(state_db))
+            target_files.extend(str(p) for p in summary_target_paths)
+            is_global = False
+            if target_files:
+                lsof_proc, lsof_start_err = _darwin_start_lsof_async(["--", *target_files])
+            else:
+                if not shutil.which("lsof"):
+                    lsof_start_err = "lsof not found in PATH"
+                else:
+                    no_targets_skip = True
+        elif mode == "reverify":
+            target_dirs: List[str] = []
+            target_files = []
+            for acp_dir in profile_inodes:
+                for p in (chosen_paths or {}).get(acp_dir, ()):
+                    try:
+                        st = p.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        target_dirs.append(str(p))
+                    else:
+                        target_files.append(str(p))
+            total_chosen_inodes = sum(len(m) for m in profile_inodes.values())
+            if not target_dirs and not target_files:
+                is_global = False
+                if not shutil.which("lsof"):
+                    lsof_start_err = "lsof not found in PATH"
+                else:
+                    no_targets_skip = True
+            elif len(target_dirs) <= 12 and len(target_files) <= 64 and total_chosen_inodes <= 250:
+                is_global = False
+                args: List[str] = []
+                for d in target_dirs:
+                    args.extend(["+D", d])
+                if target_files:
+                    args.extend(["--", *target_files])
+                lsof_proc, lsof_start_err = _darwin_start_lsof_async(args)
+            else:
+                is_global = True
+                lsof_proc, lsof_start_err = _darwin_start_lsof_async([])
+        else:
+            is_global = True
+            lsof_proc, lsof_start_err = _darwin_start_lsof_async([])
+
+        if no_targets_skip:
+            state_open, state_err = False, None
+            per_profile: Dict[Path, Tuple[Set[str], bool, Optional[str]]] = {
+                acp: (set(), False, None) for acp in profile_specs
+            }
+        else:
+            state_open, state_err, per_profile = _darwin_finish_lsof_batch(
+                lsof_proc,
+                lsof_start_err,
+                is_global=is_global,
+                state_canon=state_canon,
+                state_ident=state_ident,
+                check_state_open=check_state_open,
+                profile_specs=profile_specs,
+                need_summaries=need_summaries,
+                need_session_handles=need_session_handles,
+            )
+            lsof_proc = None
+
+        proc_map: Dict[Path, Tuple[bool, Optional[str]]] = {}
+        if check_procs and profile_dirs:
+            # Never overlap ps with targeted lsof (whose argv and forked stat-helpers contain profile paths).
+            if prestarted_ps is not None:
+                proc_map = _darwin_finish_ps_async(ps_proc, ps_start_err, profile_dirs)
+                ps_proc = None
+            elif not (state_open and not state_err):
+                need_ps_dirs = [
+                    acp.parent for acp in profile_specs
+                    if not (per_profile[acp][1] and not per_profile[acp][2])
+                ]
+                if need_ps_dirs:
+                    proc_map = inspect_profiles_in_use_by_process(need_ps_dirs)
+
+        return state_open, state_err, per_profile, proc_map
+    finally:
+        if lsof_proc is not None:
+            lsof_proc.close()
+        if ps_proc is not None:
+            ps_proc.close()
 
 
 def trash_bin_override() -> Optional[Path]:
@@ -2977,7 +3513,7 @@ def _verify_index_after_backup(
     jpb = acp_dir / JETBOX_SUMMARIES_FILENAME
     _, reports = build_plan(
         userdata_dir.parent, include_superseded=True, include_unknown=True, min_age_hours=0,
-        skip_lsof=skip_lsof, focus={acp_dir},
+        skip_lsof=skip_lsof, focus={acp_dir}, mode="index",
     )
     for rep in reports:
         if rep.owner_mismatch_error:
@@ -3079,143 +3615,238 @@ def build_plan(
     min_age_hours: float,
     skip_lsof: bool,
     focus: Optional[Set[Path]] = None,
+    mode: str = "full",
+    target_uuids: Optional[Dict[Path, Set[str]]] = None,
 ) -> Tuple[T3State, List[ProfileReport]]:
     userdata_dir = t3_home / "userdata"
-    state_db = verify_t3_contract(userdata_dir)
-    state = load_t3_state(state_db)
-    owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir)
-    state_open, state_err = (False, None) if skip_lsof else inspect_file_open(state_db)
-    t3_db_open = owner_busy or (state_open and not state_err)
-    t3_lsof_err = owner_err or state_err
+    state_db, state = _open_verified_t3_state(userdata_dir)
+    is_reverify = mode == "reverify"
+    is_index = mode == "index"
+    owner_busy, owner_err = (False, None) if is_reverify else inspect_t3_owner_lock(userdata_dir)
+    check_state_open = (not skip_lsof) and (not is_reverify)
+    need_summaries = (not skip_lsof) and (not is_reverify)
+    need_session_handles = (not skip_lsof) and (not is_index)
+    need_measure = not is_index
+    check_procs = (not skip_lsof) and (not is_reverify) and (not owner_busy)
     profiles = discover_antigravity_profiles(userdata_dir)
+    focused_profiles = [(pname, acp) for pname, acp in profiles if focus is None or acp in focus]
 
-    now = time.time()
-    min_age_secs = max(0.0, min_age_hours) * 3600.0
-    reports: List[ProfileReport] = []
-    total_disk_sessions = 0
-    # Env fallback and subagent-only hits must never satisfy the global whitelist breaker on their own.
-    t3_seeds = {u: v for u, v in state.active_uuids.items() if v[0] not in ("@note_cur_env", "@note_subagent")}
-    active_match = False
-    collect_inodes = (not skip_lsof) and platform_family() == "linux"
+    # In read-only full scans on macOS, overlap global lsof + ps with directory measurement;
+    # write-guard modes (reverify / index) always probe synchronously after disk enumeration.
+    prestarted_lsof: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None
+    prestarted_ps: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None
+    if mode == "full" and (not skip_lsof) and platform_family() == "darwin":
+        if check_state_open or focused_profiles:
+            prestarted_lsof = _darwin_start_lsof_async([])
+        if check_procs and focused_profiles:
+            prestarted_ps = _darwin_start_ps_async()
 
-    for profile_name, acp_dir in profiles:
-        disk_map = scan_disk_sessions(acp_dir)
-        total_disk_sessions += len(disk_map)
-        if not active_match:
-            active_match = not t3_seeds.keys().isdisjoint(disk_map)
+    try:
+        now = time.time()
+        min_age_secs = max(0.0, min_age_hours) * 3600.0
+        reports: List[ProfileReport] = []
+        total_disk_sessions = 0
+        # Env fallback and subagent-only hits must never satisfy the global whitelist breaker on their own.
+        t3_seeds = {u: v for u, v in state.active_uuids.items() if v[0] not in ("@note_cur_env", "@note_subagent")}
+        active_match = False
 
-        # Even an unrelated profile can block writes or supply the only live match.
-        focused = focus is None or acp_dir in focus
-        need_descendants = state.has_live_antigravity_threads and bool(disk_map) and not active_match
-        if not focused:
-            owner_err = inspect_owner_mismatch(state_db, acp_dir)
-            if owner_err:
-                reports.append(ProfileReport(profile_name, acp_dir, owner_mismatch_error=owner_err))
-            if not need_descendants:
+        focused_data: List[dict] = []
+        profile_inodes: Dict[Path, Dict[Tuple[int, int], Set[str]]] = {}
+        chosen_paths: Dict[Path, List[Path]] = {}
+
+        for profile_name, acp_dir in profiles:
+            disk_map = scan_disk_sessions(acp_dir)
+            total_disk_sessions += len(disk_map)
+            if not active_match:
+                active_match = not t3_seeds.keys().isdisjoint(disk_map)
+
+            # Even an unrelated profile can block writes or supply the only live match.
+            focused = focus is None or acp_dir in focus
+            need_descendants = state.has_live_antigravity_threads and bool(disk_map) and not active_match
+            if not focused:
+                u_owner_err = inspect_owner_mismatch(state_db, acp_dir)
+                if u_owner_err:
+                    reports.append(ProfileReport(profile_name, acp_dir, owner_mismatch_error=u_owner_err))
+                if not need_descendants:
+                    continue
+
+            summaries_exists, summaries, summaries_read_err = read_summary_index(acp_dir)
+            subagent_graph = collect_subagent_graph(acp_dir, summaries)
+            if need_descendants:
+                t3_active = expand_descendants(t3_seeds, subagent_graph, "@note_subagent")
+                active_match = not t3_active.keys().isdisjoint(disk_map)
+            if not focused:
                 continue
 
-        summaries_exists, summaries, summaries_read_err = read_summary_index(acp_dir)
-        subagent_graph = collect_subagent_graph(acp_dir, summaries)
-        if need_descendants:
-            t3_active = expand_descendants(t3_seeds, subagent_graph, "@note_subagent")
-            active_match = not t3_active.keys().isdisjoint(disk_map)
-        if not focused:
-            continue
-        active_map = expand_descendants(state.active_uuids, subagent_graph, "@note_subagent")
-        deleted_map, deleted_ts_map = expand_deleted_descendants(
-            state.deleted_uuids, state.deleted_timestamps, subagent_graph, "@note_del_subagent"
-        )
-        for u in active_map:
-            deleted_map.pop(u, None)
-            deleted_ts_map.pop(u, None)
-        superseded_map = expand_descendants(state.superseded_uuids, subagent_graph, "@note_super_subagent")
-        for u in active_map:
-            superseded_map.pop(u, None)
-        for u in deleted_map:
-            superseded_map.pop(u, None)
-
-        measured: Dict[str, Tuple[int, float]] = {}
-        session_inodes: Optional[Dict[Tuple[int, int], Set[str]]] = {} if collect_inodes else None
-        for uid, paths in disk_map.items():
-            inode_sink: Optional[Set[Tuple[int, int]]] = set() if collect_inodes else None
-            measured[uid] = measure_paths(paths, inode_sink=inode_sink)
-            if session_inodes is not None and inode_sink:
-                for key in inode_sink:
-                    session_inodes.setdefault(key, set()).add(uid)
-        open_uuids, summaries_open, lsof_err = (
-            (set(), False, None) if skip_lsof else inspect_open_handles(acp_dir, session_inodes=session_inodes)
-        )
-        summaries_open = summaries_open and not lsof_err
-        staging_leftovers, staging_err = scan_staging_leftovers(acp_dir)
-        owner_mismatch_err = inspect_owner_mismatch(state_db, acp_dir)
-
-        sessions: List[SessionRecord] = []
-        for uid, paths in disk_map.items():
-            size_bytes, latest_mtime = measured[uid]
-            agy_row = summaries.get(uid)
-            agy_title = agy_row.title if agy_row else ""
-            if uid in active_map:
-                cat, (detail, t3_title) = "ACTIVE", active_map[uid]
-            elif uid in deleted_map:
-                cat, (detail, t3_title) = "DELETED", deleted_map[uid]
-            elif uid in superseded_map:
-                cat, (detail, t3_title) = "SUPERSEDED", superseded_map[uid]
-            else:
-                cat, detail, t3_title = "UNKNOWN", "@note_unknown", ""
-
-            locked = uid in open_uuids
-            if min_age_secs <= 0:
-                too_recent = False
-            elif cat == "DELETED":
-                d_ts = deleted_ts_map.get(uid)
-                too_recent = True if d_ts is None else ((now - max(latest_mtime, d_ts)) < min_age_secs)
-            else:
-                too_recent = (now - latest_mtime) < min_age_secs
-
-            eligible = (
-                cat == "DELETED"
-                or (cat == "SUPERSEDED" and include_superseded)
-                or (cat == "UNKNOWN" and include_unknown)
+            active_map = expand_descendants(state.active_uuids, subagent_graph, "@note_subagent")
+            deleted_map, deleted_ts_map = expand_deleted_descendants(
+                state.deleted_uuids, state.deleted_timestamps, subagent_graph, "@note_del_subagent"
             )
-            unknown_blocked = cat == "UNKNOWN" and summaries_read_err is not None
-            skip_reason = (
-                "@note_locked" if (eligible and locked)
-                else ("@note_idx_read_err" if (eligible and unknown_blocked)
-                else ("@note_cooldown" if (eligible and too_recent) else None))
-            )
-            selected = eligible and skip_reason is None
+            for u in active_map:
+                deleted_map.pop(u, None)
+                deleted_ts_map.pop(u, None)
+            superseded_map = expand_descendants(state.superseded_uuids, subagent_graph, "@note_super_subagent")
+            for u in active_map:
+                superseded_map.pop(u, None)
+            for u in deleted_map:
+                superseded_map.pop(u, None)
 
-            sessions.append(SessionRecord(
-                profile_name, acp_dir, uid, cat, detail, pick_best_title(t3_title, agy_title),
-                sorted(paths), size_bytes, latest_mtime, locked, too_recent, selected, skip_reason,
-                unknown_blocked=unknown_blocked,
+            measured: Dict[str, Tuple[int, float]] = {}
+            session_inodes: Dict[Tuple[int, int], Set[str]] = {}
+            if need_measure:
+                scope_uids = target_uuids.get(acp_dir) if target_uuids is not None else None
+                for uid, paths in disk_map.items():
+                    if scope_uids is not None and uid not in scope_uids:
+                        continue
+                    inode_sink: Optional[Set[Tuple[int, int]]] = set() if need_session_handles else None
+                    measured[uid] = measure_paths(paths, inode_sink=inode_sink)
+                    if inode_sink:
+                        for key in inode_sink:
+                            session_inodes.setdefault(key, set()).add(uid)
+                    if is_reverify:
+                        chosen_paths.setdefault(acp_dir, []).extend(paths)
+
+            staging_leftovers, staging_err = (([], None) if is_reverify else scan_staging_leftovers(acp_dir))
+            owner_mismatch_err = inspect_owner_mismatch(state_db, acp_dir)
+
+            profile_inodes[acp_dir] = session_inodes
+            focused_data.append({
+                "profile_name": profile_name,
+                "acp_dir": acp_dir,
+                "disk_map": disk_map,
+                "summaries_exists": summaries_exists,
+                "summaries": summaries,
+                "summaries_read_err": summaries_read_err,
+                "active_map": active_map,
+                "deleted_map": deleted_map,
+                "deleted_ts_map": deleted_ts_map,
+                "superseded_map": superseded_map,
+                "measured": measured,
+                "staging_leftovers": staging_leftovers,
+                "staging_err": staging_err,
+                "owner_mismatch_err": owner_mismatch_err,
+            })
+
+        if skip_lsof or (not check_state_open and not focused_data):
+            state_open, state_err = False, None
+            per_profile_handles: Dict[Path, Tuple[Set[str], bool, Optional[str]]] = {
+                d["acp_dir"]: (set(), False, None) for d in focused_data
+            }
+            proc_map: Dict[Path, Tuple[bool, Optional[str]]] = {}
+        else:
+            state_open, state_err, per_profile_handles, proc_map = inspect_plan_probes(
+                state_db,
+                mode=mode,
+                check_state_open=check_state_open,
+                profile_inodes=profile_inodes,
+                chosen_paths=chosen_paths if is_reverify else None,
+                need_summaries=need_summaries,
+                need_session_handles=need_session_handles,
+                check_procs=check_procs,
+                prestarted_lsof=prestarted_lsof,
+                prestarted_ps=prestarted_ps,
+            )
+
+        t3_db_open = owner_busy or (state_open and not state_err)
+        t3_lsof_err = owner_err or state_err
+
+        for d in focused_data:
+            profile_name = d["profile_name"]
+            acp_dir = d["acp_dir"]
+            disk_map = d["disk_map"]
+            summaries_exists = d["summaries_exists"]
+            summaries = d["summaries"]
+            summaries_read_err = d["summaries_read_err"]
+            active_map = d["active_map"]
+            deleted_map = d["deleted_map"]
+            deleted_ts_map = d["deleted_ts_map"]
+            superseded_map = d["superseded_map"]
+            measured = d["measured"]
+
+            open_uuids, summaries_open_raw, lsof_err = per_profile_handles.get(acp_dir, (set(), False, None))
+            summaries_open = summaries_open_raw and not lsof_err
+            proc_res = proc_map.get(acp_dir.parent)
+            proc_checked = proc_res is not None
+            proc_in_use, proc_err = proc_res if proc_res is not None else (False, None)
+
+            sessions: List[SessionRecord] = []
+            if need_measure:
+                for uid, (size_bytes, latest_mtime) in measured.items():
+                    paths = disk_map[uid]
+                    agy_row = summaries.get(uid)
+                    agy_title = agy_row.title if agy_row else ""
+                    if uid in active_map:
+                        cat, (detail, t3_title) = "ACTIVE", active_map[uid]
+                    elif uid in deleted_map:
+                        cat, (detail, t3_title) = "DELETED", deleted_map[uid]
+                    elif uid in superseded_map:
+                        cat, (detail, t3_title) = "SUPERSEDED", superseded_map[uid]
+                    else:
+                        cat, detail, t3_title = "UNKNOWN", "@note_unknown", ""
+
+                    locked = uid in open_uuids
+                    if min_age_secs <= 0:
+                        too_recent = False
+                    elif cat == "DELETED":
+                        d_ts = deleted_ts_map.get(uid)
+                        too_recent = True if d_ts is None else ((now - max(latest_mtime, d_ts)) < min_age_secs)
+                    else:
+                        too_recent = (now - latest_mtime) < min_age_secs
+
+                    eligible = (
+                        cat == "DELETED"
+                        or (cat == "SUPERSEDED" and include_superseded)
+                        or (cat == "UNKNOWN" and include_unknown)
+                    )
+                    unknown_blocked = cat == "UNKNOWN" and summaries_read_err is not None
+                    skip_reason = (
+                        "@note_locked" if (eligible and locked)
+                        else ("@note_idx_read_err" if (eligible and unknown_blocked)
+                        else ("@note_cooldown" if (eligible and too_recent) else None))
+                    )
+                    selected = eligible and skip_reason is None
+
+                    sessions.append(SessionRecord(
+                        profile_name, acp_dir, uid, cat, detail, pick_best_title(t3_title, agy_title),
+                        sorted(paths), size_bytes, latest_mtime, locked, too_recent, selected, skip_reason,
+                        unknown_blocked=unknown_blocked,
+                    ))
+
+                order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
+                sessions.sort(key=lambda s: (order[s.category], -s.size_bytes))
+
+            orphan_summary_ids = [] if is_reverify else find_prunable_summary_ids(
+                summaries,
+                active_ids=set(active_map),
+                disk_ids=set(disk_map),
+                deleted_ids=set(deleted_map),
+                superseded_ids=set(superseded_map),
+            )
+
+            reports.append(ProfileReport(
+                profile_name, acp_dir, sessions, orphan_summary_ids, set(summaries.keys()),
+                summaries_exists, summaries_open, d["staging_leftovers"], lsof_err, t3_db_open, t3_lsof_err,
+                owner_mismatch_error=d["owner_mismatch_err"],
+                active_ids=set(active_map),
+                disk_ids=set(disk_map.keys()),
+                staging_error=d["staging_err"],
+                summaries_read_error=summaries_read_err,
+                proc_checked=proc_checked,
+                proc_in_use=proc_in_use,
+                proc_error=proc_err,
             ))
 
-        order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
-        sessions.sort(key=lambda s: (order[s.category], -s.size_bytes))
-        orphan_summary_ids = find_prunable_summary_ids(
-            summaries,
-            active_ids=set(active_map),
-            disk_ids=set(disk_map),
-            deleted_ids=set(deleted_map),
-            superseded_ids=set(superseded_map),
-        )
-
-        reports.append(ProfileReport(
-            profile_name, acp_dir, sessions, orphan_summary_ids, set(summaries.keys()),
-            summaries_exists, summaries_open, staging_leftovers, lsof_err, t3_db_open, t3_lsof_err,
-            owner_mismatch_error=owner_mismatch_err,
-            active_ids=set(active_map),
-            staging_error=staging_err,
-            summaries_read_error=summaries_read_err,
-        ))
-
-    if state.has_live_antigravity_threads and total_disk_sessions > 0 and not active_match:
-        raise ContractError(
-            f"Safety circuit breaker triggered: T3 reports live Antigravity threads and "
-            f"{total_disk_sessions} session(s) exist on disk, but 0 matched the active whitelist."
-        )
-    return state, reports
+        if state.has_live_antigravity_threads and total_disk_sessions > 0 and not active_match:
+            raise ContractError(
+                f"Safety circuit breaker triggered: T3 reports live Antigravity threads and "
+                f"{total_disk_sessions} session(s) exist on disk, but 0 matched the active whitelist."
+            )
+        return state, reports
+    finally:
+        if prestarted_lsof is not None and prestarted_lsof[0] is not None:
+            prestarted_lsof[0].close()
+        if prestarted_ps is not None and prestarted_ps[0] is not None:
+            prestarted_ps[0].close()
 
 
 def reverify_before_execute(
@@ -3223,9 +3854,12 @@ def reverify_before_execute(
 ) -> Tuple[List[SessionRecord], List[Tuple[SessionRecord, str]]]:
     if not chosen:
         return [], []
+    chosen_by_acp: Dict[Path, Set[str]] = {}
+    for s in chosen:
+        chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
     _, fresh_reports = build_plan(
         t3_home, include_superseded=True, include_unknown=True, min_age_hours=min_age_hours,
-        skip_lsof=skip_lsof, focus={s.acp_dir for s in chosen},
+        skip_lsof=skip_lsof, focus=set(chosen_by_acp), mode="reverify", target_uuids=chosen_by_acp,
     )
     for rep in fresh_reports:
         if rep.owner_mismatch_error:
@@ -3985,23 +4619,37 @@ class MenuSnapshot:
         return self.del_old + self.del_recent + self.superseded
 
 
-def _index_usage(rep: ProfileReport) -> Tuple[bool, Optional[str]]:
-    proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
+def _index_usage(
+    rep: ProfileReport, *, proc_override: Optional[Tuple[bool, Optional[str]]] = None
+) -> Tuple[bool, Optional[str]]:
+    if rep.t3_db_open or rep.summaries_open:
+        return True, rep.t3_lsof_error or rep.lsof_error
+    if proc_override is not None:
+        proc_open, proc_err = proc_override
+    elif rep.proc_checked:
+        proc_open, proc_err = rep.proc_in_use, rep.proc_error
+    else:
+        proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
     return (
-        rep.t3_db_open or rep.summaries_open or (proc_open and not proc_err),
+        proc_open and not proc_err,
         rep.t3_lsof_error or rep.lsof_error or proc_err,
     )
 
 
 def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     all_s = [s for rep in reports for s in rep.sessions]
+    unchecked_pdirs = [
+        rep.acp_dir.parent for rep in reports
+        if not (rep.t3_db_open or rep.summaries_open or rep.proc_checked)
+    ]
+    batched_procs = inspect_profiles_in_use_by_process(unchecked_pdirs) if unchecked_pdirs else {}
     in_use = False
     unverified_reason: Optional[str] = None
     owner_mismatch_error: Optional[str] = None
     for rep in reports:
         if owner_mismatch_error is None and rep.owner_mismatch_error:
             owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
-        busy, raw_reason = _index_usage(rep)
+        busy, raw_reason = _index_usage(rep, proc_override=batched_procs.get(rep.acp_dir.parent))
         in_use = in_use or busy
         if unverified_reason is None and raw_reason:
             unverified_reason = sanitize_display_text(raw_reason) or "process/open-file check failed"
@@ -4176,6 +4824,32 @@ def _summarize_cleanup_notice(outcome: CleanupOutcome, tr: Translator) -> Tuple[
     return ("info", tr("no_work"))
 
 
+def _flush_tty_input() -> None:
+    """Discard keypresses buffered during blocking cleanup/refresh so impatience cannot confirm a follow-up action."""
+    try:
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (OSError, ValueError, termios.error):
+        pass
+
+
+def tui_paint_progress(stage_msg: str, *, st: Style, tr: Translator) -> None:
+    """Best-effort stage card painted at cleanup/refresh boundaries; never raises on broken TTY."""
+    try:
+        width = term_width()
+        inner_w = width - 6
+        body_w = inner_w - 4
+        h_left = st.accent("◆ ") + st.hi(tr("v_working_title"))
+        h_right = st.subtle(tr("mode_trash_short"))
+        buf = ["", box_top(st, inner_w), box_split_row(st, h_left, h_right, inner_w), box_row(st, "", inner_w)]
+        for i, wl in enumerate(wrap_display_lines(stage_msg, max(12, body_w - 2))):
+            pfx = f"{st.accent('•')} " if i == 0 else "  "
+            buf.append(box_row(st, pfx + st.soft(wl), inner_w))
+        buf.extend([box_row(st, "", inner_w), box_bottom(st, inner_w), ""])
+        paint_screen(buf)
+    except OSError:
+        pass
+
+
 def run_interactive_menu(
     t3_home: Path, reports: List[ProfileReport], args: argparse.Namespace, st: Style, tr: Translator
 ) -> int:
@@ -4243,6 +4917,9 @@ def run_interactive_menu(
         for line in session_stderr:
             print(line, file=sys.stderr)
 
+    def paint_stage(msg: str) -> None:
+        tui_paint_progress(msg, st=st, tr=tr)
+
     def reload_plan() -> None:
         nonlocal reports, snap
         _, reports = build_plan(
@@ -4258,6 +4935,7 @@ def run_interactive_menu(
         outcome = _run_cleanup(
             t3_home, chosen, prune_summaries=do_prune, prune_only_cleaned=only_cleaned,
             skip_lsof=args.skip_lsof, min_age_hours=args.min_age, st=st, tr=tr,
+            on_progress=paint_stage,
         )
         executed_any = True
         session_stdout.extend(outcome.stdout_lines)
@@ -4266,6 +4944,7 @@ def run_interactive_menu(
         if outcome.exit_code in (2, 130):
             return None, outcome.exit_code
         status_notice = _summarize_cleanup_notice(outcome, tr)
+        paint_stage(tr("stage_refresh"))
         try:
             reload_plan()
             refreshed = build_menu_items()
@@ -4279,6 +4958,8 @@ def run_interactive_menu(
             return None, 2
         except Exception as exc:
             status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
+        finally:
+            _flush_tty_input()
         show_res = outcome if (outcome.has_warnings or outcome.has_errors or outcome.exit_code != 0) else None
         return show_res, None
 
@@ -4347,6 +5028,7 @@ def run_interactive_menu(
                 tr.toggle_and_save()
                 continue
             if k == "r":
+                paint_stage(tr("stage_refresh"))
                 try:
                     reload_plan()
                     status_notice = ("info", tr("notice_refreshed"))
@@ -4360,6 +5042,8 @@ def run_interactive_menu(
                     break
                 except Exception as exc:
                     status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
+                finally:
+                    _flush_tty_input()
                 continue
             if k in ("up", "k"):
                 cursor = (cursor - 1) % len(menu_items)
@@ -4517,7 +5201,8 @@ def _index_candidates(rep: ProfileReport, cleaned: Set[str], only_cleaned: bool)
     ids = cleaned & rep.summary_ids
     if not only_cleaned:
         ids.update(rep.orphan_summary_ids)
-    return ids - rep.active_ids - {s.uuid for s in rep.sessions}
+    disk_ids = rep.disk_ids if (rep.disk_ids or not rep.sessions) else {s.uuid for s in rep.sessions}
+    return ids - rep.active_ids - disk_ids
 
 
 def _index_jobs(
@@ -4527,7 +5212,7 @@ def _index_jobs(
     def scan(focus: Optional[Set[Path]] = None) -> Dict[Path, ProfileReport]:
         _, reports = build_plan(
             t3_home, include_superseded=True, include_unknown=True,
-            min_age_hours=min_age_hours, skip_lsof=skip_lsof, focus=focus,
+            min_age_hours=min_age_hours, skip_lsof=skip_lsof, focus=focus, mode="index",
         )
         for rep in reports:
             if rep.owner_mismatch_error:
@@ -4579,8 +5264,16 @@ def _run_cleanup(
     t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
     min_age_hours: float = 24.0, prune_only_cleaned: bool = False,
+    on_progress: Optional[Callable[[str], None]] = None,
 ) -> CleanupOutcome:
     out = CleanupOutcome()
+
+    def notify(stage_key: str) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(tr(stage_key))
+            except Exception:
+                pass
 
     def add_ok(plain: str, styled: Optional[str] = None) -> None:
         out.stdout_lines.append(f"  {st.green('✓')} {styled if styled is not None else plain}")
@@ -4600,6 +5293,8 @@ def _run_cleanup(
         out.exit_code = code
         out.has_errors = True
 
+    if chosen:
+        notify("stage_trash")
     try:
         approved, blocked = reverify_before_execute(
             t3_home, tr, chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours
@@ -4707,6 +5402,7 @@ def _run_cleanup(
         if any_file_error:
             add_warn(tr("skip_idx_after_err"))
         else:
+            notify("stage_index_prune")
             try:
                 for rep, safe_ids, multi_profile in _index_jobs(
                     t3_home, cleaned_uuids_by_acp, tr, only_cleaned=prune_only_cleaned,

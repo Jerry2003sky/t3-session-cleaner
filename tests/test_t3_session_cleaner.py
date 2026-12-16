@@ -1642,10 +1642,12 @@ class TestT3SessionCleaner(unittest.TestCase):
         acps7, _ = make_fixture(t_r07, del_sizes=(), orphan_ids=orphans)
         _, reps7 = mod.build_plan(t_r07, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
         out7, err7 = io.StringIO(), io.StringIO()
-        with mock.patch.object(mod, "inspect_file_open", return_value=(False, "simulated statev2 lsof error")):
-            with mock.patch.object(mod, "inspect_open_handles", return_value=(set(), False, None)):
-                with redirect_stdout(out7), redirect_stderr(err7):
-                    mod.execute_cleanup(t_r07, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=mod.Translator("en"))
+        def _fake_state_err_probes(_db, *, profile_inodes, **_kw):
+            return False, "simulated statev2 lsof error", {acp: (set(), False, None) for acp in profile_inodes}, {}
+
+        with mock.patch.object(mod, "inspect_plan_probes", side_effect=_fake_state_err_probes):
+            with redirect_stdout(out7), redirect_stderr(err7):
+                mod.execute_cleanup(t_r07, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=mod.Translator("en"))
         c7 = sqlite3.connect(acps7[0] / "conversation_summaries.db")
         self.assertEqual(c7.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
         c7.close()
@@ -3128,7 +3130,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         # (1) --lang zh must localize open-file check warnings, --apply refusal, and reverify reason.
         t = self.root / "t_i18n_check"
         make_fixture(t, del_sizes=(512,))
-        with mock.patch.object(mod, "inspect_open_handles", return_value=(set(), True, "simulated err")):
+        def _fake_sim_err_probes(_db, *, profile_inodes, **_kw):
+            return False, None, {acp: (set(), True, "simulated err") for acp in profile_inodes}, {}
+
+        with mock.patch.object(mod, "inspect_plan_probes", side_effect=_fake_sim_err_probes):
             out_buf, err_buf = io.StringIO(), io.StringIO()
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
                 rc = mod.main(["--t3-home", str(t), "--apply", "-y", "--lang", "zh", "--no-color"])
@@ -3267,18 +3272,18 @@ class TestT3SessionCleaner(unittest.TestCase):
             sdb_m_hash = hashlib.sha256(sdb_m.read_bytes()).hexdigest()
             jpb_m_hash = hashlib.sha256(jpb_m.read_bytes()).hexdigest()
 
-            def fake_lsof_fail_after_backup(_path: Path):
+            def fake_lsof_fail_after_backup(_db, *, profile_inodes, check_procs=False, **_kw):
                 # Succeed during preview and re-scan; fail once the backup bundle has landed in Trash.
+                per_p = {acp: (set(), False, None) for acp in profile_inodes}
+                procs = {acp.parent: (False, None) for acp in profile_inodes} if check_procs else {}
                 if any(mac_trash.iterdir()):
-                    return True, "lsof exited with code 2"
-                return False, None
+                    return True, "lsof exited with code 2", per_p, procs
+                return False, None, per_p, procs
 
             with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
                 os.environ, {"T3_CLEAN_TRASH_BIN": str(mac_stub)}, clear=False
             ), mock.patch.object(
-                mod, "inspect_file_open", side_effect=fake_lsof_fail_after_backup
-            ), mock.patch.object(
-                mod, "inspect_open_handles", return_value=(set(), False, None)
+                mod, "inspect_plan_probes", side_effect=fake_lsof_fail_after_backup
             ), mock.patch.object(
                 mod, "is_profile_in_use_by_process", return_value=(False, None)
             ):
@@ -3299,11 +3304,12 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(len(list(mac_trash.iterdir())), 1)
 
             # Contrast: statev2.sqlite actually open after backup reports started/open.
+            def fake_state_open_probes(_db, *, profile_inodes, **_kw):
+                return True, None, {acp: (set(), True, "lsof unavailable") for acp in profile_inodes}, {}
+
             with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
                 os.environ, {"T3_CLEAN_TRASH_BIN": str(mac_stub)}, clear=False
-            ), mock.patch.object(mod, "inspect_file_open", return_value=(True, None)), mock.patch.object(
-                mod, "inspect_open_handles", return_value=(set(), True, "lsof unavailable")
-            ):
+            ), mock.patch.object(mod, "inspect_plan_probes", side_effect=fake_state_open_probes):
                 with self.assertRaises(mod.SummariesPruneError) as ctx_open:
                     mod.prune_summaries_db(acp_m, [u_orphan], skip_lsof=False, tr=mod.Translator(lang))
             self.assertIn(exp_open_sub, ctx_open.exception.reason)
@@ -3326,12 +3332,15 @@ class TestT3SessionCleaner(unittest.TestCase):
             stub_ps.write_text(script_body, encoding="utf-8")
             stub_ps.chmod(0o755)
 
+            def fake_clean_lsof_only(_db, *, profile_inodes, check_procs=False, **_kw):
+                per_p = {acp: (set(), False, None) for acp in profile_inodes}
+                procs = mod.inspect_profiles_in_use_by_process([acp.parent for acp in profile_inodes]) if check_procs else {}
+                return False, None, per_p, procs
+
             with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
                 os.environ, {"PATH": f"{ps_bin_dir}:{os.environ['PATH']}"}, clear=False
             ), mock.patch.object(
-                mod, "inspect_file_open", return_value=(False, None)
-            ), mock.patch.object(
-                mod, "inspect_open_handles", return_value=(set(), False, None)
+                mod, "inspect_plan_probes", side_effect=fake_clean_lsof_only
             ):
                 in_use_ps, err_ps = mod.is_profile_in_use_by_process(acps_ps[0].parent)
                 self.assertTrue(in_use_ps)
@@ -5897,14 +5906,25 @@ class TestT3SessionCleaner(unittest.TestCase):
         _, reports = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
         chosen = [s for s in reports[0].sessions if s.selected]
         tr = mod.Translator("en")
-        with mock.patch.object(mod, "inspect_open_handles", return_value=(set(), False, None)) as handles:
+        seen_probes = []
+
+        def fake_probes(_db, *, mode, profile_inodes, check_procs=False, **_kw):
+            seen_probes.append((mode, list(profile_inodes.keys())))
+            per_p = {acp: (set(), False, None) for acp in profile_inodes}
+            procs = {acp.parent: (False, None) for acp in profile_inodes} if check_procs else {}
+            return False, None, per_p, procs
+
+        with mock.patch.object(mod, "inspect_plan_probes", side_effect=fake_probes):
             approved, _ = mod.reverify_before_execute(t, tr, chosen, skip_lsof=False)
             self.assertEqual(approved, chosen)
-            self.assertEqual([call.args[0] for call in handles.call_args_list], [first])
-            handles.reset_mock()
+            self.assertEqual(seen_probes, [("reverify", [first])])
+            seen_probes.clear()
             out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=tr)
             self.assertEqual(out.pruned_rows, 2, out.stderr_lines)
-            self.assertEqual([call.args[0] for call in handles.call_args_list], [first, second, first, second, second])
+            self.assertEqual(
+                seen_probes,
+                [("index", [first, second]), ("index", [first]), ("index", [second]), ("index", [second])],
+            )
 
         # Only the other profile has a live descendant. Losing it must trip the global breaker.
         for acp in acps:
@@ -6682,6 +6702,328 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         self.assertTrue(mutated["done"])
         self.assertNotIn(u_late, state.active_uuids)
+
+    def test_scoped_build_plan_disk_ids_and_measure_skip(self):
+        t = self.root / "t_scoped_plan"
+        u_orphan = "33333333-3333-3333-3333-000000000077"
+        acps, del_ids = make_fixture(t, del_sizes=(512, 1024), orphan_ids=(u_orphan,))
+        acp = acps[0]
+        _, full_reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen = [s for s in full_reps[0].sessions if s.uuid == del_ids[0]]
+
+        # (1) reverify mode measures only chosen sessions (skips active + unselected deleted sessions).
+        measured_paths = []
+        real_measure = mod.measure_paths
+
+        def spy_measure(paths, inode_sink=None):
+            measured_paths.append([p.name for p in paths])
+            return real_measure(paths, inode_sink=inode_sink)
+
+        with mock.patch.object(mod, "measure_paths", side_effect=spy_measure):
+            approved, blocked = mod.reverify_before_execute(t, mod.Translator("en"), chosen, skip_lsof=True)
+        self.assertEqual(len(approved), 1)
+        self.assertEqual(blocked, [])
+        self.assertEqual(len(measured_paths), 1)
+        self.assertTrue(all(del_ids[0] in name for name in measured_paths[0]))
+
+        # (2) index mode skips measure_paths completely yet preserves disk_ids so a session reappearing during backup blocks prune.
+        measured_paths.clear()
+        orig_backup = mod.backup_summaries_to_trash
+
+        def reappear_during_backup(acp_dir, **kw):
+            bname = orig_backup(acp_dir, **kw)
+            (acp_dir / "conversations" / f"{u_orphan}.db").write_bytes(b"back")
+            return bname
+
+        with mock.patch.object(mod, "measure_paths", side_effect=spy_measure), mock.patch.object(
+            mod, "backup_summaries_to_trash", side_effect=reappear_during_backup
+        ):
+            out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        self.assertEqual(measured_paths, [])
+        self.assertEqual(out.pruned_rows, 0)
+        self.assertTrue(out.has_errors)
+        conn = sqlite3.connect(acp / "conversation_summaries.db")
+        try:
+            ids = {r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+        finally:
+            conn.close()
+        self.assertIn(u_orphan, ids)
+
+    def test_darwin_lsof_batch_partial_rc1_stderr_casing_nonascii_and_mmap(self):
+        # (1) Multi-target lsof returning rc=1 with empty stderr AND matching stdout must still report open handles.
+        t = self.root / "t_lsof_batch"
+        acps, del_ids = make_fixture(t, del_sizes=(512,))
+        acp = acps[0]
+        state_db = t / "userdata" / "statev2.sqlite"
+        st_db = os.stat(state_db)
+        sdb = acp / "conversation_summaries.db"
+        st_sdb = os.stat(sdb)
+        canon_acp = mod._canonical_fs_path(acp)
+        fake_out = (
+            f"p{os.getpid() + 7}\n"
+            f"f3\nD{hex(st_db.st_dev)}\ni{st_db.st_ino}\nn{mod._canonical_fs_path(state_db)}\n"
+            f"f4\nD{hex(st_sdb.st_dev)}\ni{st_sdb.st_ino}\nn{canon_acp}/conversation_summaries.db\n"
+            f"f5\nD0x1\ni999999\nn{canon_acp}/conversations/{del_ids[0]}.db\n"
+        )
+
+        class _FakeProc:
+            def __init__(self, rc, out, err):
+                self._res = (rc, out, err, None)
+
+            def wait(self):
+                return self._res
+
+            def close(self):
+                pass
+
+        specs = {acp: (canon_acp.rstrip("/") + "/", mod._collect_acp_summary_inodes(acp), {})}
+        s_open, s_err, per_p = mod._darwin_finish_lsof_batch(
+            _FakeProc(1, fake_out, ""),
+            None,
+            is_global=False,
+            state_canon=mod._canonical_fs_path(state_db),
+            state_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
+            check_state_open=True,
+            profile_specs=specs,
+            need_summaries=True,
+            need_session_handles=True,
+        )
+        self.assertEqual((s_open, s_err), (True, None))
+        self.assertEqual(per_p[acp], ({del_ids[0]}, True, None))
+
+        # (2) Non-empty stderr (e.g. unreadable dir warning when -w is NOT passed) must fail closed on both state & profile.
+        s_open2, s_err2, per_p2 = mod._darwin_finish_lsof_batch(
+            _FakeProc(1, "", "lsof: WARNING: can't opendir: Permission denied\n"),
+            None,
+            is_global=False,
+            state_canon=mod._canonical_fs_path(state_db),
+            state_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
+            check_state_open=True,
+            profile_specs=specs,
+            need_summaries=True,
+            need_session_handles=True,
+        )
+        self.assertTrue(s_open2)
+        self.assertIn("Permission denied", s_err2 or "")
+        self.assertIn("Permission denied", per_p2[acp][2] or "")
+
+        # (3) Global lsof exiting non-zero fails closed even with empty stderr.
+        s_open3, s_err3, per_p3 = mod._darwin_finish_lsof_batch(
+            _FakeProc(1, "", ""),
+            None,
+            is_global=True,
+            state_canon=mod._canonical_fs_path(state_db),
+            state_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
+            check_state_open=True,
+            profile_specs=specs,
+            need_summaries=True,
+            need_session_handles=True,
+        )
+        self.assertTrue(s_open3)
+        self.assertIn("exited with code 1", s_err3 or "")
+        self.assertIn("exited with code 1", per_p3[acp][2] or "")
+
+        if sys.platform != "darwin":
+            return
+
+        # (4) Real macOS: non-ASCII path under LC_ALL=C, case-mismatched path on APFS, and mmap-after-close-fd detection.
+        non_ascii_root = self.root / "测试_café_root"
+        acps_na, del_na = make_fixture(non_ascii_root, del_sizes=(4096,))
+        acp_na = acps_na[0]
+        target_db = acp_na / "conversations" / f"{del_na[0]}.db"
+        mmap_code = (
+            "import mmap, os, sys, time; "
+            "fd = os.open(sys.argv[1], os.O_RDONLY); "
+            "mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ); "
+            "os.close(fd); "
+            "print('READY', flush=True); "
+            "time.sleep(15)"
+        )
+        holder = subprocess.Popen([sys.executable, "-c", mmap_code, str(target_db)], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "READY")
+            with mock.patch.dict(os.environ, {"LC_ALL": "C"}, clear=False):
+                _, reps_na = mod.build_plan(
+                    non_ascii_root, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False
+                )
+            by_id = {s.uuid: s for s in reps_na[0].sessions}
+            self.assertTrue(by_id[del_na[0]].locked)
+
+            # Verify case-mismatched path still matches via F_GETPATH on case-insensitive APFS.
+            upper_root = self.root / "测试_CAFÉ_ROOT"
+            if upper_root.exists():
+                self.assertEqual(mod._canonical_fs_path(upper_root), mod._canonical_fs_path(non_ascii_root))
+        finally:
+            holder.terminate()
+            holder.wait()
+            if holder.stdout is not None:
+                holder.stdout.close()
+
+    def test_sql_pushdown_collate_binary_and_null_status_preservation(self):
+        t = self.root / "t_sql_nocase"
+        make_fixture(t, del_sizes=())
+        db = t / "userdata" / "statev2.sqlite"
+        u_upper = "aaaa1111-1111-1111-1111-000000000001"
+        u_null = "aaaa1111-1111-1111-1111-000000000002"
+        u_lower = "aaaa1111-1111-1111-1111-000000000003"
+        u_res_native = "aaaa1111-1111-1111-1111-000000000004"
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("DROP TABLE orchestration_v2_projection_context_handoffs")
+            conn.execute(
+                "CREATE TABLE orchestration_v2_projection_context_handoffs "
+                "(thread_id TEXT, status TEXT COLLATE NOCASE, payload_json TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_context_handoffs VALUES (?,?,?)",
+                ("t-act", "READY", json.dumps({"nativeId": u_upper})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_context_handoffs VALUES (?,?,?)",
+                ("t-act", None, json.dumps({"nativeId": u_null})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_context_handoffs VALUES (?,?,?)",
+                ("t-act", "ready", json.dumps({"nativeId": u_lower})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_context_transfers VALUES (?,?,?,?)",
+                ("t-act", "t-act", "resolved_native", json.dumps({"nativeId": u_res_native})),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        state = mod.load_t3_state(db)
+        self.assertIn(u_upper, state.active_uuids)
+        self.assertIn(u_null, state.active_uuids)
+        self.assertIn(u_res_native, state.active_uuids)
+        self.assertNotIn(u_lower, state.active_uuids)
+
+    def test_linux_single_pass_plan_probes_and_ps_short_circuit(self):
+        # (1) _index_usage short-circuits ps when t3_db_open or summaries_open is True while preserving lsof error.
+        t = self.root / "t_linux_batch"
+        acps, del_ids = make_fixture(t, del_sizes=(512,), multi_profile=True)
+        rep_busy = mod.ProfileReport("p0", acps[0], t3_db_open=True, lsof_error="kept lsof err")
+        with mock.patch.object(mod, "is_profile_in_use_by_process", side_effect=AssertionError("ps must short-circuit")):
+            self.assertEqual(mod._index_usage(rep_busy), (True, "kept lsof err"))
+
+        # (2) Linux single-pass /proc scan detects statev2, multi-profile summaries/sessions/cmdline, and skips sessions in index mode.
+        fake_proc = self.root / "fake_proc_batch"
+        (fake_proc / str(os.getpid()) / "fd").mkdir(parents=True)
+        pid_dir = fake_proc / "424242"
+        (pid_dir / "fd").mkdir(parents=True)
+        state_db = t / "userdata" / "statev2.sqlite"
+        os.symlink(str(state_db.resolve()), pid_dir / "fd" / "3")
+        os.symlink(str((acps[0] / "conversation_summaries.db").resolve()), pid_dir / "fd" / "4")
+        os.symlink(str((acps[1] / "conversations" / f"{del_ids[0]}.db").resolve()), pid_dir / "fd" / "5")
+        (pid_dir / "cmdline").write_bytes(f"agy\x00--profile={acps[1].parent}\x00".encode("utf-8"))
+
+        s_open, s_err, per_p, procs = mod._linux_inspect_plan_probes(
+            state_db,
+            check_state_open=True,
+            profile_inodes={acps[0]: {}, acps[1]: {}},
+            need_summaries=True,
+            need_session_handles=False,
+            check_procs=True,
+            proc_root=fake_proc,
+        )
+        self.assertEqual((s_open, s_err), (True, None))
+        self.assertEqual(per_p[acps[0]], (set(), True, None))
+        self.assertEqual(per_p[acps[1]], (set(), False, None))
+        self.assertEqual(procs[acps[0].parent], (False, None))
+        self.assertEqual(procs[acps[1].parent], (True, None))
+
+        _, _, per_p_full, _ = mod._linux_inspect_plan_probes(
+            state_db,
+            check_state_open=True,
+            profile_inodes={acps[0]: {}, acps[1]: {}},
+            need_summaries=True,
+            need_session_handles=True,
+            check_procs=False,
+            proc_root=fake_proc,
+        )
+        self.assertEqual(per_p_full[acps[1]][0], {del_ids[0]})
+
+    def test_tui_progress_card_and_buffered_input_flush(self):
+        # Verify progress stage cards appear and buffered keypresses during cleanup do not confirm a follow-up action.
+        t = self.root / "t_tui_progress_flush"
+        acps, del_ids = make_fixture(t, del_sizes=(4096,), del_age_hours=72.0)
+        acp = acps[0]
+        # Add a second deleted session inside cooldown so Deep clean stays actionable after Standard clean finishes.
+        u_cd = "22222222-2222-2222-2222-000000000088"
+        c_t3 = sqlite3.connect(t / "userdata" / "statev2.sqlite")
+        c_t3.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-cd2", "Second", "antigravity", "antigravity", None, iso_utc_ago(1.0)),
+        )
+        c_t3.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-cd2", "antigravity", f"native-thread:{u_cd}", json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": u_cd}})),
+        )
+        c_t3.commit()
+        c_t3.close()
+        second_db = acp / "conversations" / f"{u_cd}.db"
+        second_db.write_bytes(b"D" * 2048)
+
+        started = self.root / "trash_slow.started"
+        slow_trash = self.root / "slow_trash_flush"
+        slow_trash.write_text(
+            f"#!/bin/sh\n"
+            f"if [ \"$1\" = \"--stopOnError\" ]; then shift; fi\n"
+            f"case \"$1\" in *summaries-backup*) ;; *)\n"
+            f"  : > {str(started)!r}\n"
+            f"  sleep 0.35\n"
+            f"  ;; esac\n"
+            f"exec {str(self.trash_stub)!r} \"$@\"\n",
+            encoding="utf-8",
+        )
+        slow_trash.chmod(0o755)
+        env = {**self.env, "T3_CLEAN_TRASH_BIN": str(slow_trash)}
+
+        captured_mid = bytearray()
+
+        def confirm_and_spam_keys(_proc, master):
+            os.write(master, b"y")
+            deadline = time.time() + 4.0
+            spammed = False
+            while time.time() < deadline:
+                if not spammed and started.exists():
+                    # Impatient keypresses arriving mid-cleanup must be flushed before returning to home menu.
+                    os.write(master, b"\ry")
+                    spammed = True
+                if select.select([master], [], [], 0.03)[0]:
+                    chunk = os.read(master, 65536)
+                    if not chunk:
+                        break
+                    captured_mid.extend(chunk)
+                    if "已移入废纸篓 1 个会话" in strip_ansi(captured_mid.decode("utf-8", errors="replace")):
+                        break
+
+        rc, caps = run_pty(
+            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
+            env,
+            cols=92,
+            rows=26,
+            steps=[
+                (b"\r", "确认清理"),
+                confirm_and_spam_keys,
+                (b"r", "已重新扫描磁盘与运行状态"),
+                b"q",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        mid_all = strip_ansi(captured_mid.decode("utf-8", errors="replace") + caps[2])
+        self.assertIn("已移入废纸篓 1 个会话", mid_all)
+        self.assertIn("正在处理", mid_all)
+        self.assertIn("正在复检并移入废纸篓", mid_all)
+        self.assertIn("正在备份并同步索引", mid_all)
+        self.assertIn("正在刷新状态", mid_all)
+        ref_all = strip_ansi(caps[3])
+        self.assertIn("正在刷新状态", ref_all)
+        # Buffered "\ry" must NOT have triggered Deep clean on the second session!
+        self.assertTrue(second_db.exists())
+        self.assertFalse((acp / "conversations" / f"{del_ids[0]}.db").exists())
 
 
 if __name__ == "__main__":
