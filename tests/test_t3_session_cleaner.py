@@ -4632,7 +4632,12 @@ class TestT3SessionCleaner(unittest.TestCase):
             os.write(master, b"y")
             deadline = time.time() + 5.0
             while not second_started.exists() and time.time() < deadline:
-                time.sleep(0.02)
+                if select.select([master], [], [], 0.02)[0]:
+                    try:
+                        if not os.read(master, 65536):
+                            break
+                    except OSError:
+                        break
             self.assertTrue(second_started.exists(), "2nd TUI trash call never started")
             os.killpg(proc.pid, signal.SIGINT)
             final_out = pty_drain(timeout=3.0)
@@ -7024,6 +7029,88 @@ class TestT3SessionCleaner(unittest.TestCase):
         # Buffered "\ry" must NOT have triggered Deep clean on the second session!
         self.assertTrue(second_db.exists())
         self.assertFalse((acp / "conversations" / f"{del_ids[0]}.db").exists())
+
+    def test_async_subprocess_pipe_own_pid_exclusion_progress_sigint_and_u2028(self):
+        # (1) A1: _AsyncSubprocess drains large (>1 MB) stdout via PIPE without using TMPDIR.
+        big_code = "import sys; sys.stdout.write('x' * 1200000); sys.stdout.flush()"
+        with mock.patch.dict(os.environ, {"TMPDIR": "/nonexistent_tmpdir_should_not_be_used"}, clear=False):
+            proc = mod._AsyncSubprocess([sys.executable, "-c", big_code])
+            rc, out, err, run_err = proc.wait()
+        self.assertEqual((rc, err, run_err), (0, "", None))
+        self.assertEqual(len(out), 1200000)
+
+        # (2) A2 & A5: _darwin_parse_lsof_batch ignores own-PID session handles (e.g. overlapped scandir fd)
+        #     and splits on '\n' only so U+2028 in paths does not break matching.
+        t = self.root / "t_a2_a5"
+        acps, del_ids = make_fixture(t, del_sizes=(512,))
+        acp = acps[0]
+        canon_acp = mod._canonical_fs_path(acp)
+        specs = {acp: (canon_acp.rstrip("/") + "/", mod._collect_acp_summary_inodes(acp), {})}
+        own_and_u2028_out = (
+            f"p{os.getpid()}\n"
+            f"f9\nn{canon_acp}/brain/{del_ids[0]}\n"
+            f"p{os.getpid() + 5}\n"
+            f"f10\nn{canon_acp}/conversations/{del_ids[0]}.db\u2028extra\n"
+        )
+        _, parsed_own_only = mod._darwin_parse_lsof_batch(
+            f"p{os.getpid()}\nf9\nn{canon_acp}/brain/{del_ids[0]}\n",
+            state_canon=None,
+            state_ident=None,
+            check_state_open=False,
+            profile_specs=specs,
+            need_summaries=False,
+            need_session_handles=True,
+        )
+        self.assertEqual(parsed_own_only[acp][0], set())
+
+        _, parsed_u2028 = mod._darwin_parse_lsof_batch(
+            own_and_u2028_out,
+            state_canon=None,
+            state_ident=None,
+            check_state_open=False,
+            profile_specs=specs,
+            need_summaries=False,
+            need_session_handles=True,
+        )
+        self.assertEqual(parsed_u2028[acp][0], {del_ids[0]})
+
+        ps_u2028 = f"{os.getpid() + 5} agy \u2028 --profile={acp.parent.resolve()}\n"
+        self.assertEqual(mod._darwin_parse_ps_output(ps_u2028, [acp.parent])[acp.parent], (True, None))
+
+        # (3) A2 real macOS overlapped build_plan on a large brain/ tree must never self-lock own scandir fd.
+        if sys.platform == "darwin":
+            t_big = self.root / "t_big_brain_no_self_lock"
+            acps_big, del_big = make_fixture(t_big, del_sizes=(512,) * 15, del_age_hours=72.0)
+            acp_big = acps_big[0]
+            for uid in del_big:
+                bdir = acp_big / "brain" / uid
+                bdir.mkdir(parents=True, exist_ok=True)
+                for idx in range(40):
+                    (bdir / f"f{idx}.txt").write_bytes(b"a")
+            for _ in range(5):
+                _, reps_big = mod.build_plan(
+                    t_big, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False
+                )
+                self.assertEqual([s.uuid for s in reps_big[0].sessions if s.locked], [])
+
+        # (4) A3: KeyboardInterrupt raised inside on_progress at stage_index_prune is caught and keeps trashed outcome.
+        t_int = self.root / "t_a3_progress_int"
+        make_fixture(t_int, del_sizes=(512,), del_age_hours=72.0)
+        _, reps_int = mod.build_plan(t_int, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_int = [s for s in reps_int[0].sessions if s.selected]
+        tr_en = mod.Translator("en")
+
+        def interrupt_on_index(msg: str) -> None:
+            if msg == tr_en("stage_index_prune"):
+                raise KeyboardInterrupt()
+
+        out_int = mod._run_cleanup(
+            t_int, chosen_int, prune_summaries=True, prune_only_cleaned=True,
+            skip_lsof=True, st=mod.Style(False), tr=tr_en, on_progress=interrupt_on_index,
+        )
+        self.assertEqual(out_int.exit_code, 130)
+        self.assertEqual(out_int.cleaned_count, 1)
+        self.assertTrue(any("t3-session-cleaner-" in line for line in out_int.stdout_lines))
 
 
 if __name__ == "__main__":

@@ -46,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import tty
 import unicodedata
@@ -1746,30 +1747,44 @@ def _stat_ident(path: Path, *, follow_symlinks: bool = True) -> Optional[Tuple[i
 
 
 class _AsyncSubprocess:
-    """Run a read-only probe into TemporaryFiles so large stdout never blocks on pipe buffers."""
+    """Run a read-only probe via PIPE drained by a daemon thread (immune to full TMPDIR)."""
 
     def __init__(self, cmd: List[str], *, env: Optional[Dict[str, str]] = None) -> None:
         self.cmd = cmd
-        self.out_f = tempfile.TemporaryFile()
-        self.err_f = tempfile.TemporaryFile()
         self.proc: Optional[subprocess.Popen] = None
         self.start_error: Optional[str] = None
+        self._thread: Optional[threading.Thread] = None
+        self._result: Tuple[int, str, str, Optional[str]] = (-1, "", "", "process not started")
         try:
-            self.proc = subprocess.Popen(cmd, stdout=self.out_f, stderr=self.err_f, env=env)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         except OSError as exc:
             self.start_error = str(exc) or f"failed to start {cmd[0]}"
-            self.close()
+            return
+        self.proc = proc
+
+        def _drain() -> None:
+            try:
+                out_b, err_b = proc.communicate()
+                self._result = (
+                    proc.returncode,
+                    out_b.decode("utf-8", errors="replace"),
+                    err_b.decode("utf-8", errors="replace"),
+                    None,
+                )
+            except Exception as exc:
+                self._result = (-1, "", "", str(exc) or f"failed waiting for {cmd[0]}")
+
+        t = threading.Thread(target=_drain, daemon=True)
+        self._thread = t
+        t.start()
 
     def wait(self) -> Tuple[int, str, str, Optional[str]]:
-        if self.start_error is not None or self.proc is None:
+        if self.start_error is not None or self.proc is None or self._thread is None:
             return -1, "", "", self.start_error or "process not started"
         try:
-            rc = self.proc.wait()
-            self.out_f.seek(0)
-            self.err_f.seek(0)
-            out = self.out_f.read().decode("utf-8", errors="replace")
-            err = self.err_f.read().decode("utf-8", errors="replace")
-            return rc, out, err, None
+            while self._thread.is_alive():
+                self._thread.join(timeout=0.05)
+            return self._result
         finally:
             self.close()
 
@@ -1786,14 +1801,16 @@ class _AsyncSubprocess:
             except (subprocess.TimeoutExpired, OSError):
                 try:
                     proc.kill()
-                    proc.wait(timeout=1.0)
                 except OSError:
                     pass
-        for fh in (self.out_f, self.err_f):
-            try:
-                fh.close()
-            except OSError:
-                pass
+                try:
+                    proc.wait(timeout=1.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=1.0)
 
 
 SUMMARY_FILENAMES = (
@@ -1940,7 +1957,7 @@ def _darwin_parse_ps_output(
     found: Dict[Path, bool] = {pdir: False for pdir in profile_dirs}
     remaining = len(compiled)
     my_pid = os.getpid()
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):
         if remaining <= 0:
             break
         parts = line.strip().split(None, 1)
@@ -2090,7 +2107,7 @@ def _darwin_parse_lsof_batch(
     cur_dev: Optional[int] = None
     cur_ino: Optional[int] = None
 
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):
         if not line:
             continue
         tag = line[0]
@@ -2128,7 +2145,7 @@ def _darwin_parse_lsof_batch(
                         rel is not None and ("conversation_summaries.db" in rel or JETBOX_SUMMARIES_FILENAME in rel)
                     ):
                         summaries_open_by_acp[acp_dir] = True
-                if need_session_handles:
+                if need_session_handles and not is_own:
                     if key is not None and sess_inodes:
                         matched = sess_inodes.get(key)
                         if matched:
@@ -3635,13 +3652,13 @@ def build_plan(
     # write-guard modes (reverify / index) always probe synchronously after disk enumeration.
     prestarted_lsof: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None
     prestarted_ps: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None
-    if mode == "full" and (not skip_lsof) and platform_family() == "darwin":
-        if check_state_open or focused_profiles:
-            prestarted_lsof = _darwin_start_lsof_async([])
-        if check_procs and focused_profiles:
-            prestarted_ps = _darwin_start_ps_async()
 
     try:
+        if mode == "full" and (not skip_lsof) and platform_family() == "darwin":
+            if check_state_open or focused_profiles:
+                prestarted_lsof = _darwin_start_lsof_async([])
+            if check_procs and focused_profiles:
+                prestarted_ps = _darwin_start_ps_async()
         now = time.time()
         min_age_secs = max(0.0, min_age_hours) * 3600.0
         reports: List[ProfileReport] = []
@@ -4846,7 +4863,7 @@ def tui_paint_progress(stage_msg: str, *, st: Style, tr: Translator) -> None:
             buf.append(box_row(st, pfx + st.soft(wl), inner_w))
         buf.extend([box_row(st, "", inner_w), box_bottom(st, inner_w), ""])
         paint_screen(buf)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -4944,8 +4961,8 @@ def run_interactive_menu(
         if outcome.exit_code in (2, 130):
             return None, outcome.exit_code
         status_notice = _summarize_cleanup_notice(outcome, tr)
-        paint_stage(tr("stage_refresh"))
         try:
+            paint_stage(tr("stage_refresh"))
             reload_plan()
             refreshed = build_menu_items()
             if cursor >= len(refreshed) or not refreshed[cursor][4]:
@@ -5028,8 +5045,8 @@ def run_interactive_menu(
                 tr.toggle_and_save()
                 continue
             if k == "r":
-                paint_stage(tr("stage_refresh"))
                 try:
+                    paint_stage(tr("stage_refresh"))
                     reload_plan()
                     status_notice = ("info", tr("notice_refreshed"))
                 except KeyboardInterrupt:
@@ -5293,9 +5310,9 @@ def _run_cleanup(
         out.exit_code = code
         out.has_errors = True
 
-    if chosen:
-        notify("stage_trash")
     try:
+        if chosen:
+            notify("stage_trash")
         approved, blocked = reverify_before_execute(
             t3_home, tr, chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours
         )
@@ -5402,8 +5419,8 @@ def _run_cleanup(
         if any_file_error:
             add_warn(tr("skip_idx_after_err"))
         else:
-            notify("stage_index_prune")
             try:
+                notify("stage_index_prune")
                 for rep, safe_ids, multi_profile in _index_jobs(
                     t3_home, cleaned_uuids_by_acp, tr, only_cleaned=prune_only_cleaned,
                     skip_lsof=skip_lsof, min_age_hours=min_age_hours,
