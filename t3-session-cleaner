@@ -983,6 +983,25 @@ def is_antigravity_provider(provider: Optional[str], instance_id: Optional[str] 
     return (provider or "").lower() == "antigravity" or "antigravity" in (instance_id or "").lower()
 
 
+def _explicit_driver(payload: dict, native_ref: Optional[object] = None) -> Optional[str]:
+    driver = payload.get("driver")
+    if isinstance(driver, str) and driver.strip():
+        return driver.strip().lower()
+    if isinstance(native_ref, dict):
+        ref_driver = native_ref.get("driver")
+        if isinstance(ref_driver, str) and ref_driver.strip():
+            return ref_driver.strip().lower()
+    return None
+
+
+def _is_antigravity_row(provider: Optional[str], payload: dict, native_ref: Optional[object] = None) -> bool:
+    """Prefer explicit driver fields so custom instanceIds do not misclassify in either direction."""
+    driver = _explicit_driver(payload, native_ref)
+    if driver is not None:
+        return driver == "antigravity"
+    return is_antigravity_provider(provider, payload.get("providerInstanceId"))
+
+
 def format_bytes(num: int) -> str:
     for unit, thresh in (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
         if num >= thresh:
@@ -1170,15 +1189,18 @@ def load_t3_state(db_path: Path) -> T3State:
 
     conn = open_readonly_sqlite(db_path)
     try:
+        # Hold one read-only snapshot across all table queries while T3 may write concurrently.
+        conn.execute("BEGIN")
         cur = conn.cursor()
+        live_thread_hints: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        live_threads_with_driver: Set[str] = set()
         for tid, title, dprov, pinst, archived_at, deleted_at in cur.execute(
             "SELECT thread_id, title, default_provider, provider_instance_id, archived_at, deleted_at "
             "FROM orchestration_v2_projection_threads"
         ).fetchall():
             if deleted_at is None:
                 live_threads[tid] = (title or "", archived_at)
-                if is_antigravity_provider(dprov, pinst):
-                    has_live_agy = True
+                live_thread_hints[tid] = (dprov, pinst)
             else:
                 # T3's purgeDeletedThread overwrites deleted titles with a fixed placeholder.
                 del_title = "" if (title or "").strip() == PURGED_THREAD_TITLE else (title or "")
@@ -1192,12 +1214,12 @@ def load_t3_state(db_path: Path) -> T3State:
             payload = parse_json_safe(pjson)
             native_ref = payload.get("nativeThreadRef")
             native_id = native_ref.get("nativeId") if isinstance(native_ref, dict) else None
-            is_agy = is_antigravity_provider(provider, payload.get("providerInstanceId")) or (
-                isinstance(native_ref, dict) and is_antigravity_provider(native_ref.get("driver"))
-            )
+            is_agy = _is_antigravity_row(provider, payload, native_ref)
             if tid in live_threads:
                 title, archived_at = live_threads[tid]
                 tag = "@note_archived" if archived_at else "@note_active"
+                if _explicit_driver(payload, native_ref) is not None:
+                    live_threads_with_driver.add(tid)
                 if is_agy:
                     has_live_agy = True
                 mark(active_uuids, native_id, tag, title)
@@ -1218,20 +1240,31 @@ def load_t3_state(db_path: Path) -> T3State:
                 elif m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
                     mark_deleted(m.group(1), detail, title, deleted_at)
 
+        if not has_live_agy:
+            for tid, (dprov, pinst) in live_thread_hints.items():
+                if tid not in live_threads_with_driver and is_antigravity_provider(dprov, pinst):
+                    has_live_agy = True
+                    break
+
         for tid, recovered_title in recovered_deleted_titles.items():
             cur_title, deleted_at = deleted_threads[tid]
             if not cur_title:
                 deleted_threads[tid] = (recovered_title, deleted_at)
 
+        active_native_subagent_runs: Set[Tuple[str, str]] = set()
         for tid, provider, pjson in cur.execute(
             "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
         ).fetchall():
             payload = parse_json_safe(pjson)
+            is_agy = _is_antigravity_row(provider, payload)
             if tid in live_threads:
                 title, _ = live_threads[tid]
                 for u in extract_uuids(pjson, exclude=[tid]):
                     mark(active_uuids, u, "@note_subagent", title)
-            elif tid in deleted_threads and is_antigravity_provider(provider, payload.get("providerInstanceId")):
+                run_id = payload.get("runId")
+                if is_agy and payload.get("origin") == "provider_native" and isinstance(run_id, str) and run_id:
+                    active_native_subagent_runs.add((tid, run_id))
+            elif tid in deleted_threads and is_agy:
                 title, deleted_at = deleted_threads[tid]
                 for key in ("childSessionId", "nativeThreadId"):
                     if is_uuid(payload.get(key)):
@@ -1261,15 +1294,19 @@ def load_t3_state(db_path: Path) -> T3State:
                 for u in extract_uuids(pjson, exclude=[tid]):
                     mark(active_uuids, u, "@note_outbox", title)
 
-        for tid, provider, pjson in cur.execute(
+        for tid, _provider, pjson in cur.execute(
             "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_run_attempts"
         ).fetchall():
             payload = parse_json_safe(pjson)
             native_tid = payload.get("nativeThreadId")
-            if not is_antigravity_provider(provider, payload.get("providerInstanceId")) or not is_uuid(native_tid):
+            if not is_uuid(native_tid):
                 continue
-            if tid in live_threads and native_tid not in active_uuids:
-                mark(superseded_uuids, native_tid, "@note_super", live_threads[tid][0])
+            if tid in live_threads:
+                run_id = payload.get("runId")
+                if isinstance(run_id, str) and (tid, run_id) in active_native_subagent_runs:
+                    mark(active_uuids, native_tid, "@note_subagent", live_threads[tid][0])
+                elif native_tid not in active_uuids:
+                    mark(superseded_uuids, native_tid, "@note_super", live_threads[tid][0])
             elif tid in deleted_threads:
                 title, deleted_at = deleted_threads[tid]
                 mark_deleted(native_tid, f"@note_deleted_on:{format_deleted_date(deleted_at)}", title, deleted_at)
@@ -3056,8 +3093,8 @@ def build_plan(
     min_age_secs = max(0.0, min_age_hours) * 3600.0
     reports: List[ProfileReport] = []
     total_disk_sessions = 0
-    # The environment fallback must never satisfy the global whitelist breaker.
-    t3_seeds = {u: v for u, v in state.active_uuids.items() if v[0] != "@note_cur_env"}
+    # Env fallback and subagent-only hits must never satisfy the global whitelist breaker on their own.
+    t3_seeds = {u: v for u, v in state.active_uuids.items() if v[0] not in ("@note_cur_env", "@note_subagent")}
     active_match = False
     collect_inodes = (not skip_lsof) and platform_family() == "linux"
 

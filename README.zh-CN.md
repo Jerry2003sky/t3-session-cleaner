@@ -44,7 +44,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 </p>
 
 - **标准清理** — 清理超过 24 小时冷静期的已删对话。
-- **彻底清理** — 清理全部已删对话（忽略冷静期）以及撤回或恢复失败后留下的**旧版会话**及其子代理（子代理自身产物会一并移入废纸篓）。
+- **彻底清理** — 清理全部已删对话（忽略冷静期）以及撤回、`/clear` 或恢复失败后留下的**旧版会话**及其子代理（子代理自身产物会一并移入废纸篓）。
 - **清理索引** — 在 T3 Code 完全退出后移除 `conversation_summaries.db` 失效记录（并同步清理 `jetbox_summaries_proto.pb` 对应缓存）。
 - **未关联会话** — 磁盘上无对应 T3 线程记录的会话，默认绝不自动清理（可在「自定义勾选…」或 CLI `--include-unknown` 中手动挑选；若对应 Profile 的 `conversation_summaries.db` 读取失败则会暂禁清理）。
 
@@ -97,6 +97,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 - **单包进废纸篓，一键还原** — 每次清理打包为单个时间戳目录移入系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash`），内置 `manifest.json` 与防冲突 `restore.sh`。
 - **T3 运行中绝不改库** — 只要 T3 或 `agy` 仍在运行就绝不修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`；改库前必先将完整 WAL 合并快照（同步改写时含原 `.pb`）与 `restore.sh` 备份进废纸篓。
 - **同账号执行保护** — 须使用实际运行 T3/agy 的系统账号执行（**切勿使用 `sudo`**）；检测到状态库、暂存父目录、受管理目录或索引文件属主与当前账号不一致时直接拒绝写入（退出码 `2`，`--skip-lsof` 无法绕过）。
+- **用量统计说明** — T3 Code 的 Antigravity 用量页面从本地会话 `.db` 文件扫描汇总；清理旧会话后，下次扫描可能会减少历史 token 与费用统计。
 
 ### 还原已清理会话
 

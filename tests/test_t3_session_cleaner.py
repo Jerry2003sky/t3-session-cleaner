@@ -6245,6 +6245,417 @@ class TestT3SessionCleaner(unittest.TestCase):
             "prune_only_cleaned=True must not warn on unrelated profiles with no cleaned sessions",
         )
 
+    def test_custom_antigravity_instance_and_explicit_driver_detection(self):
+        # (1) Custom instanceId without 'antigravity' substring classifies active/deleted/superseded attempts accurately.
+        t = self.root / "t_custom_inst"
+        userdata = t / "userdata"
+        userdata.mkdir(parents=True)
+        (userdata / "server-owner.sqlite").write_bytes(b"")
+        db = userdata / "statev2.sqlite"
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT, title TEXT, default_provider TEXT,
+                provider_instance_id TEXT, archived_at TEXT, deleted_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                thread_id TEXT, provider TEXT, provider_thread_id TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_run_attempts (
+                thread_id TEXT, provider TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_subagents (
+                thread_id TEXT, provider TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_context_handoffs (
+                thread_id TEXT, status TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_context_transfers (
+                source_thread_id TEXT, target_thread_id TEXT, status TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_effect_outbox (
+                thread_id TEXT, status TEXT, payload_json TEXT
+            );
+            """
+        )
+        old_iso = iso_utc_ago(72.0)
+        u_act = "aaaaaaaa-1111-1111-1111-000000000001"
+        u_act_sup = "aaaaaaaa-1111-1111-1111-000000000002"
+        u_del = "aaaaaaaa-1111-1111-1111-000000000003"
+        u_del_att = "aaaaaaaa-1111-1111-1111-000000000004"
+        u_other_prov = "aaaaaaaa-1111-1111-1111-000000000005"
+        u_codex_att = "aaaaaaaa-1111-1111-1111-000000000006"
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-act", "Work Active", "work-gemini", "work-gemini", None, None),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "t-act",
+                "work-gemini",
+                "provider-thread:1",
+                json.dumps({
+                    "driver": "antigravity",
+                    "providerInstanceId": "work-gemini",
+                    "nativeThreadRef": {"driver": "antigravity", "nativeId": u_act},
+                }),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            (
+                "t-act",
+                "work-gemini",
+                json.dumps({"providerInstanceId": "work-gemini", "nativeThreadId": u_act_sup, "runId": "run:t-act:1"}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-del", "Deleted thread", "work-gemini", "work-gemini", None, old_iso),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "t-del",
+                "work-gemini",
+                "provider-thread:2",
+                json.dumps({
+                    "driver": "antigravity",
+                    "providerInstanceId": "work-gemini",
+                    "nativeThreadRef": {"driver": "antigravity", "nativeId": u_del},
+                    "nativeMetadata": {"title": "Recovered Work Del"},
+                }),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            (
+                "t-del",
+                "work-gemini",
+                json.dumps({"providerInstanceId": "work-gemini", "nativeThreadId": u_del_att, "runId": "run:t-del:1"}),
+            ),
+        )
+        # Non-antigravity driver whose instanceId happens to contain 'antigravity' must not be misclassified.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-codex-del", "Codex Del", "codex-antigravity", "codex-antigravity", None, old_iso),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "t-codex-del",
+                "codex-antigravity",
+                "provider-thread:3",
+                json.dumps({
+                    "driver": "codex",
+                    "providerInstanceId": "codex-antigravity",
+                    "nativeThreadRef": {"driver": "codex", "nativeId": u_other_prov},
+                }),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            (
+                "t-codex-del",
+                "codex",
+                json.dumps({"providerInstanceId": "codex", "nativeThreadId": u_codex_att, "runId": "run:t-codex:1"}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        acp = userdata / "providers" / "antigravity" / profile_name("1234abcd") / "antigravity-acp"
+        (acp / "conversations").mkdir(parents=True)
+        (acp / "brain").mkdir(parents=True)
+        old_ts = time.time() - 72 * 3600
+        for uid in (u_act, u_act_sup, u_del, u_del_att, u_other_prov):
+            f = acp / "conversations" / f"{uid}.db"
+            f.write_bytes(b"X" * 1024)
+            os.utime(f, (old_ts, old_ts))
+
+        state, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        self.assertTrue(state.has_live_antigravity_threads)
+        by_id = {s.uuid: s for s in reps[0].sessions}
+        self.assertEqual(by_id[u_act].category, "ACTIVE")
+        self.assertEqual(by_id[u_act_sup].category, "SUPERSEDED")
+        self.assertEqual(by_id[u_del].category, "DELETED")
+        self.assertEqual(by_id[u_del_att].category, "DELETED")
+        self.assertEqual(by_id[u_del_att].display_title, "Recovered Work Del")
+        self.assertEqual(by_id[u_other_prov].category, "UNKNOWN")
+
+        # (2) Live provider_threads with nativeThreadRef=None sets has_live via payload.driver; non-antigravity does not.
+        t2 = self.root / "t_driver_only"
+        ud2 = t2 / "userdata"
+        ud2.mkdir(parents=True)
+        db2 = ud2 / "statev2.sqlite"
+        c2 = sqlite3.connect(db2)
+        c2.executescript(
+            """
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT, title TEXT, default_provider TEXT,
+                provider_instance_id TEXT, archived_at TEXT, deleted_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                thread_id TEXT, provider TEXT, provider_thread_id TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_run_attempts (thread_id TEXT, provider TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, provider TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_context_handoffs (thread_id TEXT, status TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_context_transfers (source_thread_id TEXT, target_thread_id TEXT, status TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_effect_outbox (thread_id TEXT, status TEXT, payload_json TEXT);
+            """
+        )
+        c2.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-c", "Codex", "codex-antigravity", "codex-antigravity", None, None))
+        c2.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-c", "codex-antigravity", "pt:c", json.dumps({"driver": "codex", "providerInstanceId": "codex-antigravity", "nativeThreadRef": None})),
+        )
+        c2.commit()
+        st_no_agy = mod.load_t3_state(db2)
+        self.assertFalse(st_no_agy.has_live_antigravity_threads)
+
+        c2.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-a", "Work Agy", "work-gemini", "work-gemini", None, None))
+        c2.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-a", "work-gemini", "pt:a", json.dumps({"driver": "antigravity", "providerInstanceId": "work-gemini", "nativeThreadRef": None})),
+        )
+        c2.commit()
+        c2.close()
+        st_yes_agy = mod.load_t3_state(db2)
+        self.assertTrue(st_yes_agy.has_live_antigravity_threads)
+
+    def test_active_native_subagent_attempt_protection_and_breaker_guard(self):
+        # (1) Live thread's prior run attempt referenced by a provider_native Antigravity subagent stays ACTIVE (+ disk child).
+        t = self.root / "t_native_sub_attempt"
+        acps, _ = make_fixture(t, del_sizes=())
+        acp = acps[0]
+        db = t / "userdata" / "statev2.sqlite"
+
+        u_bound = "bbbbbbbb-1111-1111-1111-000000000001"
+        u_bound_child = "bbbbbbbb-1111-1111-1111-000000000002"
+        u_unbound = "bbbbbbbb-1111-1111-1111-000000000003"
+        u_app_owned = "bbbbbbbb-1111-1111-1111-000000000004"
+        u_non_agy = "bbbbbbbb-1111-1111-1111-000000000005"
+        u_null_run = "bbbbbbbb-1111-1111-1111-000000000006"
+        u_del_bound = "bbbbbbbb-1111-1111-1111-000000000007"
+
+        run_bound = "run:thread:11111111-1111-1111-1111-111111111111:ordinal:1"
+        run_app = "run:thread:11111111-1111-1111-1111-111111111111:ordinal:2"
+        run_non_agy = "run:thread:11111111-1111-1111-1111-111111111111:ordinal:3"
+        run_del = "run:thread:22222222-2222-2222-2222-000000000099:ordinal:1"
+        old_iso = iso_utc_ago(72.0)
+
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            (
+                "t-act",
+                "work-gemini",
+                json.dumps({
+                    "origin": "provider_native",
+                    "driver": "antigravity",
+                    "providerInstanceId": "work-gemini",
+                    "runId": run_bound,
+                    "nativeTaskRef": {"driver": "antigravity", "nativeId": "call_12345"},
+                }),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            (
+                "t-act",
+                "antigravity",
+                json.dumps({"origin": "app_owned", "driver": "antigravity", "runId": run_app}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            (
+                "t-act",
+                "claudeAgent",
+                json.dumps({"origin": "provider_native", "driver": "claudeAgent", "runId": run_non_agy}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            (
+                "t-act",
+                "antigravity",
+                json.dumps({"origin": "provider_native", "driver": "antigravity", "runId": None}),
+            ),
+        )
+        for uid, rid in (
+            (u_bound, run_bound),
+            (u_unbound, "run:thread:11111111-1111-1111-1111-111111111111:ordinal:9"),
+            (u_app_owned, run_app),
+            (u_non_agy, run_non_agy),
+            (u_null_run, None),
+        ):
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+                ("t-act", "work-gemini", json.dumps({"nativeThreadId": uid, "runId": rid})),
+            )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-del-sub", "Deleted Sub Parent", "work-gemini", "work-gemini", None, old_iso),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            (
+                "t-del-sub",
+                "work-gemini",
+                json.dumps({"origin": "provider_native", "driver": "antigravity", "runId": run_del}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-del-sub", "work-gemini", json.dumps({"nativeThreadId": u_del_bound, "runId": run_del})),
+        )
+        conn.commit()
+        conn.close()
+
+        old_ts = time.time() - 72 * 3600
+        for uid in (u_bound, u_bound_child, u_unbound, u_app_owned, u_non_agy, u_null_run, u_del_bound):
+            f = acp / "conversations" / f"{uid}.db"
+            f.write_bytes(b"B" * 1024)
+            os.utime(f, (old_ts, old_ts))
+        sub_dir = acp / "brain" / u_bound / ".system_generated" / "subagents"
+        sub_dir.mkdir(parents=True)
+        (sub_dir / f"{u_bound_child}.json").write_text(json.dumps({"conversationId": u_bound_child}))
+
+        _, reps = mod.build_plan(t, include_superseded=True, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        by_id = {s.uuid: s for s in reps[0].sessions}
+        self.assertEqual(by_id[u_bound].category, "ACTIVE")
+        self.assertEqual(by_id[u_bound].detail, "@note_subagent")
+        self.assertEqual(by_id[u_bound_child].category, "ACTIVE")
+        self.assertEqual(by_id[u_unbound].category, "SUPERSEDED")
+        self.assertEqual(by_id[u_app_owned].category, "SUPERSEDED")
+        self.assertEqual(by_id[u_non_agy].category, "SUPERSEDED")
+        self.assertEqual(by_id[u_null_run].category, "SUPERSEDED")
+        self.assertEqual(by_id[u_del_bound].category, "DELETED")
+
+        # (2) Circuit breaker must still trip when active provider_threads lose native IDs and only subagent-bound old attempt matches disk.
+        t_cb = self.root / "t_native_sub_breaker"
+        acps_cb, _ = make_fixture(t_cb, del_sizes=())
+        acp_cb = acps_cb[0]
+        db_cb = t_cb / "userdata" / "statev2.sqlite"
+        c_cb = sqlite3.connect(db_cb)
+        c_cb.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET provider_thread_id=?, payload_json=? WHERE thread_id=?",
+            ("drifted:no-uuid", json.dumps({"driver": "antigravity", "renamedRef": "opaque"}), "t-act"),
+        )
+        c_cb.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            ("t-act", "antigravity", json.dumps({"origin": "provider_native", "driver": "antigravity", "runId": run_bound})),
+        )
+        c_cb.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-act", "antigravity", json.dumps({"nativeThreadId": u_bound, "runId": run_bound})),
+        )
+        c_cb.commit()
+        c_cb.close()
+        (acp_cb / "conversations" / f"{u_bound}.db").write_bytes(b"B" * 1024)
+        with self.assertRaises(mod.ContractError):
+            mod.build_plan(t_cb, include_superseded=True, include_unknown=False, min_age_hours=0, skip_lsof=True)
+
+    def test_purged_subagents_swarm_worker_stays_deleted(self):
+        t = self.root / "t_purged_swarm"
+        acps, _ = make_fixture(t, del_sizes=())
+        acp = acps[0]
+        db = t / "userdata" / "statev2.sqlite"
+        old_iso = iso_utc_ago(72.0)
+        u_worker = "cccccccc-1111-1111-1111-000000000001"
+
+        conn = sqlite3.connect(db)
+        # Child swarm worker thread is deleted and subagents table has been purged; only provider_threads remains.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-swarm-child", "Deleted thread", "work-gemini", "work-gemini", None, old_iso),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "t-swarm-child",
+                "work-gemini",
+                "provider-thread:swarm-1",
+                json.dumps({
+                    "driver": "antigravity",
+                    "providerInstanceId": "work-gemini",
+                    "nativeThreadRef": {"driver": "antigravity", "nativeId": u_worker},
+                }),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        old_ts = time.time() - 72 * 3600
+        wf = acp / "conversations" / f"{u_worker}.db"
+        wf.write_bytes(b"W" * 1024)
+        os.utime(wf, (old_ts, old_ts))
+
+        _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        by_id = {s.uuid: s for s in reps[0].sessions}
+        self.assertEqual(by_id[u_worker].category, "DELETED")
+
+    def test_load_t3_state_uses_consistent_readonly_snapshot(self):
+        t = self.root / "t_snapshot"
+        make_fixture(t, del_sizes=())
+        db = t / "userdata" / "statev2.sqlite"
+        wconn = sqlite3.connect(db)
+        wconn.execute("PRAGMA journal_mode=WAL")
+        # Materialize the WAL/SHM files like a live T3 database so mode=ro can attach on SQLite 3.54+.
+        wconn.execute("UPDATE orchestration_v2_projection_threads SET title = title WHERE thread_id = 't-act'")
+        wconn.commit()
+
+        u_late = "dddddddd-1111-1111-1111-000000000001"
+        mutated = {"done": False}
+        real_open = mod.open_readonly_sqlite
+
+        class _SnapshotSpyCursor:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *a, **kw):
+                res = self._inner.execute(sql, *a, **kw)
+                if not mutated["done"] and "orchestration_v2_projection_threads" in sql:
+                    mutated["done"] = True
+                    wconn.execute(
+                        "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+                        (
+                            "t-act",
+                            "antigravity",
+                            f"native-thread:{u_late}",
+                            json.dumps({"driver": "antigravity", "nativeThreadRef": {"driver": "antigravity", "nativeId": u_late}}),
+                        ),
+                    )
+                    wconn.commit()
+                return res
+
+        class _SnapshotSpyConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, *a, **kw):
+                return self._inner.execute(*a, **kw)
+
+            def cursor(self):
+                return _SnapshotSpyCursor(self._inner.cursor())
+
+            def close(self):
+                return self._inner.close()
+
+        try:
+            with mock.patch.object(mod, "open_readonly_sqlite", side_effect=lambda p: _SnapshotSpyConn(real_open(p))):
+                state = mod.load_t3_state(db)
+        finally:
+            wconn.close()
+
+        self.assertTrue(mutated["done"])
+        self.assertNotIn(u_late, state.active_uuids)
+
 
 if __name__ == "__main__":
     unittest.main()

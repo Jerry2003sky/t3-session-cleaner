@@ -44,7 +44,7 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
 </p>
 
 - **Standard clean** — cleans deleted threads past the 24h cooldown.
-- **Deep clean** — cleans all deleted threads (ignoring cooldown) plus **superseded** segments and their subagents (older native sessions left after a rewind or failed resume; subagent artifacts are moved to Trash too).
+- **Deep clean** — cleans all deleted threads (ignoring cooldown) plus **superseded** segments and their subagents (older native sessions left after a rewind, `/clear`, or failed resume; subagent artifacts are moved to Trash too).
 - **Prune index** — removes stale `conversation_summaries.db` rows (and matching `jetbox_summaries_proto.pb` cache entries) once T3 Code is completely closed.
 - **Unlinked sessions** — sessions on disk with no T3 thread record; never auto-cleaned (pick via **Select manually…** or CLI `--include-unknown`; blocked for a profile if its `conversation_summaries.db` cannot be read).
 
@@ -97,6 +97,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 - **One-bundle Trash & restore** — moves cleaned files into a single timestamped folder in system Trash (macOS Trash or Linux `~/.local/share/Trash`) with `manifest.json` and a conflict-safe `restore.sh`.
 - **No live DB writes** — `conversation_summaries.db` and `jetbox_summaries_proto.pb` are never modified while T3 or `agy` is running; any index change backs up a WAL-merged snapshot (plus original `.pb` when synced) + `restore.sh` to Trash first.
 - **Same-account execution** — run as the OS account owning T3/agy data (do **not** use `sudo`); ownership mismatches on T3 state, profile staging parent, managed directories, or index files refuse writes (exit `2`, not bypassed by `--skip-lsof`).
+- **Usage stats note** — T3 Code's Antigravity Usage view scans local session `.db` files; cleaning old sessions may reduce historical token and cost totals on the next rescan.
 
 ### Restoring a Cleaned Bundle
 
