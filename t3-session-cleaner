@@ -1220,7 +1220,7 @@ def load_t3_state(db_path: Path) -> T3State:
                 tag = "@note_archived" if archived_at else "@note_active"
                 if _explicit_driver(payload, native_ref) is not None:
                     live_threads_with_driver.add(tid)
-                if is_agy:
+                if is_agy or (provider or "").lower() == "antigravity":
                     has_live_agy = True
                 mark(active_uuids, native_id, tag, title)
                 for u in extract_uuids((ptid or "") + " " + (pjson or ""), exclude=[tid]):

@@ -6423,9 +6423,36 @@ class TestT3SessionCleaner(unittest.TestCase):
             ("t-a", "work-gemini", "pt:a", json.dumps({"driver": "antigravity", "providerInstanceId": "work-gemini", "nativeThreadRef": None})),
         )
         c2.commit()
-        c2.close()
         st_yes_agy = mod.load_t3_state(db2)
         self.assertTrue(st_yes_agy.has_live_antigravity_threads)
+
+        # (3) Breaker and driver fallbacks: drifted driver on default 'antigravity', thread-level fallback, and nativeThreadRef.driver fallback.
+        c2.execute("DELETE FROM orchestration_v2_projection_threads")
+        c2.execute("DELETE FROM orchestration_v2_projection_provider_threads")
+        c2.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-drift", "Drifted", "antigravity", "antigravity", None, None))
+        c2.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-drift", "antigravity", "pt:drift", json.dumps({"driver": "antigravity-v2", "nativeThreadRef": None})),
+        )
+        c2.commit()
+        self.assertTrue(mod.load_t3_state(db2).has_live_antigravity_threads)
+
+        c2.execute("DELETE FROM orchestration_v2_projection_provider_threads")
+        c2.commit()
+        self.assertTrue(mod.load_t3_state(db2).has_live_antigravity_threads)
+
+        u_ref_only = "aaaaaaaa-1111-1111-1111-000000000007"
+        c2.execute("DELETE FROM orchestration_v2_projection_threads")
+        c2.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-ref", "Ref Only", "work-gemini", "work-gemini", None, None))
+        c2.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-ref", "work-gemini", "pt:ref", json.dumps({"providerInstanceId": "work-gemini", "nativeThreadRef": {"driver": "antigravity", "nativeId": u_ref_only}})),
+        )
+        c2.commit()
+        c2.close()
+        st_ref = mod.load_t3_state(db2)
+        self.assertTrue(st_ref.has_live_antigravity_threads)
+        self.assertIn(u_ref_only, st_ref.active_uuids)
 
     def test_active_native_subagent_attempt_protection_and_breaker_guard(self):
         # (1) Live thread's prior run attempt referenced by a provider_native Antigravity subagent stays ACTIVE (+ disk child).
