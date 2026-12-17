@@ -1791,26 +1791,27 @@ class _AsyncSubprocess:
     def close(self) -> None:
         proc = self.proc
         self.proc = None
+        t = self._thread
+        self._thread = None
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
             except OSError:
                 pass
+        if t is not None and t.is_alive():
+            t.join(timeout=1.0)
+        if proc is not None and proc.poll() is None:
             try:
-                proc.wait(timeout=1.0)
-            except (subprocess.TimeoutExpired, OSError):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                proc.kill()
+            except OSError:
+                pass
+            if t is not None and t.is_alive():
+                t.join(timeout=1.0)
+            if proc.poll() is None:
                 try:
                     proc.wait(timeout=1.0)
                 except (subprocess.TimeoutExpired, OSError):
                     pass
-        t = self._thread
-        self._thread = None
-        if t is not None and t.is_alive():
-            t.join(timeout=1.0)
 
 
 SUMMARY_FILENAMES = (
@@ -2400,8 +2401,8 @@ def inspect_plan_probes(
         elif mode == "index":
             target_files: List[str] = []
             if check_state_open and state_db.exists():
-                target_files.append(str(state_db))
-            target_files.extend(str(p) for p in summary_target_paths)
+                target_files.append(os.path.abspath(str(state_db)))
+            target_files.extend(os.path.abspath(str(p)) for p in summary_target_paths)
             is_global = False
             if target_files:
                 lsof_proc, lsof_start_err = _darwin_start_lsof_async(["--", *target_files])
@@ -2419,10 +2420,11 @@ def inspect_plan_probes(
                         st = p.lstat()
                     except OSError:
                         continue
+                    ap = os.path.abspath(str(p))
                     if stat.S_ISDIR(st.st_mode):
-                        target_dirs.append(str(p))
+                        target_dirs.append(ap)
                     else:
-                        target_files.append(str(p))
+                        target_files.append(ap)
             total_chosen_inodes = sum(len(m) for m in profile_inodes.values())
             if not target_dirs and not target_files:
                 is_global = False
@@ -3654,10 +3656,9 @@ def build_plan(
     prestarted_ps: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None
 
     try:
-        if mode == "full" and (not skip_lsof) and platform_family() == "darwin":
-            if check_state_open or focused_profiles:
-                prestarted_lsof = _darwin_start_lsof_async([])
-            if check_procs and focused_profiles:
+        if mode == "full" and (not skip_lsof) and focused_profiles and platform_family() == "darwin":
+            prestarted_lsof = _darwin_start_lsof_async([])
+            if check_procs:
                 prestarted_ps = _darwin_start_ps_async()
         now = time.time()
         min_age_secs = max(0.0, min_age_hours) * 3600.0
@@ -3744,7 +3745,7 @@ def build_plan(
                 "owner_mismatch_err": owner_mismatch_err,
             })
 
-        if skip_lsof or (not check_state_open and not focused_data):
+        if skip_lsof or not focused_data:
             state_open, state_err = False, None
             per_profile_handles: Dict[Path, Tuple[Set[str], bool, Optional[str]]] = {
                 d["acp_dir"]: (set(), False, None) for d in focused_data
