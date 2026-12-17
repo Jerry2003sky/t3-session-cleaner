@@ -1878,8 +1878,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                 cols=92,
                 rows=26,
                 steps=[
-                    (b"\r", "Antigravity running: 1 matching index row(s) kept"),
-                    (b"y", "1 · Antigravity running"),
+                    (b"\r", "agy running: 1 matching index row(s) kept"),
+                    (b"y", "1 · agy running"),
                     stop_holder,
                     (b"r", "1 · Ready"),
                     (b"\x1b[A\x1b[A\r", "Prune ~1 stale index"),
@@ -1895,8 +1895,8 @@ class TestT3SessionCleaner(unittest.TestCase):
             holder.stderr.close()
 
         self.assertEqual(rc, 0)
-        self.assertIn("Antigravity running: 1 matching index row(s) kept", strip_ansi(caps[1].split("\x1b[H")[-1]))
-        self.assertIn("1 · Antigravity running", strip_ansi(caps[2].split("\x1b[H")[-1]))
+        self.assertIn("agy running: 1 matching index row(s) kept", strip_ansi(caps[1].split("\x1b[H")[-1]))
+        self.assertIn("1 · agy running", strip_ansi(caps[2].split("\x1b[H")[-1]))
         self.assertIn("1 · Ready", strip_ansi(caps[4].split("\x1b[H")[-1]))
         self.assertIn("Pruned 1 stale index", strip_ansi(caps[6].split("\x1b[H")[-1]))
         self.assertFalse((acps[0] / "conversations" / f"{del_ids[0]}.db").exists())
@@ -3267,7 +3267,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertFalse(snap_p.profiles_in_use)
             self.assertIsNotNone(snap_p.profiles_unverified_reason)
             self.assertTrue(snap_p.profiles_busy)
-            for lang, exp_unv, bad_run in (("zh", "无法确认状态", "运行中"), ("en", "Unverified", "Antigravity running")):
+            for lang, exp_unv, bad_run in (("zh", "无法确认状态", "运行中"), ("en", "Unverified", "agy running")):
                 card = "\n".join(mod._render_home_card(snap_p, "24", 84, mod.make_style(True), mod.Translator(lang)))
                 self.assertIn(exp_unv, card)
                 self.assertNotIn(bad_run, card)
@@ -3422,7 +3422,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                     steps=[(b"q", None)],
                 )
                 self.assertEqual(rc_pty, 0)
-                self.assertIn("Antigravity running", "\n".join(strip_ansi(c) for c in caps))
+                self.assertIn("agy running", "\n".join(strip_ansi(c) for c in caps))
             finally:
                 sdb_holder.terminate()
                 sdb_holder.wait(timeout=3)
@@ -3823,7 +3823,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         t = self.root / "t_oserr_bins"
         acps, del_ids = make_fixture(t, del_sizes=(512,))
         acp = acps[0]
-        state_db = t / "userdata" / "statev2.sqlite"
+        owner_db = t / "userdata" / "server-owner.sqlite"
         bad_bin_dir = self.root / "bad_bins_oserr"
         bad_bin_dir.mkdir()
         for name in ("lsof", "gio"):
@@ -3835,7 +3835,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             os.environ, {"PATH": f"{bad_bin_dir}:{os.environ['PATH']}"}, clear=False
         ):
             s_open, s_err, per_p, _ = mod.inspect_plan_probes(
-                state_db, mode="full", check_owner_open=True, profile_inodes={acp: {}},
+                owner_db, mode="full", check_owner_open=True, profile_inodes={acp: {}},
                 need_summaries=True, need_session_handles=True, check_procs=False,
             )
             self.assertFalse(s_open)
@@ -4594,8 +4594,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                 self.assertEqual(out_i.pruned_rows, 0)
                 self.assertIn(u_orph, mod.read_summary_index(acps_i[0])[1])
             else:
-                # Both .pb replace and DB commit completed before SIGINT delivery: no false partial-commit warning.
+                # Both .pb replace and DB commit completed before SIGINT delivery: report committed rows, not pb_only.
                 self.assertEqual(out_i.pruned_rows, 1)
+                self.assertIn("Committed deletion of 1 row(s)", err_i)
                 self.assertNotIn("commit failed", err_i)
                 self.assertNotIn(u_orph, mod.read_summary_index(acps_i[0])[1])
                 self.assertEqual((acps_i[0] / mod.JETBOX_SUMMARIES_FILENAME).read_bytes(), b"")
@@ -7348,7 +7349,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 rows=26,
                 steps=[
                     # Initial cursor lands on View details (idx 4) when top 3 items are disabled; move up 2 to Prune index (idx 2).
-                    (b"\x1b[A\x1b[A", "Antigravity running"),
+                    (b"\x1b[A\x1b[A", "agy running"),
                     stop_agy,
                     (b"\r", "Prune ~1 stale index"),
                     (b"y", "Pruned 1 stale index"),
@@ -7368,6 +7369,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         u_active = "11111111-1111-1111-1111-111111111111"
         u_orphan = "33333333-3333-3333-3333-000000000001"
         u_new = "33333333-3333-3333-3333-000000000009"
+
+        # (1) Drift between post-backup verification and critical-section os.replace aborts, rolls back, and cleans temp.
         t = self.root / "t_pb_last_drift"
         acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orphan,))
         acp = acps[0]
@@ -7376,15 +7379,13 @@ class TestT3SessionCleaner(unittest.TestCase):
         drifted_pb = orig_pb + self._pb_summary_entry(u_new, b"new")
         jpb.write_bytes(orig_pb)
 
-        orig_stage = mod._stage_pb_temp_file
+        orig_verify = mod._verify_index_after_backup
 
-        def stage_then_drift(path: Path, data: bytes, mode: int) -> Path:
-            tmp = orig_stage(path, data, mode)
-            # Simulate an agy writer mutating .pb right after temp staging, before critical-section os.replace.
+        def verify_then_drift(*a, **kw):
+            orig_verify(*a, **kw)
             jpb.write_bytes(drifted_pb)
-            return tmp
 
-        with mock.patch.object(mod, "_stage_pb_temp_file", side_effect=stage_then_drift):
+        with mock.patch.object(mod, "_verify_index_after_backup", side_effect=verify_then_drift):
             with self.assertRaises(mod.SummariesPruneError) as ctx:
                 mod.prune_summaries_db(acp, [u_orphan], tr=mod.Translator("en"))
         self.assertIn("jetbox_summaries_proto.pb changed", ctx.exception.reason)
@@ -7392,6 +7393,167 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(jpb.read_bytes(), drifted_pb)
         self.assertIn(u_orphan, mod.read_summary_index(acp)[1])
         self.assertEqual(list(acp.glob(".t3-clean-*")), [])
+
+        # (2) Unconditional .pb recheck in critical section also catches a .pb appearing when orig_pb_bytes is None.
+        t_none = self.root / "t_pb_appear_crit"
+        acps_n, _ = make_fixture(t_none, del_sizes=(), orphan_ids=(u_orphan,))
+        acp_n = acps_n[0]
+        jpb_n = acp_n / mod.JETBOX_SUMMARIES_FILENAME
+        self.assertFalse(jpb_n.exists())
+
+        def verify_then_create_pb(*a, **kw):
+            orig_verify(*a, **kw)
+            jpb_n.write_bytes(orig_pb)
+
+        with mock.patch.object(mod, "_verify_index_after_backup", side_effect=verify_then_create_pb):
+            with self.assertRaises(mod.SummariesPruneError) as ctx_n:
+                mod.prune_summaries_db(acp_n, [u_orphan], tr=mod.Translator("en"))
+        self.assertIn("jetbox_summaries_proto.pb changed", ctx_n.exception.reason)
+        self.assertIn(u_orphan, mod.read_summary_index(acp_n)[1])
+        self.assertEqual(jpb_n.read_bytes(), orig_pb)
+
+    def test_r1_audit_guards_skip_lsof_cli_confirm_narrow_card_sigmask_mode_and_nonwal(self):
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+
+        # (1) Pure file CLI --apply -y --skip-lsof (without --prune-summaries) does NOT hang on a wedged lsof.
+        t_skip = self.root / "t_skip_lsof_no_hang"
+        acps_s, del_s = make_fixture(t_skip, del_sizes=(512,), del_age_hours=72.0, orphan_ids=(u_orphan,))
+        hang_dir = self.root / "hang_lsof_bin"
+        hang_dir.mkdir()
+        hang_lsof = hang_dir / "lsof"
+        hang_lsof.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+        hang_lsof.chmod(0o755)
+        r_fast = subprocess.run(
+            [str(SCRIPT), "--t3-home", str(t_skip), "--apply", "-y", "--skip-lsof"],
+            env={**self.env, "PATH": f"{hang_dir}:{os.environ['PATH']}"},
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(r_fast.returncode, 0, r_fast.stdout + r_fast.stderr)
+        self.assertFalse((acps_s[0] / "conversations" / f"{del_s[0]}.db").exists())
+
+        # (2) CLI confirm_execution omits '~0' and prints skip reason when all index profiles are busy.
+        t_cli = self.root / "t_cli_confirm_skip"
+        acps_c, _ = make_fixture(t_cli, del_sizes=(512,), del_age_hours=72.0, orphan_ids=(u_orphan,))
+        _, reps_c = mod.build_plan(t_cli, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        chosen_c = [s for s in reps_c[0].sessions if s.selected]
+        out_cf = io.StringIO()
+        with mock.patch("sys.stdin.isatty", return_value=True), mock.patch("builtins.input", return_value="n"), redirect_stdout(out_cf):
+            ans = mod.confirm_execution(
+                chosen_c, prune_summaries=True, orphan_summary_count=0,
+                assume_yes=False, st=mod.make_style(True), tr=mod.Translator("en"),
+                index_skip_reasons=["Skipped index prune: profile p0 is in use by Antigravity (agy)."],
+            )
+        self.assertEqual(ans, "no")
+        cf_txt = out_cf.getvalue()
+        self.assertNotIn("~0", cf_txt)
+        self.assertIn("in use by Antigravity (agy)", cf_txt)
+
+        # (3) Narrow 74-col home card with agy busy never overflows box width; TUI confirm prints partial busy line.
+        snap_narrow = mod.MenuSnapshot(
+            all_sessions=[], total_bytes=0, active=[], del_old=[], del_recent=[], del_locked=[],
+            superseded=[], unknown=[], orphan_summary_cnt=128, prunable_orphan_cnt=0,
+            any_summaries_db=True, staging_leftovers=[], profiles_in_use=True,
+            busy_orphan_cnt=128, busy_acps={acps_c[0]},
+        )
+        for lang in ("en", "zh"):
+            inner_w = 74 - 6
+            lines = mod._render_home_card(snap_narrow, "24", inner_w, mod.make_style(True), mod.Translator(lang))
+            for ln in lines:
+                if ln:
+                    self.assertLessEqual(mod.display_width(ln), inner_w + 6, f"[{lang}] overflow: {ln!r}")
+
+        painted: list = []
+        with mock.patch.object(mod, "paint_screen", side_effect=lambda b: painted.append("\n".join(b))), mock.patch.object(
+            mod, "read_key", return_value="esc"
+        ):
+            mod.tui_confirm_cleanup(
+                [], prune_summaries=True, orphan_summary_count=2, skipped_busy_summaries=3,
+                st=mod.make_style(True), tr=mod.Translator("en"),
+            )
+        self.assertIn("3 other index row(s) kept while agy is running", strip_ansi(painted[-1]))
+
+        # (4) Critical section blocks SIGINT/SIGTERM/SIGHUP, restores mask, and preserves original .pb mode (0o640).
+        t_sig = self.root / "t_sigmask_mode"
+        acps_m, _ = make_fixture(t_sig, del_sizes=(), orphan_ids=(u_orphan,))
+        acp_m = acps_m[0]
+        jpb_m = acp_m / mod.JETBOX_SUMMARIES_FILENAME
+        jpb_m.write_bytes(self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp"))
+        jpb_m.chmod(0o640)
+        seen_masks: list = []
+        orig_sigmask = signal.pthread_sigmask
+
+        def spy_sigmask(how, mask):
+            if how == signal.SIG_BLOCK:
+                seen_masks.append(set(mask))
+            return orig_sigmask(how, mask)
+
+        with mock.patch("signal.pthread_sigmask", side_effect=spy_sigmask):
+            deleted_m, removed_pb_m, _ = mod.prune_summaries_db(acp_m, [u_orphan], tr=mod.Translator("en"))
+        self.assertEqual((deleted_m, removed_pb_m), (1, 1))
+        self.assertIn({signal.SIGINT, signal.SIGTERM, signal.SIGHUP}, seen_masks)
+        self.assertEqual(jpb_m.stat().st_mode & 0o777, 0o640)
+
+        # (5) Non-WAL (DELETE journal) + concurrent reader fails fast with pb_only, then converges on retry.
+        t_nw = self.root / "t_nonwal_pb_only"
+        acps_nw, _ = make_fixture(t_nw, del_sizes=(), orphan_ids=(u_orphan,))
+        acp_nw = acps_nw[0]
+        sdb_nw = acp_nw / "conversation_summaries.db"
+        jpb_nw = acp_nw / mod.JETBOX_SUMMARIES_FILENAME
+        jpb_nw.write_bytes(self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp"))
+        c_nw = sqlite3.connect(sdb_nw)
+        c_nw.execute("PRAGMA journal_mode=DELETE").fetchall()
+        c_nw.close()
+        reader_nw = sqlite3.connect(sdb_nw)
+        self.addCleanup(reader_nw.close)
+        reader_nw.execute("BEGIN")
+        reader_nw.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()
+        # Same-PID reader is invisible to lsof/proc self-exclusion, simulating a reader arriving after final probe.
+        out_nw = mod._run_cleanup(t_nw, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        self.assertEqual(out_nw.exit_code, 1)
+        self.assertIn("commit failed", " ".join(out_nw.stderr_lines))
+        self.assertEqual(jpb_nw.read_bytes(), self._pb_summary_entry(u_active, b"act"))
+        self.assertIn(u_orphan, mod.read_summary_index(acp_nw)[1])
+        reader_nw.close()
+        out_nw2 = mod._run_cleanup(t_nw, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        self.assertEqual((out_nw2.exit_code, out_nw2.pruned_rows), (0, 1), out_nw2.stderr_lines)
+        self.assertNotIn(u_orphan, mod.read_summary_index(acp_nw)[1])
+
+        # (6) TUI Enter on unverified Prune index auto-rescans and opens confirmation once probes recover.
+        t_unv_rec = self.root / "t_tui_unv_enter"
+        acps_u, _ = make_fixture(t_unv_rec, del_sizes=(), orphan_ids=(u_orphan,))
+        flag_bad = self.root / "lsof_toggle_bad.flag"
+        flag_bad.write_text("1", encoding="utf-8")
+        if sys.platform == "darwin":
+            tog_dir = self.root / "toggle_lsof_dir"
+            tog_dir.mkdir()
+            tog_lsof = tog_dir / "lsof"
+            real_lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+            tog_lsof.write_text(
+                f"#!/bin/sh\nif [ -f {str(flag_bad)!r} ]; then echo 'temp probe err' >&2; exit 2; fi\nexec {real_lsof!r} \"$@\"\n",
+                encoding="utf-8",
+            )
+            tog_lsof.chmod(0o755)
+            unv_env = {**self.env, "PATH": f"{tog_dir}:{os.environ['PATH']}"}
+
+            def recover_probe(_proc, _master):
+                flag_bad.unlink(missing_ok=True)
+
+            rc_u, _ = run_pty(
+                [str(SCRIPT), "--t3-home", str(t_unv_rec), "--lang", "en"],
+                unv_env,
+                cols=92,
+                rows=26,
+                steps=[
+                    (b"\x1b[A\x1b[A", "Unverified"),
+                    recover_probe,
+                    (b"\r", "Prune ~1 stale index"),
+                    (b"y", "Pruned 1 stale index"),
+                    b"q",
+                ],
+            )
+            self.assertEqual(rc_u, 0)
+            self.assertNotIn(u_orphan, mod.read_summary_index(acps_u[0])[1])
 
 
 if __name__ == "__main__":

@@ -140,7 +140,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "m_super": "旧版会话",
         "m_unknown": "未关联",
         "m_index": "失效索引",
-        "idx_busy": "Antigravity 运行中",
+        "idx_busy": "agy 运行中",
         "idx_partial_busy": "{ready} 可清理 · {busy} 占用",
         "idx_unverified": "无法确认状态",
         "idx_owner": "属主不匹配",
@@ -204,7 +204,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_selected": "已选 {n} 项 ({sz})",
         "v_custom_idx_on": "同步删索引: 开 ({n})",
         "v_custom_idx_off": "同步删索引: 关 ({n})",
-        "v_custom_idx_busy": "同步删索引: Antigravity 运行中",
+        "v_custom_idx_busy": "同步删索引: agy 运行中",
         "v_custom_idx_unverified": "同步删索引: 无法确认状态",
         "v_custom_idx_staging": "同步删索引: 暂存阻断",
         "v_custom_idx_staging_err": "同步删索引: 暂存异常",
@@ -218,8 +218,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx": "同步清理 summaries.db 约 {n} 条失效索引（先备份至废纸篓）",
         "v_confirm_idx_matched": "同步清理对应的 {n} 条 summaries.db 索引（先备份至废纸篓）",
         "v_confirm_idx_off": "暂不清理对应的 {n} 条 summaries.db 索引（按 p 开启）",
-        "v_confirm_idx_busy": "Antigravity 运行中，暂不清理对应的 {n} 条索引（结束 agy 会话后可清理）",
-        "v_confirm_idx_partial_busy": "另有 {n} 条因 Antigravity 运行中暂保留",
+        "v_confirm_idx_busy": "agy 运行中，暂不清理对应的 {n} 条索引",
+        "v_confirm_idx_partial_busy": "另有 {n} 条因 agy 运行中暂保留",
         "v_confirm_idx_unverified": "无法确认 Antigravity 是否已空闲（{err}），暂不清理对应的 {n} 条索引",
         "v_confirm_idx_staging": "存在暂存残留，暂不清理对应的 summaries.db 索引",
         "v_confirm_idx_staging_err": "无法检查暂存目录，暂不清理对应的 summaries.db 索引",
@@ -324,7 +324,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_owner_mismatch": "备份期间数据属主发生变化（{err}）",
         "prune_err_sdb_changed": "备份期间 conversation_summaries.db 已发生变化",
         "prune_err_scope": "备份期间会话状态或索引清理依据发生变化，已停止清理该 Profile",
-        "prune_err_pb_only": "jetbox_summaries_proto.pb 已更新，但 conversation_summaries.db 提交失败（{err}）。重新运行清理即可完成同步，或使用备份还原。",
+        "prune_err_pb_only": "jetbox_summaries_proto.pb 已更新，但 conversation_summaries.db 提交失败（{err}）。已删/旧版/空壳行重跑清理可自动收敛；其他情况（如未关联会话）请使用备份还原。",
+        "prune_err_interrupted_committed": "已提交删除 {n} 行并完成缓存同步，随后被用户中断（Ctrl-C）。",
         "prune_err_pb_changed": "备份期间 jetbox_summaries_proto.pb 已发生变化",
         "prune_err_staging_leftover": "备份期间检测到残留暂存目录 {path}",
         "prune_err_staging_err": "备份后无法检查暂存目录（{err}）",
@@ -384,7 +385,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "m_super": "Superseded",
         "m_unknown": "Unlinked",
         "m_index": "Stale index",
-        "idx_busy": "Antigravity running",
+        "idx_busy": "agy running",
         "idx_partial_busy": "{ready} ready · {busy} busy",
         "idx_unverified": "Unverified",
         "idx_owner": "Owner mismatch",
@@ -448,7 +449,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_selected": "Selected {n} ({sz})",
         "v_custom_idx_on": "Sync index: ON ({n})",
         "v_custom_idx_off": "Sync index: OFF ({n})",
-        "v_custom_idx_busy": "Sync index: Antigravity running",
+        "v_custom_idx_busy": "Sync index: agy running",
         "v_custom_idx_unverified": "Sync index: unverified",
         "v_custom_idx_staging": "Sync index: staging",
         "v_custom_idx_staging_err": "Sync index: staging error",
@@ -462,8 +463,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx": "Prune ~{n} stale index entries in summaries.db (backed up)",
         "v_confirm_idx_matched": "Also remove {n} matching summaries.db entry(ies) (backed up)",
         "v_confirm_idx_off": "Skip {n} matching summaries.db entry(ies) (press p to enable)",
-        "v_confirm_idx_busy": "Antigravity running: {n} matching index row(s) kept (stop agy to prune)",
-        "v_confirm_idx_partial_busy": "{n} other index row(s) kept while Antigravity is running",
+        "v_confirm_idx_busy": "agy running: {n} matching index row(s) kept",
+        "v_confirm_idx_partial_busy": "{n} other index row(s) kept while agy is running",
         "v_confirm_idx_unverified": "Cannot verify Antigravity is idle ({err}): {n} matching index row(s) kept",
         "v_confirm_idx_staging": "Staging leftover: matching summaries.db rows kept",
         "v_confirm_idx_staging_err": "Cannot inspect staging dir: matching summaries.db rows kept",
@@ -568,7 +569,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_owner_mismatch": "data ownership changed during backup ({err})",
         "prune_err_sdb_changed": "conversation_summaries.db changed during backup",
         "prune_err_scope": "Session or index eligibility changed during backup. Stopped pruning this profile.",
-        "prune_err_pb_only": "Updated jetbox_summaries_proto.pb, but conversation_summaries.db commit failed ({err}). Re-run cleanup to finish syncing, or restore from backup.",
+        "prune_err_pb_only": "Updated jetbox_summaries_proto.pb, but conversation_summaries.db commit failed ({err}). Re-run cleanup to converge deleted/superseded/empty-shell rows, or restore from backup (required for unlinked sessions).",
+        "prune_err_interrupted_committed": "Committed deletion of {n} row(s) and synced cache before interruption (Ctrl-C).",
         "prune_err_pb_changed": "jetbox_summaries_proto.pb changed during backup",
         "prune_err_staging_leftover": "leftover staging directory detected after backup ({path})",
         "prune_err_staging_err": "cannot inspect staging directory after backup ({err})",
@@ -3421,7 +3423,7 @@ def prune_summaries_db(
         except ValueError as exc:
             raise ContractError(f"{JETBOX_SUMMARIES_FILENAME} is not a regular file; skipped index prune.") from exc
         if post_ident != orig_pb_ident:
-            raise RuntimeError(t("prune_err_pb_changed"))
+            raise RuntimeError(f"{JETBOX_SUMMARIES_FILENAME} changed while reading")
         pb_entries = _parse_jetbox_summaries_pb_bytes(orig_pb_bytes)
         kept_chunks = [raw for _fn, k, raw in pb_entries if k not in remove_set]
         if len(kept_chunks) < len(pb_entries):
@@ -3441,14 +3443,14 @@ def prune_summaries_db(
         pb_replaced = False
         tmp_pb: Optional[Path] = None
         try:
+            # Stage and fsync the replacement .pb before the final probe and outside the SQLite write lock
+            # so neither the probe-to-replace window nor the locked commit section performs slow disk fsync.
+            if kept_pb_bytes is not None:
+                tmp_pb = _stage_pb_temp_file(jpb, kept_pb_bytes, orig_pb_mode)
             _verify_index_after_backup(
                 acp_dir, sdb_ident, orig_pb_bytes, orig_pb_ident, backup_name, t,
                 remove_set, cleaned_ids or set(),
             )
-            # Prepare and fsync the replacement .pb outside the SQLite write lock so the
-            # locked commit + rename critical section performs no slow disk fsync.
-            if kept_pb_bytes is not None:
-                tmp_pb = _stage_pb_temp_file(jpb, kept_pb_bytes, orig_pb_mode)
             sdb_uri = f"file:{urllib.parse.quote(sdb.resolve().as_posix(), safe='/')}?mode=rw"
             with closing(sqlite3.connect(sdb_uri, uri=True, timeout=5.0)) as conn:
                 try:
@@ -3465,14 +3467,16 @@ def prune_summaries_db(
                             batch,
                         )
                         deleted += cur.rowcount
+                    # Fail fast instead of blocking inside the signal-masked commit section (non-WAL readers
+                    # may trigger pb_only, which converges on retry for deleted/superseded/empty-shell rows).
                     conn.execute("PRAGMA busy_timeout=0")
                     # Replace .pb before conn.commit(): candidate discovery reads SQLite, so if commit
-                    # fails after .pb replacement, re-running cleanup converges cleanly.
+                    # fails after .pb replacement, re-running cleanup converges deleted/superseded/shell rows.
                     crit_sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
                     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, crit_sigs)
                     try:
+                        _verify_pb_unchanged(jpb, orig_pb_bytes, orig_pb_ident, backup_name, t)
                         if tmp_pb is not None:
-                            _verify_pb_unchanged(jpb, orig_pb_bytes, orig_pb_ident, backup_name, t)
                             os.replace(tmp_pb, jpb)
                             pb_replaced = True
                             tmp_pb = None
@@ -3495,9 +3499,12 @@ def prune_summaries_db(
             raise
         except (KeyboardInterrupt, Exception) as exc:
             interrupted = isinstance(exc, KeyboardInterrupt)
-            msg = t("err_interrupted") if interrupted else str(exc)
-            if pb_replaced and committed is None:
-                msg = t("prune_err_pb_only", err=msg)
+            if committed is not None and interrupted:
+                msg = t("prune_err_interrupted_committed", n=committed)
+            elif pb_replaced and committed is None:
+                msg = t("prune_err_pb_only", err=t("err_interrupted") if interrupted else str(exc))
+            else:
+                msg = t("err_interrupted") if interrupted else str(exc)
             raise SummariesPruneError(
                 msg, backup_name, interrupted=interrupted, fail_closed=isinstance(exc, ContractError),
                 committed_rows=committed or 0,
@@ -3611,18 +3618,20 @@ def build_plan(
     focus: Optional[Set[Path]] = None,
     mode: str = "full",
     target_uuids: Optional[Dict[Path, Set[str]]] = None,
+    probe_index: bool = True,
 ) -> Tuple[T3State, List[ProfileReport]]:
     userdata_dir = t3_home / "userdata"
     state_db, state = _open_verified_t3_state(userdata_dir)
     is_reverify = mode == "reverify"
     is_index = mode == "index"
+    do_index_probe = (not is_reverify) and (is_index or probe_index)
     owner_db = userdata_dir / OWNER_LOCK_FILENAME
-    owner_busy, owner_err = (False, None) if is_reverify else inspect_t3_owner_lock(userdata_dir)
-    check_owner_open = (not is_reverify) and owner_busy and (owner_err is None)
-    need_summaries = not is_reverify
+    owner_busy, owner_err = inspect_t3_owner_lock(userdata_dir) if do_index_probe else (False, None)
+    check_owner_open = do_index_probe and owner_busy and (owner_err is None)
+    need_summaries = do_index_probe
     need_session_handles = (not skip_lsof) and (not is_index)
     need_measure = not is_index
-    check_procs = not is_reverify
+    check_procs = do_index_probe
     profiles = discover_antigravity_profiles(userdata_dir)
     focused_profiles = [(pname, acp) for pname, acp in profiles if focus is None or acp in focus]
 
@@ -5130,8 +5139,8 @@ def run_interactive_menu(
                 do_prune_summaries = can_prune
                 can_toggle_prune = can_prune
             elif action_key == "summaries":
-                if snap.prunable_orphan_cnt == 0 and snap.busy_orphan_cnt > 0:
-                    # agy starts and exits more often than T3; re-probe before refusing a busy press.
+                if snap.prunable_orphan_cnt == 0 and (snap.busy_orphan_cnt > 0 or snap.unverified_orphan_cnt > 0):
+                    # agy and probes change more often than T3 itself; re-probe before refusing.
                     try:
                         paint_stage(tr("stage_refresh"))
                         reload_plan()
@@ -5236,6 +5245,7 @@ def _print_remote_write_identity(st: Style, tr: Translator, t3_home: Optional[Pa
 def confirm_execution(
     chosen: List[SessionRecord], *, prune_summaries: bool, orphan_summary_count: int,
     assume_yes: bool, st: Style, tr: Translator, t3_home: Optional[Path] = None,
+    index_skip_reasons: Sequence[str] = (),
 ) -> str:
     """Returns 'yes', 'no', or 'nontty'."""
     if assume_yes:
@@ -5256,8 +5266,11 @@ def confirm_execution(
         print("  " + tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))))
         for s in chosen:
             print(f"    • {st.dim(s.uuid[:8])}  {pad_left(format_bytes(s.size_bytes), 9)}  {truncate_width(session_title(s, tr), 42)}  {st.dim('[' + s.category + ']')}")
-    if prune_summaries:
+    if prune_summaries and orphan_summary_count > 0:
         print("  " + tr("v_confirm_idx", n=orphan_summary_count))
+    if prune_summaries:
+        for reason in index_skip_reasons:
+            print(f"  {st.yellow('⚠')} {sanitize_message_text(reason)}")
 
     prompt_key = "confirm_prune_prompt" if (not chosen and prune_summaries) else "confirm_trash_prompt"
     try:
@@ -6044,10 +6057,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_self_update(st, tr)
     t3_home = (args.t3_home if args.t3_home is not None else default_t3_home()).expanduser()
 
+    is_tui = args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty())
+    probe_index = is_tui or args.prune_summaries or (not args.skip_lsof)
+
     try:
         _, reports = build_plan(
             t3_home, include_superseded=args.include_superseded,
-            include_unknown=args.include_unknown, min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
+            include_unknown=args.include_unknown, min_age_hours=args.min_age,
+            skip_lsof=args.skip_lsof, probe_index=probe_index,
         )
     except ContractError as exc:
         print(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}", file=sys.stderr)
@@ -6056,7 +6073,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"{st.bold_red('ERROR: ')}{sanitize_message_text(str(exc))}", file=sys.stderr)
         return 1
 
-    if args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty()):
+    if is_tui:
         return run_interactive_menu(t3_home, reports, args, st, tr)
 
     print_report(reports, args, st, tr, t3_home)
@@ -6079,25 +6096,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
 
     chosen = [s for rep in reports for s in rep.sessions if s.selected]
-    snap_cli = build_menu_snapshot(reports)
-    est_orphans = estimate_pruned_summaries(reports, chosen, allowed_acps=snap_cli.ready_acps)
+    est_orphans = 0
+    cli_idx_skips: List[str] = []
+    if args.prune_summaries:
+        snap_cli = build_menu_snapshot(reports)
+        est_orphans = estimate_pruned_summaries(reports, chosen, allowed_acps=snap_cli.ready_acps)
+        chosen_acps = {s.acp_dir for s in chosen}
+        for rep in reports:
+            if not rep.orphan_summary_ids and not rep.summaries_read_error and rep.acp_dir not in chosen_acps:
+                continue
+            reason = _index_skip_reason(rep, tr)
+            if reason:
+                cli_idx_skips.append(reason)
     if not chosen and not (args.prune_summaries and est_orphans > 0):
-        printed_skip = False
-        if args.prune_summaries:
-            for rep in reports:
-                if not rep.orphan_summary_ids and not rep.summaries_read_error:
-                    continue
-                reason = _index_skip_reason(rep, tr)
-                if reason:
-                    print(f"\n  {st.yellow('⚠')} {sanitize_message_text(reason)}")
-                    printed_skip = True
-        if not printed_skip:
+        if cli_idx_skips:
+            for reason in cli_idx_skips:
+                print(f"\n  {st.yellow('⚠')} {sanitize_message_text(reason)}")
+        else:
             print("\n" + tr("no_work"))
         return 0
 
     confirm_res = confirm_execution(
         chosen, prune_summaries=args.prune_summaries, orphan_summary_count=est_orphans,
-        assume_yes=args.yes, st=st, tr=tr, t3_home=t3_home,
+        assume_yes=args.yes, st=st, tr=tr, t3_home=t3_home, index_skip_reasons=cli_idx_skips,
     )
     if confirm_res == "nontty":
         return 1
