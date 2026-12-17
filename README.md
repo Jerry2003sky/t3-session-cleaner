@@ -45,7 +45,7 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
 
 - **Standard clean** — cleans deleted threads past the 24h cooldown.
 - **Deep clean** — cleans all deleted threads (ignoring cooldown) plus **superseded** segments and their subagents (older native sessions left after a rewind, `/clear`, or failed resume; subagent artifacts are moved to Trash too).
-- **Prune index** — removes stale `conversation_summaries.db` rows (and matching `jetbox_summaries_proto.pb` cache entries) once T3 Code is completely closed.
+- **Prune index** — removes stale `conversation_summaries.db` rows (and matching `jetbox_summaries_proto.pb` cache entries) for any profile with no active Antigravity (`agy`) session, even while T3 Code stays open.
 - **Unlinked sessions** — sessions on disk with no T3 thread record; never auto-cleaned (pick via **Select manually…** or CLI `--include-unknown`; blocked for a profile if its `conversation_summaries.db` cannot be read).
 
 | Key | Action |
@@ -53,7 +53,7 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
 | `↑` / `↓` or `j` / `k` | Move cursor / scroll |
 | `Space` | Toggle session selection (picker) |
 | `a` / `n` / `s` | Select all deleted / clear / show active (picker) |
-| `p` | Toggle `conversation_summaries.db` sync (when T3 is closed) |
+| `p` | Toggle `conversation_summaries.db` sync (when `agy` is idle) |
 | `Enter` | Confirm / open view (`y` quick-confirms on confirm screen) |
 | `r` | Rescan disk & T3 running status |
 | `l` | Switch English / 中文 live |
@@ -66,7 +66,7 @@ t3-session-cleaner -n                                        # Read-only preview
 t3-session-cleaner -n -v                                     # Preview including active protected sessions
 t3-session-cleaner --apply                                   # Clean deleted sessions older than 24h (to Trash)
 t3-session-cleaner --apply --min-age 0 --include-superseded  # Deep clean via CLI
-t3-session-cleaner --apply --prune-summaries                 # Also prune stale index rows (requires T3 closed)
+t3-session-cleaner --apply --prune-summaries                 # Also prune stale index rows (requires agy idle)
 t3-session-cleaner --update                                  # Update to the latest GitHub Release (SHA-256 verified)
 t3-session-cleaner --lang en -n                              # Override display language for one run
 ```
@@ -91,11 +91,11 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 
 ## Safety & Restore
 
-- **Minimal scope** — only manages `conversations/`, `brain/`, `annotations/`, and (when T3 is closed) `conversation_summaries.db` + `jetbox_summaries_proto.pb` under T3's Antigravity profile. Directories such as `implicit/` are never touched.
+- **Minimal scope** — only manages `conversations/`, `brain/`, `annotations/`, and (when `agy` is idle) `conversation_summaries.db` + `jetbox_summaries_proto.pb` under T3's Antigravity profile. Directories such as `implicit/` are never touched.
 - **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open file handles, and enforces a **24h cooldown**.
 - **Readable deleted titles** — when T3 scrubs a deleted thread's title to `"Deleted thread"`, recovers the original title from `nativeMetadata.title` or `conversation_summaries.db` for safer review.
 - **One-bundle Trash & restore** — moves cleaned files into a single timestamped folder in system Trash (macOS Trash or Linux `~/.local/share/Trash`) with `manifest.json` and a conflict-safe `restore.sh`.
-- **No live DB writes** — `conversation_summaries.db` and `jetbox_summaries_proto.pb` are never modified while T3 or `agy` is running; any index change backs up a WAL-merged snapshot (plus original `.pb` when synced) + `restore.sh` to Trash first.
+- **Safe live-T3 index pruning** — `conversation_summaries.db` and `jetbox_summaries_proto.pb` can be pruned while T3 Code stays open (e.g. headless Linux servers or while running other agents) as long as the target profile has no active `agy` process or open index handles (with PID-namespace visibility verified via `server-owner.sqlite`); any index change backs up a WAL-merged snapshot (+ original `.pb` and `restore.sh`) to Trash first.
 - **Same-account execution** — run as the OS account owning T3/agy data (do **not** use `sudo`); ownership mismatches on T3 state, profile staging parent, managed directories, or index files refuse writes (exit `2`, not bypassed by `--skip-lsof`).
 - **Usage stats note** — T3 Code's Antigravity Usage view scans local session `.db` files; cleaning old sessions may reduce historical token and cost totals on the next rescan.
 
@@ -121,8 +121,8 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 4. **TOCTOU re-check** — re-verifies T3 state, ownership, category, `mtime`, cooldown, and open handles immediately before touching disk.
 5. **Restorable Trash bundle &amp; safe DB syncing**:
    - **Files**: staged and moved as one timestamped bundle into Trash (`/usr/bin/trash` on macOS; private `0700` same-filesystem FreeDesktop Trash v1.0 on Linux, or `gio trash` across filesystems; when `gio` is unavailable or rejects a mount, point `XDG_DATA_HOME` to a private directory on the data filesystem) with `manifest.json` and a non-overwriting UUID-grouped `restore.sh` (auto-rolls back on failure or `Ctrl-C`; preserves the staging bundle with `restore.sh` if rollback cannot complete).
-   - **Index safety**: `conversation_summaries.db` and `jetbox_summaries_proto.pb` are never touched while T3 (`server-owner.sqlite` read-only lock check — never bypassed by `--skip-lsof` — plus `statev2.sqlite` handles) or `agy` is running or while `.t3-clean-staging` has leftovers or cannot be inspected (on Linux, a missing `server-owner.sqlite` also blocks index mutation; standalone `agy` processes outside T3 that are invisible to `/proc` are not covered by `server-owner.sqlite`). CLI mode requires explicit `--prune-summaries`; TUI session cleanups automatically sync only the sessions cleaned in that run when T3 is completely closed (toggleable via `p`; pre-existing stale rows stay for the dedicated **Prune index** action). Before any mutation, the tool verifies the SQLite single-table / no-trigger / no-FK contract and the `.pb` top-level wire schema (preserving surviving entries bit-for-bit via atomic replace), backs up a consistent WAL-merged snapshot (+ original `.pb` and merge-safe `restore.sh`, which validates `.pb` and re-checks the owner lock / handles before writing) to Trash, and re-checks the owner lock and staging directory right before writing.
-   - **Concurrent changes and partial writes**: Each profile is rechecked before and after backup. If a selected row no longer qualifies or SQLite detects a concurrent commit during backup, pruning stops for that profile. If SQLite commits but the cache update cannot be confirmed, the error reports the committed row count and backup name. Quit T3 and check the backup before restoring.
+   - **Index safety**: `conversation_summaries.db` and `jetbox_summaries_proto.pb` are mutated per profile only when no `agy` process references the profile (`cmdline` is the primary guard, as idle `agy` may hold no SQLite fds on Linux), no other process holds index handles, `.t3-clean-staging` is clean and inspectable, and `server-owner.sqlite` visibility is verified (when T3 holds `server-owner.sqlite`, the probe must see another process holding it in the same PID namespace; missing `server-owner.sqlite` on Linux also fails closed; `--skip-lsof` skips only session-file handle checks and never bypasses index probes; standalone `agy` started solely via `GEMINI_HOME`/`ANTIGRAVITY_GEMINI_DIR` without profile path in `argv` or open handles is outside `cmdline` detection). CLI mode requires explicit `--prune-summaries`; TUI session cleanups automatically sync only the sessions cleaned in that run for idle profiles (toggleable via `p`; pre-existing stale rows stay for **Prune index**). Before any mutation, the tool verifies the SQLite single-table / no-trigger / no-FK contract and `.pb` wire schema, backs up a consistent WAL-merged snapshot (+ original `.pb` and merge-safe `restore.sh`, which still requires T3 completely closed) to Trash, and re-verifies probes, ownership, and staging right before writing.
+   - **Concurrent changes and partial writes**: Each profile is rechecked before and after backup. If a selected row no longer qualifies, SQLite detects a concurrent commit (`PRAGMA data_version`), or `.pb` identity/bytes drift right before replacement, pruning aborts for that profile. Replacement `.pb` bytes are staged and `fsync`ed outside the SQLite write lock, then `os.replace` runs immediately before `conn.commit()` under blocked `SIGINT`/`SIGTERM`/`SIGHUP` (a tiny narrow race remains if T3 spawns `agy` between the final probe and replace); if `.pb` updates but SQLite commit fails, re-running cleanup converges automatically, and the Trash backup preserves the full pre-change state.
    - **Index pruning scope**: a row is pruned only when inactive, unbacked by files on disk, **and** matching at least one of:
      - marked deleted or superseded in T3 (including recursively expanded subagents and `/swarm` workers of deleted or superseded threads);
      - an empty shell row (`step_count = 0` and empty `title`, e.g. `t3-antigravity-setup-*` probe entries);

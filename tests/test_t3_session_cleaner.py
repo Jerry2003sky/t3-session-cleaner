@@ -956,26 +956,44 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertNotEqual(r_missing.returncode, 0)
         self.assertFalse(sdb.exists())
 
-    def test_r07_statev2_lsof_blocks_index_prune_even_without_agy(self):
+    def test_r07_agy_handle_and_probe_error_block_index_prune_while_statev2_open_allows_it(self):
         t = self.root / "t_r07"
         orphans = ("33333333-3333-3333-3333-000000000001",)
         acps, _ = make_fixture(t, del_sizes=(), orphan_ids=orphans)
         state_db = t / "userdata" / "statev2.sqlite"
+        sdb = acps[0] / "conversation_summaries.db"
 
-        # Spawn helper holding ONLY statev2.sqlite open (no agy, no profile path)
-        holder = subprocess.Popen(
+        # (1) Holding ONLY statev2.sqlite open (no agy, no index handles) no longer marks Antigravity busy.
+        state_holder = subprocess.Popen(
             [sys.executable, "-c", f"import sys, time; f = open({str(state_db)!r}, 'rb'); print('READY', flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(state_holder.stdout.readline().strip(), "READY")
+            _, reps_s = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            snap_s = mod.build_menu_snapshot(reps_s)
+            self.assertFalse(snap_s.profiles_busy, "Open statev2.sqlite alone must not block index prune")
+        finally:
+            state_holder.terminate()
+            state_holder.wait(timeout=3)
+            state_holder.stdout.close()
+            state_holder.stderr.close()
+
+        # (2) Holding conversation_summaries.db open blocks index prune without touching the DB.
+        holder = subprocess.Popen(
+            [sys.executable, "-c", f"import sys, time; f = open({str(sdb)!r}, 'rb'); print('READY', flush=True); time.sleep(30)"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
             self.assertEqual(holder.stdout.readline().strip(), "READY")
             _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
             snap = mod.build_menu_snapshot(reps)
-            self.assertTrue(snap.profiles_busy, "Open statev2.sqlite must mark T3 as busy")
+            self.assertTrue(snap.profiles_busy, "Open conversation_summaries.db must mark profile busy")
 
             r_skip = subprocess.run([str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries"], env=self.env, capture_output=True, text=True)
             self.assertEqual(r_skip.returncode, 0)
-            c = sqlite3.connect(acps[0] / "conversation_summaries.db")
+            self.assertIn("Antigravity (agy)", r_skip.stdout)
+            c = sqlite3.connect(sdb)
             self.assertEqual(c.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
             c.close()
         finally:
@@ -1000,14 +1018,14 @@ class TestT3SessionCleaner(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(r_bad.returncode, 2)
-        c = sqlite3.connect(acps[0] / "conversation_summaries.db")
+        c = sqlite3.connect(sdb)
         self.assertEqual(c.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
         c.close()
 
         # Once holder exits, tool's own read-only connections must NOT trigger false positive
         r_ok = subprocess.run([str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries"], env=self.env, capture_output=True, text=True)
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
-        c = sqlite3.connect(acps[0] / "conversation_summaries.db")
+        c = sqlite3.connect(sdb)
         self.assertEqual(c.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
         c.close()
 
@@ -1636,25 +1654,27 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(r4b.returncode, 0, r4b.stdout + r4b.stderr)
         self.assertFalse((acps4b[0] / "conversations" / f"{del4b[0]}.db").exists())
 
-        # (5) statev2.sqlite lsof error skips index prune even if acp_dir lsof succeeds
+        # (5) Visibility probe error on locked server-owner.sqlite skips index prune even if acp_dir lsof succeeds
         t_r07 = self.root / "t_r22_r07"
         orphans = ("33333333-3333-3333-3333-000000000001",)
         acps7, _ = make_fixture(t_r07, del_sizes=(), orphan_ids=orphans)
         _, reps7 = mod.build_plan(t_r07, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
         out7, err7 = io.StringIO(), io.StringIO()
-        def _fake_state_err_probes(_db, *, profile_inodes, **_kw):
-            return False, "simulated statev2 lsof error", {acp: (set(), False, None) for acp in profile_inodes}, {}
+        def _fake_vis_err_probes(_db, *, profile_inodes, **_kw):
+            return False, "simulated visibility lsof error", {acp: (set(), False, None) for acp in profile_inodes}, {}
 
-        with mock.patch.object(mod, "inspect_plan_probes", side_effect=_fake_state_err_probes):
+        with mock.patch.object(mod, "inspect_t3_owner_lock", return_value=(True, None)), mock.patch.object(
+            mod, "inspect_plan_probes", side_effect=_fake_vis_err_probes
+        ):
             with redirect_stdout(out7), redirect_stderr(err7):
                 mod.execute_cleanup(t_r07, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=mod.Translator("en"))
         c7 = sqlite3.connect(acps7[0] / "conversation_summaries.db")
         self.assertEqual(c7.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
         c7.close()
 
-        # (6) build_menu_snapshot treats t3_lsof_error as busy
+        # (6) build_menu_snapshot treats index_visibility_error as busy/unverified
         rep_lsof_err = mod.ProfileReport(
-            profile_name="aaaa", acp_dir=acps7[0], t3_db_open=False, t3_lsof_error="lsof failed"
+            profile_name="aaaa", acp_dir=acps7[0], index_visibility_error="lsof failed", proc_checked=True
         )
         self.assertTrue(mod.build_menu_snapshot([rep_lsof_err]).profiles_busy)
 
@@ -1839,10 +1859,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         # Part A: T3 busy skips index sync; pressing 'r' after T3 exits unlocks Prune index
         t = self.root / "t_tui_busy"
         acps, del_ids = make_fixture(t, del_sizes=(4096,), del_age_hours=2.0)
-        state_db = t / "userdata" / "statev2.sqlite"
+        sdb = acps[0] / "conversation_summaries.db"
 
         holder = subprocess.Popen(
-            [sys.executable, "-c", f"import sys, time; f = open({str(state_db)!r}, 'rb'); print('READY', flush=True); time.sleep(30)"],
+            [sys.executable, "-c", f"import sys, time; f = open({str(sdb)!r}, 'rb'); print('READY', flush=True); time.sleep(30)"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -1858,8 +1878,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                 cols=92,
                 rows=26,
                 steps=[
-                    (b"\r", "T3 running: 1 matching index row(s) kept"),
-                    (b"y", "1 · T3 running"),
+                    (b"\r", "Antigravity running: 1 matching index row(s) kept"),
+                    (b"y", "1 · Antigravity running"),
                     stop_holder,
                     (b"r", "1 · Ready"),
                     (b"\x1b[A\x1b[A\r", "Prune ~1 stale index"),
@@ -1875,8 +1895,8 @@ class TestT3SessionCleaner(unittest.TestCase):
             holder.stderr.close()
 
         self.assertEqual(rc, 0)
-        self.assertIn("T3 running: 1 matching index row(s) kept", strip_ansi(caps[1].split("\x1b[H")[-1]))
-        self.assertIn("1 · T3 running", strip_ansi(caps[2].split("\x1b[H")[-1]))
+        self.assertIn("Antigravity running: 1 matching index row(s) kept", strip_ansi(caps[1].split("\x1b[H")[-1]))
+        self.assertIn("1 · Antigravity running", strip_ansi(caps[2].split("\x1b[H")[-1]))
         self.assertIn("1 · Ready", strip_ansi(caps[4].split("\x1b[H")[-1]))
         self.assertIn("Pruned 1 stale index", strip_ansi(caps[6].split("\x1b[H")[-1]))
         self.assertFalse((acps[0] / "conversations" / f"{del_ids[0]}.db").exists())
@@ -2545,7 +2565,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                     sess_inodes.setdefault(k, set()).add(uid)
             return mod._linux_inspect_plan_probes(
                 db_path,
-                check_state_open=True,
+                check_owner_open=True,
                 profile_inodes={acp: sess_inodes},
                 need_summaries=True,
                 need_session_handles=True,
@@ -2601,13 +2621,13 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual([s.uuid for s in approved], [u_cwd])
             self.assertEqual([s.uuid for s, _ in blocked], [u_open])
 
-        # Missing /proc fails closed across state, handles, and process probes.
+        # Missing /proc fails closed across visibility, handles, and process probes.
         missing_proc = self.root / "no_such_proc"
         is_open_m, f_err_m, per_p_m, procs_m = _linux_probe(state_db, missing_proc)
         _, s_open_m, err_m = per_p_m[acp]
         self.assertTrue(s_open_m)
         self.assertIsNotNone(err_m)
-        self.assertTrue(is_open_m)
+        self.assertFalse(is_open_m)
         self.assertIsNotNone(f_err_m)
         proc_m, proc_err_m = procs_m[acp.parent]
         self.assertTrue(proc_m)
@@ -2929,7 +2949,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(mod.curl_bin_path(), custom_curl)
 
     def test_owner_lock_guards_index_prune_backup_window_and_restore(self):
-        # (1) Locked server-owner.sqlite blocks index prune & restore even with empty fake /proc and --skip-lsof.
+        # (1) Locked server-owner.sqlite held by an invisible process (empty fake /proc) blocks index prune even with --skip-lsof.
         t = self.root / "t_owner_lock"
         u_active = "11111111-1111-1111-1111-111111111111"
         u_orphan = "33333333-3333-3333-3333-000000000001"
@@ -2951,7 +2971,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 os.environ, {"T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False
             ):
                 _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
-                self.assertTrue(reps[0].t3_db_open)
+                self.assertIn("invisible process", reps[0].index_visibility_error or "")
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = mod.execute_cleanup(
@@ -2959,14 +2979,14 @@ class TestT3SessionCleaner(unittest.TestCase):
                         st=mod.make_style(True), tr=mod.Translator("en"),
                     )
                 self.assertEqual(rc, 0)
-                self.assertIn("in use by T3", buf.getvalue())
+                self.assertIn("cannot verify Antigravity is idle", buf.getvalue())
                 conn = sqlite3.connect(sdb)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 3)
                 conn.close()
         finally:
             self._stop_holder(holder)
 
-        # (2) After release, prune succeeds; locking again blocks both Linux and macOS restore.sh.
+        # (2) After release, prune succeeds; locking again blocks restore.sh (restore remains strict).
         xdg_data = self.root / "xdg_owner_restore"
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
             os.environ,
@@ -3006,8 +3026,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             clear=False,
         ):
             _, reps_nl = mod.build_plan(t_nolock, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
-            self.assertFalse(reps_nl[0].t3_db_open)
-            self.assertIsNotNone(reps_nl[0].t3_lsof_error)
+            self.assertIsNotNone(reps_nl[0].index_visibility_error)
             self.assertIsNone(reps_nl[0].lsof_error)
             chosen_nl = [s for s in reps_nl[0].sessions if s.selected]
             self.assertEqual(len(chosen_nl), 1)
@@ -3017,7 +3036,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             )
             self.assertEqual(out_nl.cleaned_count, 1)
             self.assertEqual(out_nl.pruned_rows, 0)
-            self.assertTrue(any("cannot verify T3 is closed" in line for line in out_nl.stdout_lines))
+            self.assertTrue(any("cannot verify Antigravity is idle" in line for line in out_nl.stdout_lines))
 
         # Removing or symlinking server-owner.sqlite blocks probe and generated Linux restore.sh.
         owner_db.unlink()
@@ -3047,7 +3066,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         with mock.patch.object(sys, "platform", "darwin"):
             self.assertEqual(mod.inspect_t3_owner_lock(t_nolock / "userdata"), (False, None))
 
-        # (4) T3 acquiring owner lock DURING backup blocks write on both macOS and Linux, preserving backup & DB/pb.
+        # (4) Invisible owner lock acquired DURING backup blocks write on both macOS and Linux, preserving backup & DB/pb.
         for plat in ("darwin", "linux"):
             t_win = self.root / f"t_backup_win_{plat}"
             win_trash = self.root / f"trash_win_{plat}"
@@ -3066,16 +3085,23 @@ class TestT3SessionCleaner(unittest.TestCase):
                 holder_box.append(self._spawn_owner_lock_holder(owner_w))
                 return bname
 
+            def fake_invisible_probes(_db, *, profile_inodes, check_procs=False, **_kw):
+                per_p = {acp: (set(), False, None) for acp in profile_inodes}
+                procs = {acp.parent: (False, None) for acp in profile_inodes} if check_procs else {}
+                return False, None, per_p, procs
+
             try:
                 with mock.patch.object(sys, "platform", plat), mock.patch.dict(
                     os.environ, {"T3_CLEAN_TRASH_BIN": str(win_stub)}, clear=False
                 ), mock.patch.object(
                     mod, "send_bundle_to_trash", side_effect=send_then_start_t3
+                ), mock.patch.object(
+                    mod, "inspect_plan_probes", side_effect=fake_invisible_probes
                 ):
                     with self.assertRaises(mod.SummariesPruneError) as ctx_w:
-                        mod.prune_summaries_db(acp_w, [u_orphan], skip_lsof=True, tr=mod.Translator("zh"))
-                self.assertIn("备份期间检测到 T3 Code 已启动", ctx_w.exception.reason)
-                self.assertNotIn("started during backup", ctx_w.exception.reason)
+                        mod.prune_summaries_db(acp_w, [u_orphan], tr=mod.Translator("zh"))
+                self.assertIn("备份后无法确认 Antigravity 是否已空闲", ctx_w.exception.reason)
+                self.assertIn("invisible process", ctx_w.exception.reason)
                 self.assertTrue(ctx_w.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
                 self.assertTrue((win_trash / ctx_w.exception.backup_name).is_dir())
                 conn_w = sqlite3.connect(sdb_w)
@@ -3109,7 +3135,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 {"T3_CLEAN_TRASH_BIN": str(plat_stub), "T3_CLEAN_PROC_ROOT": str(fake_proc)},
                 clear=False,
             ):
-                deleted, removed_pb, backup_name = mod.prune_summaries_db(acp, [u_orphan], skip_lsof=True)
+                deleted, removed_pb, backup_name = mod.prune_summaries_db(acp, [u_orphan])
             self.assertEqual((deleted, removed_pb), (1, 1))
             bdir = plat_trash / backup_name
             restore_sh = bdir / "restore.sh"
@@ -3217,7 +3243,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertIn("无法确认状态", full_tui)
             self.assertIn("server-owner.sqlite not found", full_tui)
             self.assertNotIn("正在运行", full_tui)
-            self.assertNotIn("需退出 T3", full_tui)
+            self.assertNotIn("需结束 agy", full_tui)
 
     def test_probe_failures_report_unverified_not_running(self):
         u_active = "11111111-1111-1111-1111-111111111111"
@@ -3235,33 +3261,31 @@ class TestT3SessionCleaner(unittest.TestCase):
             os.environ, {"T3_CLEAN_PROC_ROOT": str(missing_proc)}, clear=False
         ):
             _, reps_p = mod.build_plan(t_proc, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
-            self.assertFalse(reps_p[0].t3_db_open)
             self.assertFalse(reps_p[0].summaries_open)
-            self.assertIsNotNone(reps_p[0].t3_lsof_error)
             self.assertIsNotNone(reps_p[0].lsof_error)
             snap_p = mod.build_menu_snapshot(reps_p)
             self.assertFalse(snap_p.profiles_in_use)
             self.assertIsNotNone(snap_p.profiles_unverified_reason)
             self.assertTrue(snap_p.profiles_busy)
-            for lang, exp_unv, bad_run in (("zh", "无法确认状态", "运行中"), ("en", "Unverified", "T3 running")):
+            for lang, exp_unv, bad_run in (("zh", "无法确认状态", "运行中"), ("en", "Unverified", "Antigravity running")):
                 card = "\n".join(mod._render_home_card(snap_p, "24", 84, mod.make_style(True), mod.Translator(lang)))
                 self.assertIn(exp_unv, card)
                 self.assertNotIn(bad_run, card)
             self.assertEqual(mod.can_prune_summaries_now(reps_p, snap_p, [], only_cleaned=False), (False, 1, "unverified"))
 
-            # Contrast: holding owner lock with unreadable /proc still reports explicit in-use.
+            # Contrast: holding owner lock with unreadable /proc still reports unverified (cannot prove visibility).
             holder = self._spawn_owner_lock_holder(t_proc / "userdata" / "server-owner.sqlite")
             try:
-                _, reps_busy = mod.build_plan(t_proc, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
-                snap_busy = mod.build_menu_snapshot(reps_busy)
-                self.assertTrue(reps_busy[0].t3_db_open)
-                self.assertTrue(snap_busy.profiles_in_use)
-                self.assertEqual(mod.can_prune_summaries_now(reps_busy, snap_busy, [], only_cleaned=False), (False, 1, "busy"))
+                _, reps_unv_lock = mod.build_plan(t_proc, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+                snap_unv_lock = mod.build_menu_snapshot(reps_unv_lock)
+                self.assertFalse(snap_unv_lock.profiles_in_use)
+                self.assertIsNotNone(reps_unv_lock[0].index_visibility_error)
+                self.assertEqual(mod.can_prune_summaries_now(reps_unv_lock, snap_unv_lock, [], only_cleaned=False), (False, 1, "unverified"))
             finally:
                 self._stop_holder(holder)
 
         if sys.platform.startswith("linux"):
-            for lang, exp_notice, bad_txt in (("zh", "无法确认", "需退出 T3"), ("en", "Cannot verify", "Quit T3")):
+            for lang, exp_notice, bad_txt in (("zh", "无法确认", "需结束 agy"), ("en", "Cannot verify", "Stop agy")):
                 rc_pty, caps = run_pty(
                     [str(SCRIPT), "--t3-home", str(t_proc), "--lang", lang, "--no-color", "-i"],
                     env={**self.env, "T3_CLEAN_PROC_ROOT": str(missing_proc)},
@@ -3273,10 +3297,10 @@ class TestT3SessionCleaner(unittest.TestCase):
                 self.assertNotIn(bad_txt, full)
             self.assertEqual(hashlib.sha256(sdb_p.read_bytes()).hexdigest(), sdb_p_hash)
 
-        # (2) macOS without owner lock: lsof failing after backup reports unverified; actual open reports started/open.
+        # (2) macOS without owner lock: lsof failing after backup reports unverified; actual index handle open reports started/open.
         for lang, exp_err_sub, exp_open_sub in (
-            ("zh", "备份后无法确认 T3 是否已退出", "备份期间检测到 T3 Code 已启动或文件被占用"),
-            ("en", "cannot verify T3 is closed after backup", "T3 Code started during backup"),
+            ("zh", "备份后无法确认 Antigravity 是否已空闲", "备份期间检测到 Antigravity 已启动或索引文件被占用"),
+            ("en", "cannot verify Antigravity is idle after backup", "Antigravity started or index files opened during backup"),
         ):
             t_mac = self.root / f"t_mac_post_{lang}"
             mac_trash = self.root / f"trash_mac_post_{lang}"
@@ -3291,10 +3315,12 @@ class TestT3SessionCleaner(unittest.TestCase):
 
             def fake_lsof_fail_after_backup(_db, *, profile_inodes, check_procs=False, **_kw):
                 # Succeed during preview and re-scan; fail once the backup bundle has landed in Trash.
+                if any(mac_trash.iterdir()):
+                    per_p = {acp: (set(), True, "lsof exited with code 2") for acp in profile_inodes}
+                    procs = {acp.parent: (False, None) for acp in profile_inodes} if check_procs else {}
+                    return False, "lsof exited with code 2", per_p, procs
                 per_p = {acp: (set(), False, None) for acp in profile_inodes}
                 procs = {acp.parent: (False, None) for acp in profile_inodes} if check_procs else {}
-                if any(mac_trash.iterdir()):
-                    return True, "lsof exited with code 2", per_p, procs
                 return False, None, per_p, procs
 
             with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
@@ -3320,15 +3346,15 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(hashlib.sha256(jpb_m.read_bytes()).hexdigest(), jpb_m_hash)
             self.assertEqual(len(list(mac_trash.iterdir())), 1)
 
-            # Contrast: statev2.sqlite actually open after backup reports started/open.
-            def fake_state_open_probes(_db, *, profile_inodes, **_kw):
-                return True, None, {acp: (set(), True, "lsof unavailable") for acp in profile_inodes}, {}
+            # Contrast: conversation_summaries.db actually open after backup reports started/open.
+            def fake_summary_open_probes(_db, *, profile_inodes, **_kw):
+                return False, None, {acp: (set(), True, None) for acp in profile_inodes}, {}
 
             with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
                 os.environ, {"T3_CLEAN_TRASH_BIN": str(mac_stub)}, clear=False
-            ), mock.patch.object(mod, "inspect_plan_probes", side_effect=fake_state_open_probes):
+            ), mock.patch.object(mod, "inspect_plan_probes", side_effect=fake_summary_open_probes):
                 with self.assertRaises(mod.SummariesPruneError) as ctx_open:
-                    mod.prune_summaries_db(acp_m, [u_orphan], skip_lsof=False, tr=mod.Translator(lang))
+                    mod.prune_summaries_db(acp_m, [u_orphan], tr=mod.Translator(lang))
             self.assertIn(exp_open_sub, ctx_open.exception.reason)
             self.assertEqual(hashlib.sha256(sdb_m.read_bytes()).hexdigest(), sdb_m_hash)
 
@@ -3371,7 +3397,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 self.assertTrue(snap_ps.profiles_busy)
                 self.assertEqual(mod.can_prune_summaries_now(reps_ps, snap_ps, [], only_cleaned=False), (False, 1, "unverified"))
 
-                for lang, exp_unv, bad_busy in (("zh", "无法确认 T3 是否已退出", "正在使用中"), ("en", "cannot verify T3 is closed", "in use by T3")):
+                for lang, exp_unv, bad_busy in (("zh", "无法确认 Antigravity 是否已空闲", "正被运行中的"), ("en", "cannot verify Antigravity is idle", "in use by Antigravity")):
                     out_ps = mod._run_cleanup(
                         t_ps, [], prune_summaries=True, skip_lsof=False,
                         st=mod.make_style(True), tr=mod.Translator(lang),
@@ -3381,29 +3407,27 @@ class TestT3SessionCleaner(unittest.TestCase):
                     self.assertIn(exp_unv, joined_ps)
                     self.assertNotIn(bad_busy, joined_ps)
 
-                # Held owner lock with broken/failing ps still reports explicit running without crashing.
-                holder_ps = self._spawn_owner_lock_holder(t_ps / "userdata" / "server-owner.sqlite")
-                try:
-                    _, reps_ps_busy = mod.build_plan(t_ps, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
-                    snap_ps_busy = mod.build_menu_snapshot(reps_ps_busy)
-                    self.assertTrue(snap_ps_busy.profiles_in_use)
-                    self.assertEqual(mod.can_prune_summaries_now(reps_ps_busy, snap_ps_busy, [], only_cleaned=False), (False, 1, "busy"))
-                finally:
-                    self._stop_holder(holder_ps)
-
         if sys.platform == "darwin":
             broken_dir = self.root / "broken_ps_bin"
-            holder_pty = self._spawn_owner_lock_holder(t_ps / "userdata" / "server-owner.sqlite")
+            # Open summaries DB handle with broken ps still reports explicit Antigravity running without crashing.
+            sdb_holder = subprocess.Popen(
+                [sys.executable, "-c", f"import sys, time; f = open({str(sdb_ps)!r}, 'rb'); print('READY', flush=True); time.sleep(30)"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
             try:
+                self.assertEqual(sdb_holder.stdout.readline().strip(), "READY")
                 rc_pty, caps = run_pty(
                     [str(SCRIPT), "--t3-home", str(t_ps), "--lang", "en", "--no-color", "-i"],
                     env={**self.env, "PATH": f"{broken_dir}:{self.env['PATH']}"},
                     steps=[(b"q", None)],
                 )
                 self.assertEqual(rc_pty, 0)
-                self.assertIn("T3 running", "\n".join(strip_ansi(c) for c in caps))
+                self.assertIn("Antigravity running", "\n".join(strip_ansi(c) for c in caps))
             finally:
-                self._stop_holder(holder_pty)
+                sdb_holder.terminate()
+                sdb_holder.wait(timeout=3)
+                sdb_holder.stdout.close()
+                sdb_holder.stderr.close()
         self.assertEqual(hashlib.sha256(sdb_ps.read_bytes()).hexdigest(), sdb_ps_hash)
 
     def test_prune_summaries_guards_symlink_identity_pb_drift_and_agy_after_backup(self):
@@ -3425,7 +3449,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         sdb_sym.symlink_to(ext_db)
         ext_hash = hashlib.sha256(ext_db.read_bytes()).hexdigest()
         with self.assertRaises(mod.ContractError):
-            mod.prune_summaries_db(acp_sym, [u_orphan], skip_lsof=True)
+            mod.prune_summaries_db(acp_sym, [u_orphan])
         self.assertEqual(hashlib.sha256(ext_db.read_bytes()).hexdigest(), ext_hash)
 
         # (2) Post-backup drift: .pb modified, agy started, sdb removed/replaced/symlinked, or connect failure.
@@ -3479,7 +3503,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 mod, "is_profile_in_use_by_process", side_effect=fake_proc
             ), mock.patch("sqlite3.connect", side_effect=fake_connect):
                 with self.assertRaises(mod.SummariesPruneError) as ctx:
-                    mod.prune_summaries_db(acp, [u_orphan], skip_lsof=True, tr=mod.Translator("en"))
+                    mod.prune_summaries_db(acp, [u_orphan], tr=mod.Translator("en"))
 
             self.assertTrue(ctx.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
             if scenario == "pb_modified":
@@ -3520,7 +3544,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
             with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=backup_then_appear):
                 with self.assertRaises(mod.SummariesPruneError) as ctx_app:
-                    mod.prune_summaries_db(acp_a, [u_orphan], skip_lsof=True, tr=mod.Translator("en"))
+                    mod.prune_summaries_db(acp_a, [u_orphan], tr=mod.Translator("en"))
             self.assertTrue(ctx_app.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
             self.assertIn("changed during backup", ctx_app.exception.reason)
             self.assertEqual(hashlib.sha256(sdb_a.read_bytes()).hexdigest(), sdb_a_hash)
@@ -3531,7 +3555,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         t_no_pb = self.root / "t_no_pb_ok"
         acps_np, _ = make_fixture(t_no_pb, del_sizes=(), orphan_ids=(u_orphan,))
-        deleted_np, removed_pb_np, bname_np = mod.prune_summaries_db(acps_np[0], [u_orphan], skip_lsof=True)
+        deleted_np, removed_pb_np, bname_np = mod.prune_summaries_db(acps_np[0], [u_orphan])
         self.assertEqual((deleted_np, removed_pb_np), (1, 0))
         self.assertTrue(bname_np.startswith("t3-session-cleaner-summaries-backup-"))
 
@@ -3811,10 +3835,10 @@ class TestT3SessionCleaner(unittest.TestCase):
             os.environ, {"PATH": f"{bad_bin_dir}:{os.environ['PATH']}"}, clear=False
         ):
             s_open, s_err, per_p, _ = mod.inspect_plan_probes(
-                state_db, mode="full", check_state_open=True, profile_inodes={acp: {}},
+                state_db, mode="full", check_owner_open=True, profile_inodes={acp: {}},
                 need_summaries=True, need_session_handles=True, check_procs=False,
             )
-            self.assertTrue(s_open)
+            self.assertFalse(s_open)
             self.assertTrue(s_err)
             uuids, sum_open, p_err = per_p[acp]
             self.assertEqual(uuids, set())
@@ -3830,7 +3854,6 @@ class TestT3SessionCleaner(unittest.TestCase):
                 t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False
             )
             self.assertIn("lsof not found", reps_missing[0].lsof_error or "")
-            self.assertIn("lsof not found", reps_missing[0].t3_lsof_error or "")
             self.assertTrue(reps_missing[0].proc_checked)
             self.assertIn("ps not found", reps_missing[0].proc_error or "")
             self.assertTrue(mod.build_menu_snapshot(reps_missing).profiles_busy)
@@ -3898,7 +3921,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         stub = make_stub_trash(self.root / "bin_restore_cols", trash_dir)
         fake_proc = self._make_fake_proc("fake_proc_restore_cols")
         with mock.patch.dict(os.environ, {"T3_CLEAN_TRASH_BIN": str(stub), "T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False):
-            deleted, removed_pb, bname = mod.prune_summaries_db(acp, [u_orphan], cleaned_ids={u_orphan}, skip_lsof=True)
+            deleted, removed_pb, bname = mod.prune_summaries_db(acp, [u_orphan], cleaned_ids={u_orphan})
         self.assertEqual((deleted, removed_pb), (1, 1))
         restore_sh = trash_dir / bname / "restore.sh"
         run_env = {**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)}
@@ -4524,7 +4547,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
     def test_interrupt_summaries_commit_close_pb_window_and_tui_130_log_flush(self):
         u_orph = "33333333-3333-3333-3333-000000000001"
-        for stage in ("commit", "close", "pb_write"):
+        for stage in ("commit", "close", "pb_stage"):
             t_idx = self.root / f"t_int_idx_{stage}"
             acps_i, _ = make_fixture(t_idx, del_sizes=(), orphan_ids=(u_orph,), multi_profile=True)
             for acp_i in acps_i:
@@ -4557,18 +4580,25 @@ class TestT3SessionCleaner(unittest.TestCase):
                 return conn
 
             patch_pb = mock.patch.object(
-                mod, "_write_bytes_atomic", side_effect=KeyboardInterrupt()
-            ) if stage == "pb_write" else mock.patch.object(mod, "_write_bytes_atomic", wraps=mod._write_bytes_atomic)
+                mod, "_stage_pb_temp_file", side_effect=KeyboardInterrupt()
+            ) if stage == "pb_stage" else mock.patch.object(mod, "_stage_pb_temp_file", wraps=mod._stage_pb_temp_file)
             with mock.patch("sqlite3.connect", side_effect=patched_connect), patch_pb:
                 out_i = mod._run_cleanup(
                     t_idx, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en")
                 )
             self.assertEqual(out_i.exit_code, 130, f"[{stage}] expected 130, stderr={out_i.stderr_lines}")
             self.assertNotIn(signal.SIGINT, signal.pthread_sigmask(signal.SIG_BLOCK, []))
-            self.assertEqual(out_i.pruned_rows, 1)
-            self.assertIn("committed deletion of 1 row", " ".join(out_i.stderr_lines))
-            self.assertTrue(any(kind == "err" and "committed" in msg for kind, msg in out_i.display_items))
             err_i = "\n".join(out_i.stderr_lines)
+            if stage == "pb_stage":
+                # Interrupted while staging temp .pb before DB write: zero rows committed, DB untouched.
+                self.assertEqual(out_i.pruned_rows, 0)
+                self.assertIn(u_orph, mod.read_summary_index(acps_i[0])[1])
+            else:
+                # Both .pb replace and DB commit completed before SIGINT delivery: no false partial-commit warning.
+                self.assertEqual(out_i.pruned_rows, 1)
+                self.assertNotIn("commit failed", err_i)
+                self.assertNotIn(u_orph, mod.read_summary_index(acps_i[0])[1])
+                self.assertEqual((acps_i[0] / mod.JETBOX_SUMMARIES_FILENAME).read_bytes(), b"")
             self.assertIn("t3-session-cleaner-summaries-backup-", err_i, f"[{stage}] stderr missing backup name: {err_i}")
             # Profile 2 must not be touched after profile 1 was interrupted.
             self.assertEqual((acps_i[1] / "conversation_summaries.db").read_bytes(), p2_sdb_before)
@@ -5997,9 +6027,9 @@ class TestT3SessionCleaner(unittest.TestCase):
             text = own + (f"p{os.getpid() + 1}\nf5\nn/data/conversations/{uid}.db\nf6\nn/data/{other}\n" if other else "")
             _, parsed = mod._darwin_parse_lsof_batch(
                 text,
-                state_canon=None,
-                state_ident=None,
-                check_state_open=False,
+                owner_canon=None,
+                owner_ident=None,
+                check_owner_open=False,
                 profile_specs=specs,
                 need_summaries=True,
                 need_session_handles=True,
@@ -6055,7 +6085,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=update_after_backup):
             with self.assertRaises(mod.SummariesPruneError) as ctx:
-                mod.prune_summaries_db(acp, [uid], cleaned_ids={uid}, skip_lsof=True)
+                mod.prune_summaries_db(acp, [uid], cleaned_ids={uid})
         self.assertIn("conversation_summaries.db changed", ctx.exception.reason)
         self.assertTrue((self.trash_dir / ctx.exception.backup_name / db.name).is_file())
         self.assertEqual(mod.read_summary_index(acp)[1][uid].step_count, 7)
@@ -6136,15 +6166,49 @@ class TestT3SessionCleaner(unittest.TestCase):
         pb = acps[0] / mod.JETBOX_SUMMARIES_FILENAME
         original = self._pb_summary_entry(uid, b"old")
         pb.write_bytes(original)
-        with mock.patch.object(mod, "_write_bytes_atomic", side_effect=OSError("disk full")):
+
+        # (1) Staging temp .pb failure aborts before mutating SQLite or original .pb.
+        with mock.patch.object(mod, "_stage_pb_temp_file", side_effect=OSError("disk full")):
+            out_stage = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        self.assertEqual(out_stage.exit_code, 1)
+        self.assertIn(uid, mod.read_summary_index(acps[0])[1])
+        self.assertEqual(pb.read_bytes(), original)
+        self.assertEqual(out_stage.pruned_rows, 0)
+
+        # (2) Commit failure AFTER .pb replace reports retryable pb-only error; re-running converges cleanly.
+        real_connect = sqlite3.connect
+
+        class FailCommitConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, key):
+                return getattr(self._inner, key)
+
+            def commit(self):
+                raise sqlite3.OperationalError("simulated commit failure")
+
+        def fail_rw_connect(db_target, *a, **kw):
+            conn = real_connect(db_target, *a, **kw)
+            if "mode=rw" in str(db_target) and "conversation_summaries.db" in str(db_target):
+                return FailCommitConn(conn)
+            return conn
+
+        with mock.patch("sqlite3.connect", side_effect=fail_rw_connect):
             out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(out.exit_code, 1)
-        self.assertNotIn(uid, mod.read_summary_index(acps[0])[1])
-        self.assertEqual(pb.read_bytes(), original)
-        self.assertEqual(out.pruned_rows, 1)
-        self.assertIn("committed", " ".join(out.stderr_lines))
-        self.assertTrue(any(kind == "err" and "committed" in msg and pb.name in msg for kind, msg in out.display_items))
+        self.assertIn(uid, mod.read_summary_index(acps[0])[1])
+        self.assertEqual(pb.read_bytes(), b"")
+        self.assertEqual(out.pruned_rows, 0)
+        self.assertIn("Re-run cleanup", " ".join(out.stderr_lines))
+        self.assertTrue(any(kind == "err" and pb.name in msg and "commit failed" in msg for kind, msg in out.display_items))
         self.assertIn("t3-session-cleaner-summaries-backup-", " ".join(out.stdout_lines + out.stderr_lines))
+
+        # Re-running converges cleanly without manual restore.
+        out_retry = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        self.assertEqual((out_retry.exit_code, out_retry.pruned_rows), (0, 1), out_retry.stderr_lines)
+        self.assertNotIn(uid, mod.read_summary_index(acps[0])[1])
+        self.assertEqual(pb.read_bytes(), b"")
 
     def test_post_backup_staging_recheck_blocks_index_mutation(self):
         u_act = "11111111-1111-1111-1111-111111111111"
@@ -6830,9 +6894,9 @@ class TestT3SessionCleaner(unittest.TestCase):
             _FakeProc(1, fake_out, ""),
             None,
             is_global=False,
-            state_canon=mod._canonical_fs_path(state_db),
-            state_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
-            check_state_open=True,
+            owner_canon=mod._canonical_fs_path(state_db),
+            owner_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
+            check_owner_open=True,
             profile_specs=specs,
             need_summaries=True,
             need_session_handles=True,
@@ -6840,19 +6904,19 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual((s_open, s_err), (True, None))
         self.assertEqual(per_p[acp], ({del_ids[0]}, True, None))
 
-        # (2) Non-empty stderr (e.g. unreadable dir warning when -w is NOT passed) must fail closed on both state & profile.
+        # (2) Non-empty stderr (e.g. unreadable dir warning when -w is NOT passed) must fail closed on both owner & profile.
         s_open2, s_err2, per_p2 = mod._darwin_finish_lsof_batch(
             _FakeProc(1, "", "lsof: WARNING: can't opendir: Permission denied\n"),
             None,
             is_global=False,
-            state_canon=mod._canonical_fs_path(state_db),
-            state_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
-            check_state_open=True,
+            owner_canon=mod._canonical_fs_path(state_db),
+            owner_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
+            check_owner_open=True,
             profile_specs=specs,
             need_summaries=True,
             need_session_handles=True,
         )
-        self.assertTrue(s_open2)
+        self.assertFalse(s_open2)
         self.assertIn("Permission denied", s_err2 or "")
         self.assertIn("Permission denied", per_p2[acp][2] or "")
 
@@ -6861,14 +6925,14 @@ class TestT3SessionCleaner(unittest.TestCase):
             _FakeProc(1, "", ""),
             None,
             is_global=True,
-            state_canon=mod._canonical_fs_path(state_db),
-            state_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
-            check_state_open=True,
+            owner_canon=mod._canonical_fs_path(state_db),
+            owner_ident=(st_db.st_dev & 0xFFFFFFFF, st_db.st_ino),
+            check_owner_open=True,
             profile_specs=specs,
             need_summaries=True,
             need_session_handles=True,
         )
-        self.assertTrue(s_open3)
+        self.assertFalse(s_open3)
         self.assertIn("exited with code 1", s_err3 or "")
         self.assertIn("exited with code 1", per_p3[acp][2] or "")
 
@@ -6950,27 +7014,27 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertNotIn(u_lower, state.active_uuids)
 
     def test_linux_single_pass_plan_probes_and_ps_short_circuit(self):
-        # (1) _index_usage short-circuits ps when t3_db_open or summaries_open is True while preserving lsof error.
+        # (1) _index_usage short-circuits ps when summaries_open is True while preserving lsof error.
         t = self.root / "t_linux_batch"
         acps, del_ids = make_fixture(t, del_sizes=(512,), multi_profile=True)
-        rep_busy = mod.ProfileReport("p0", acps[0], t3_db_open=True, lsof_error="kept lsof err")
+        rep_busy = mod.ProfileReport("p0", acps[0], summaries_open=True, lsof_error="kept lsof err")
         with mock.patch.object(mod, "is_profile_in_use_by_process", side_effect=AssertionError("ps must short-circuit")):
             self.assertEqual(mod._index_usage(rep_busy), (True, "kept lsof err"))
 
-        # (2) Linux single-pass /proc scan detects statev2, multi-profile summaries/sessions/cmdline, and skips sessions in index mode.
+        # (2) Linux single-pass /proc scan detects owner_db, multi-profile summaries/sessions/cmdline, and skips sessions in index mode.
         fake_proc = self.root / "fake_proc_batch"
         (fake_proc / str(os.getpid()) / "fd").mkdir(parents=True)
         pid_dir = fake_proc / "424242"
         (pid_dir / "fd").mkdir(parents=True)
-        state_db = t / "userdata" / "statev2.sqlite"
-        os.symlink(str(state_db.resolve()), pid_dir / "fd" / "3")
+        owner_db = t / "userdata" / "server-owner.sqlite"
+        os.symlink(str(owner_db.resolve()), pid_dir / "fd" / "3")
         os.symlink(str((acps[0] / "conversation_summaries.db").resolve()), pid_dir / "fd" / "4")
         os.symlink(str((acps[1] / "conversations" / f"{del_ids[0]}.db").resolve()), pid_dir / "fd" / "5")
         (pid_dir / "cmdline").write_bytes(f"agy\x00--profile={acps[1].parent}\x00".encode("utf-8"))
 
         s_open, s_err, per_p, procs = mod._linux_inspect_plan_probes(
-            state_db,
-            check_state_open=True,
+            owner_db,
+            check_owner_open=True,
             profile_inodes={acps[0]: {}, acps[1]: {}},
             need_summaries=True,
             need_session_handles=False,
@@ -6984,8 +7048,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(procs[acps[1].parent], (True, None))
 
         _, _, per_p_full, _ = mod._linux_inspect_plan_probes(
-            state_db,
-            check_state_open=True,
+            owner_db,
+            check_owner_open=True,
             profile_inodes={acps[0]: {}, acps[1]: {}},
             need_summaries=True,
             need_session_handles=True,
@@ -7098,9 +7162,9 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         _, parsed_own_only = mod._darwin_parse_lsof_batch(
             f"p{os.getpid()}\nf9\nn{canon_acp}/brain/{del_ids[0]}\n",
-            state_canon=None,
-            state_ident=None,
-            check_state_open=False,
+            owner_canon=None,
+            owner_ident=None,
+            check_owner_open=False,
             profile_specs=specs,
             need_summaries=False,
             need_session_handles=True,
@@ -7109,9 +7173,9 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         _, parsed_u2028 = mod._darwin_parse_lsof_batch(
             own_and_u2028_out,
-            state_canon=None,
-            state_ident=None,
-            check_state_open=False,
+            owner_canon=None,
+            owner_ident=None,
+            check_owner_open=False,
             profile_specs=specs,
             need_summaries=False,
             need_session_handles=True,
@@ -7155,6 +7219,179 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(out_int.exit_code, 130)
         self.assertEqual(out_int.cleaned_count, 1)
         self.assertTrue(any("t3-session-cleaner-" in line for line in out_int.stdout_lines))
+
+    def test_live_t3_owner_visibility_proof_allows_idle_and_blocks_invisible_or_agy(self):
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        jpb_orig = self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp")
+
+        # (1) T3 holds server-owner.sqlite lock AND is visible in the same PID namespace with no agy -> index prune succeeds!
+        t_vis = self.root / "t_live_t3_vis"
+        acps_v, _ = make_fixture(t_vis, del_sizes=(), orphan_ids=(u_orphan,))
+        acp_v = acps_v[0]
+        owner_v = t_vis / "userdata" / "server-owner.sqlite"
+        sdb_v = acp_v / "conversation_summaries.db"
+        jpb_v = acp_v / mod.JETBOX_SUMMARIES_FILENAME
+        jpb_v.write_bytes(jpb_orig)
+
+        holder_vis = self._spawn_owner_lock_holder(owner_v)
+        try:
+            _, reps_v = mod.build_plan(t_vis, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            self.assertIsNone(reps_v[0].index_visibility_error)
+            snap_v = mod.build_menu_snapshot(reps_v)
+            self.assertFalse(snap_v.profiles_busy)
+            self.assertEqual(snap_v.prunable_orphan_cnt, 1)
+            out_v = mod._run_cleanup(t_vis, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=mod.Translator("en"))
+            self.assertEqual((out_v.exit_code, out_v.pruned_rows), (0, 1), out_v.stderr_lines)
+            self.assertNotIn(u_orphan, mod.read_summary_index(acp_v)[1])
+            self.assertEqual(jpb_v.read_bytes(), self._pb_summary_entry(u_active, b"act"))
+        finally:
+            self._stop_holder(holder_vis)
+
+        # (2) Linux: visible T3 owner fd + agy process present ONLY in cmdline (zero index fds) -> blocked as busy.
+        t_cmd = self.root / "t_linux_cmdline_only"
+        acps_c, _ = make_fixture(t_cmd, del_sizes=(), orphan_ids=(u_orphan,))
+        acp_c = acps_c[0]
+        owner_c = t_cmd / "userdata" / "server-owner.sqlite"
+        fake_proc = self._make_fake_proc("fake_proc_vis_cmdline")
+        t3_pid = str(os.getpid() + 60001)
+        (fake_proc / t3_pid / "fd").mkdir(parents=True)
+        (fake_proc / t3_pid / "fd" / "25").symlink_to(owner_c.resolve())
+        agy_pid = str(os.getpid() + 60002)
+        (fake_proc / agy_pid / "fd").mkdir(parents=True)
+        (fake_proc / agy_pid / "cmdline").write_bytes(
+            b"agy\x00acp\x00--gemini-dir\x00" + str(acp_c.parent.resolve()).encode("utf-8") + b"\x00"
+        )
+
+        holder_c = self._spawn_owner_lock_holder(owner_c)
+        try:
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+                os.environ, {"T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False
+            ):
+                _, reps_c = mod.build_plan(t_cmd, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+                self.assertIsNone(reps_c[0].index_visibility_error)
+                self.assertFalse(reps_c[0].summaries_open)
+                self.assertTrue(reps_c[0].proc_in_use)
+                snap_c = mod.build_menu_snapshot(reps_c)
+                self.assertEqual((snap_c.prunable_orphan_cnt, snap_c.busy_orphan_cnt), (0, 1))
+                # Even with --skip-lsof, index safety probes still run and refuse to mutate the DB!
+                out_c = mod._run_cleanup(t_cmd, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                self.assertEqual((out_c.exit_code, out_c.pruned_rows), (0, 0))
+                self.assertIn(u_orphan, mod.read_summary_index(acp_c)[1])
+                self.assertTrue(any("Antigravity (agy)" in line for line in out_c.stdout_lines))
+
+                # Removing agy while keeping visible T3 owner fd unblocks Linux prune even with --skip-lsof.
+                shutil.rmtree(fake_proc / agy_pid)
+                out_c2 = mod._run_cleanup(t_cmd, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                self.assertEqual((out_c2.exit_code, out_c2.pruned_rows), (0, 1), out_c2.stderr_lines)
+                self.assertNotIn(u_orphan, mod.read_summary_index(acp_c)[1])
+        finally:
+            self._stop_holder(holder_c)
+
+    def test_multi_profile_partial_busy_and_tui_busy_enter_rescan(self):
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        t_mp = self.root / "t_mp_partial"
+        acps, _ = make_fixture(t_mp, del_sizes=(), orphan_ids=(u_orphan,), multi_profile=True)
+        acp_a, acp_b = acps
+
+        # Profile A has an agy process referencing its profile dir; Profile B is idle.
+        agy_a = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; print('READY', flush=True); time.sleep(30)",
+             "--gemini-dir", str(acp_a.parent.resolve())],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(agy_a.stdout.readline().strip(), "READY")
+            _, reps = mod.build_plan(t_mp, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
+            snap = mod.build_menu_snapshot(reps)
+            self.assertEqual((snap.prunable_orphan_cnt, snap.busy_orphan_cnt), (1, 1))
+            self.assertIn(acp_b, snap.ready_acps)
+            self.assertIn(acp_a, snap.busy_acps)
+            self.assertEqual(mod.can_prune_summaries_now(reps, snap, [], only_cleaned=False), (True, 1, None))
+
+            card_zh = "\n".join(mod._render_home_card(snap, "24", 92, mod.make_style(True), mod.Translator("zh")))
+            card_en = "\n".join(mod._render_home_card(snap, "24", 92, mod.make_style(True), mod.Translator("en")))
+            self.assertIn("1 可清理 · 1 占用", card_zh)
+            self.assertIn("1 ready · 1 busy", card_en)
+
+            out = mod._run_cleanup(t_mp, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=mod.Translator("en"))
+            self.assertEqual((out.exit_code, out.pruned_rows), (0, 1), out.stderr_lines)
+            self.assertIn(u_orphan, mod.read_summary_index(acp_a)[1])
+            self.assertNotIn(u_orphan, mod.read_summary_index(acp_b)[1])
+            self.assertTrue(any("Antigravity (agy)" in line for line in out.stdout_lines))
+        finally:
+            agy_a.terminate()
+            agy_a.wait(timeout=3)
+            agy_a.stdout.close()
+            agy_a.stderr.close()
+
+        # TUI: when the only profile is busy with agy, stopping agy and pressing Enter on "Prune index" auto-rescans into confirm.
+        t_tui = self.root / "t_tui_busy_enter"
+        acps_t, _ = make_fixture(t_tui, del_sizes=(), orphan_ids=(u_orphan,))
+        acp_t = acps_t[0]
+        agy_t = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; print('READY', flush=True); time.sleep(30)",
+             "--gemini-dir", str(acp_t.parent.resolve())],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(agy_t.stdout.readline().strip(), "READY")
+
+            def stop_agy(_proc, _master):
+                agy_t.terminate()
+                agy_t.wait(timeout=3)
+
+            rc, caps = run_pty(
+                [str(SCRIPT), "--t3-home", str(t_tui), "--lang", "en"],
+                self.env,
+                cols=92,
+                rows=26,
+                steps=[
+                    # Initial cursor lands on View details (idx 4) when top 3 items are disabled; move up 2 to Prune index (idx 2).
+                    (b"\x1b[A\x1b[A", "Antigravity running"),
+                    stop_agy,
+                    (b"\r", "Prune ~1 stale index"),
+                    (b"y", "Pruned 1 stale index"),
+                    b"q",
+                ],
+            )
+            self.assertEqual(rc, 0)
+            self.assertNotIn(u_orphan, mod.read_summary_index(acp_t)[1])
+        finally:
+            if agy_t.poll() is None:
+                agy_t.terminate()
+                agy_t.wait(timeout=3)
+            agy_t.stdout.close()
+            agy_t.stderr.close()
+
+    def test_pb_last_moment_drift_before_replace_aborts_and_cleans_temp(self):
+        u_active = "11111111-1111-1111-1111-111111111111"
+        u_orphan = "33333333-3333-3333-3333-000000000001"
+        u_new = "33333333-3333-3333-3333-000000000009"
+        t = self.root / "t_pb_last_drift"
+        acps, _ = make_fixture(t, del_sizes=(), orphan_ids=(u_orphan,))
+        acp = acps[0]
+        jpb = acp / mod.JETBOX_SUMMARIES_FILENAME
+        orig_pb = self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp")
+        drifted_pb = orig_pb + self._pb_summary_entry(u_new, b"new")
+        jpb.write_bytes(orig_pb)
+
+        orig_stage = mod._stage_pb_temp_file
+
+        def stage_then_drift(path: Path, data: bytes, mode: int) -> Path:
+            tmp = orig_stage(path, data, mode)
+            # Simulate an agy writer mutating .pb right after temp staging, before critical-section os.replace.
+            jpb.write_bytes(drifted_pb)
+            return tmp
+
+        with mock.patch.object(mod, "_stage_pb_temp_file", side_effect=stage_then_drift):
+            with self.assertRaises(mod.SummariesPruneError) as ctx:
+                mod.prune_summaries_db(acp, [u_orphan], tr=mod.Translator("en"))
+        self.assertIn("jetbox_summaries_proto.pb changed", ctx.exception.reason)
+        self.assertEqual(ctx.exception.committed_rows, 0)
+        self.assertEqual(jpb.read_bytes(), drifted_pb)
+        self.assertIn(u_orphan, mod.read_summary_index(acp)[1])
+        self.assertEqual(list(acp.glob(".t3-clean-*")), [])
 
 
 if __name__ == "__main__":

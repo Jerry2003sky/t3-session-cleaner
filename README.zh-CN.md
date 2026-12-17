@@ -45,7 +45,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 
 - **标准清理** — 清理超过 24 小时冷静期的已删对话。
 - **彻底清理** — 清理全部已删对话（忽略冷静期）以及撤回、`/clear` 或恢复失败后留下的**旧版会话**及其子代理（子代理自身产物会一并移入废纸篓）。
-- **清理索引** — 在 T3 Code 完全退出后移除 `conversation_summaries.db` 失效记录（并同步清理 `jetbox_summaries_proto.pb` 对应缓存）。
+- **清理索引** — 在目标 Profile 无活跃 Antigravity（`agy`）会话时移除 `conversation_summaries.db` 失效记录（并同步清理 `jetbox_summaries_proto.pb` 对应缓存），无需退出 T3 Code。
 - **未关联会话** — 磁盘上无对应 T3 线程记录的会话，默认绝不自动清理（可在「自定义勾选…」或 CLI `--include-unknown` 中手动挑选；若对应 Profile 的 `conversation_summaries.db` 读取失败则会暂禁清理）。
 
 | 按键 | 功能 |
@@ -53,7 +53,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 | `↑` / `↓` 或 `j` / `k` | 移动光标 / 滚动 |
 | `Space` | 勾选 / 取消会话（自定义勾选页） |
 | `a` / `n` / `s` | 全选已删 / 清空 / 显示或隐藏活跃（自定义勾选页） |
-| `p` | 开关 `conversation_summaries.db` 索引同步（需 T3 已退出） |
+| `p` | 开关 `conversation_summaries.db` 索引同步（需无活跃 `agy`） |
 | `Enter` | 确认 / 打开视图（确认页可按 `y` 快捷确认） |
 | `r` | 原地重新扫描磁盘与 T3 运行状态 |
 | `l` | 实时切换中 / 英文界面 |
@@ -66,7 +66,7 @@ t3-session-cleaner -n                                        # 只读预览
 t3-session-cleaner -n -v                                     # 预览并展开全部活跃保护会话
 t3-session-cleaner --apply                                   # 清理超过 24h 冷静期的已删会话（移入废纸篓）
 t3-session-cleaner --apply --min-age 0 --include-superseded  # CLI 彻底清理（含冷静期内与旧版会话）
-t3-session-cleaner --apply --prune-summaries                 # 同步清理失效索引（需先退出 T3 Code）
+t3-session-cleaner --apply --prune-summaries                 # 同步清理失效索引（需无活跃 agy 会话）
 t3-session-cleaner --update                                  # 拉取最新 GitHub Release 并校验 SHA-256
 t3-session-cleaner --lang zh -n                              # 单次指定显示语言
 ```
@@ -91,11 +91,11 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 
 ## 安全机制与还原
 
-- **最小管理范围** — 仅检查和管理 T3 Antigravity 目录下的 `conversations/`、`brain/`、`annotations/` 及（T3 退出时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录。
+- **最小管理范围** — 仅检查和管理 T3 Antigravity 目录下的 `conversations/`、`brain/`、`annotations/` 及（无活跃 `agy` 时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录。
 - **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理与 `/swarm` worker、进行中的上下文交接/传输与待执行任务、正在占用的文件，外加默认 **24 小时冷静期**。
 - **保留可读原标题** — 当 T3 将已删对话标题清洗为 `"Deleted thread"` 时，自动回退读取 `nativeMetadata.title` 或 `conversation_summaries.db` 中的原标题，方便清理前核对。
 - **单包进废纸篓，一键还原** — 每次清理打包为单个时间戳目录移入系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash`），内置 `manifest.json` 与防冲突 `restore.sh`。
-- **T3 运行中绝不改库** — 只要 T3 或 `agy` 仍在运行就绝不修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`；改库前必先将完整 WAL 合并快照（同步改写时含原 `.pb`）与 `restore.sh` 备份进废纸篓。
+- **支持不退出 T3 安全清索引** — 只要目标 Profile 没有活跃的 `agy` 进程或索引文件占用句柄（并通过 `server-owner.sqlite` 验证同 PID namespace 进程可见性），即使 T3 Code 保持运行（如 Linux 无头常驻服务或正运行其他 agent）也可安全清理 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`；改库前必先将完整 WAL 合并快照（含原 `.pb` 与 `restore.sh`）备份进废纸篓。
 - **同账号执行保护** — 须使用实际运行 T3/agy 的系统账号执行（**切勿使用 `sudo`**）；检测到状态库、暂存父目录、受管理目录或索引文件属主与当前账号不一致时直接拒绝写入（退出码 `2`，`--skip-lsof` 无法绕过）。
 - **用量统计说明** — T3 Code 的 Antigravity 用量页面从本地会话 `.db` 文件扫描汇总；清理旧会话后，下次扫描可能会减少历史 token 与费用统计。
 
@@ -121,8 +121,8 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 4. **动手前实时复检** — 落盘前重新核对 T3 状态、目录属主、类别变化、文件 `mtime`、冷静期与文件占用，避免竞争条件（TOCTOU）。
 5. **单包废纸篓与安全索引同步**：
    - **文件清理**：打包成单个带时间戳目录移入废纸篓（macOS 经 `/usr/bin/trash`；Linux 同分区使用归属当前用户的私有 `0700` FreeDesktop Trash v1.0 目录原子落盘，跨分区仅用 `gio trash`；无 `gio` 或挂载点拒收时可将 `XDG_DATA_HOME` 指到数据所在分区的私有目录），内含 `manifest.json` 与按 UUID 整组防冲突的 `restore.sh`（失败或按 `Ctrl-C` 中断时自动回滚；回滚未能完成时保留暂存目录与 `restore.sh`，绝不删原件）。
-   - **索引保护**：只要 T3 主进程（只读检查 `server-owner.sqlite` 独占锁且不受 `--skip-lsof` 影响，辅以 `statev2.sqlite` 句柄检测）或 `agy` 仍在运行，或 `.t3-clean-staging` 存在残留或无法检查，绝不修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`（Linux 缺少 `server-owner.sqlite` 时同样拒改索引；脱离 T3 独立运行且 `/proc` 不可见的 `agy` 不在 `server-owner.sqlite` 覆盖范围内）。CLI 模式需显式传入 `--prune-summaries`；TUI 清理会话在确认 T3 已完全退出时，默认仅同步删除本次清理会话对应的条目（可按 `p` 关闭，既有失效索引交由「清理索引」单独处理）。改写前会校验 SQLite 单表/无触发器/无外键契约以及 `.pb` 顶层 wire 结构（保留条目逐字节原样原子替换），将完整 WAL 合并备份（同步改写时含原 `.pb` 与增量 `restore.sh`，还原前先校验 `.pb` 并复查所有权锁与文件占用）送入废纸篓，并在写入前再次复查所有权锁与暂存目录。
-   - **并发变化与部分写入**：逐个 Profile 在备份前后复检。备份后若候选记录不再符合清理条件，或检测到备份期间有其他连接提交了数据库更改，则停止清理该 Profile 的索引。若 SQLite 已提交但无法确认缓存更新完成，错误信息会说明已删除的行数，并列出备份包名。还原前请先退出 T3 并核对备份。
+   - **索引保护**：逐 Profile 判定，仅当目标 Profile 无 `agy` 进程引用（以 `cmdline` 为主防线，因 Linux 上空闲 `agy` 可能不持有 SQLite fd）、无其他进程打开索引句柄、`.t3-clean-staging` 干净且可检查，且通过 `server-owner.sqlite` 进程可见性证明时才允许修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`（若 T3 锁定了 `server-owner.sqlite`，探测必须能在同 PID namespace 中看到其持有者；Linux 缺少 `server-owner.sqlite` 时仍按 Fail-Closed 拒改；`--skip-lsof` 仅跳过会话文件句柄检查，永不绕过索引探测；仅通过 `GEMINI_HOME`/`ANTIGRAVITY_GEMINI_DIR` 环境变量手动启动且无打开句柄的独立 `agy` 不在 `cmdline` 检测范围内）。CLI 模式需显式传入 `--prune-summaries`；TUI 清理会话默认仅对空闲 Profile 同步删除本次清理会话对应的条目（可按 `p` 关闭，既有失效索引交由「清理索引」处理）。改写前校验 SQLite 单表/无触发器/无外键契约与 `.pb` wire 结构，将完整 WAL 合并备份（含原 `.pb` 与增量 `restore.sh`，其中还原脚本仍要求完全退出 T3）送入废纸篓，并在写入前复查全部探测、属主与暂存目录。
+   - **并发变化与部分写入**：逐个 Profile 在备份前后复检；候选失效、SQLite 检测到并发提交（`PRAGMA data_version`）或替换前 `.pb` 身份/字节变化均立即中止。新 `.pb` 临时文件先在写锁外落盘并 `fsync`，随后在屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP` 的临界区内先 `os.replace` 替换 `.pb` 再执行 `conn.commit()`（最终复检至替换间存在极窄理论窗口）；若 `.pb` 已更新而 SQLite 提交失败，重新运行清理即可自动收敛，废纸篓备份亦保留完整原件。
    - **索引清理条件**：仅清理不活跃、磁盘无对应文件、**且**满足以下之一的索引行：
      - T3 中标记为已删或旧版会话（含已删与旧版会话递归展开的子代理与 `/swarm` worker）；
      - 空壳行（`step_count = 0` 且 `title` 为空，例如 T3 探测产生的 `t3-antigravity-setup-*` 记录）；
