@@ -532,7 +532,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 b"\x1b[A\x1b[A\x1b[A\r",
                 b"l",
                 b"\x1b",
-                b"r",
+                (b"r", "Rescanned"),
                 b"q",
             ],
         )
@@ -2536,10 +2536,30 @@ class TestT3SessionCleaner(unittest.TestCase):
         (my_fd / "3").symlink_to(state_db.resolve())
         (fake_proc / str(os.getpid()) / "cmdline").write_bytes(str(acp.parent.resolve()).encode())
 
-        open_uuids, summaries_open, err = mod._linux_inspect_open_handles(acp, fake_proc)
+        def _linux_probe(db_path: Path, proc_dir: Path):
+            sess_inodes = {}
+            for uid, paths in mod.scan_disk_sessions(acp).items():
+                keys = set()
+                mod.measure_paths(paths, inode_sink=keys)
+                for k in keys:
+                    sess_inodes.setdefault(k, set()).add(uid)
+            return mod._linux_inspect_plan_probes(
+                db_path,
+                check_state_open=True,
+                profile_inodes={acp: sess_inodes},
+                need_summaries=True,
+                need_session_handles=True,
+                check_procs=True,
+                proc_root=proc_dir,
+            )
+
+        is_open, f_err, per_p, procs = _linux_probe(state_db, fake_proc)
+        open_uuids, summaries_open, err = per_p[acp]
         self.assertIsNone(err)
         self.assertTrue(summaries_open)
         self.assertEqual(open_uuids, {u_open, u_cwd, u_del_fd})
+        self.assertEqual((is_open, f_err), (True, None))
+        self.assertEqual(procs[acp.parent], (True, None))
 
         # Verify build_plan and live re-verification both protect alias-held and cwd-held sessions.
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
@@ -2553,21 +2573,18 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertTrue(reps_locked[0].summaries_open)
             self.assertEqual([s for s in reps_locked[0].sessions if s.selected], [])
 
-        is_open, f_err = mod._linux_inspect_file_open(state_db, fake_proc)
-        self.assertIsNone(f_err)
-        self.assertTrue(is_open)
-        self.assertEqual(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc), (True, None))
-
         # Removing other PIDs clears busy state while self PID still exists; session becomes selectable again.
         shutil.rmtree(fake_proc / other_pid)
         shutil.rmtree(fake_proc / cwd_pid)
-        open_uuids2, summaries_open2, err2 = mod._linux_inspect_open_handles(acp, fake_proc)
+        is_open2, f_err2, per_p2, procs2 = _linux_probe(state_db, fake_proc)
+        open_uuids2, summaries_open2, err2 = per_p2[acp]
         self.assertIsNone(err2)
         self.assertFalse(summaries_open2)
         self.assertEqual(open_uuids2, set())
-        self.assertEqual(mod._linux_inspect_file_open(state_db, fake_proc), (False, None))
-        self.assertEqual(mod._linux_inspect_file_open(t / "userdata" / "missing.sqlite", fake_proc), (False, None))
-        self.assertEqual(mod._linux_is_profile_in_use_by_process(acp.parent, fake_proc), (False, None))
+        self.assertEqual((is_open2, f_err2), (False, None))
+        self.assertEqual(procs2[acp.parent], (False, None))
+        is_open_miss, f_err_miss, _, _ = _linux_probe(t / "userdata" / "missing.sqlite", fake_proc)
+        self.assertEqual((is_open_miss, f_err_miss), (False, None))
 
         # Opening alias after preview is caught by live reverify_before_execute.
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
@@ -2584,15 +2601,15 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual([s.uuid for s in approved], [u_cwd])
             self.assertEqual([s.uuid for s, _ in blocked], [u_open])
 
-        # Missing /proc fails closed across all three probes.
+        # Missing /proc fails closed across state, handles, and process probes.
         missing_proc = self.root / "no_such_proc"
-        _, s_open_m, err_m = mod._linux_inspect_open_handles(acp, missing_proc)
+        is_open_m, f_err_m, per_p_m, procs_m = _linux_probe(state_db, missing_proc)
+        _, s_open_m, err_m = per_p_m[acp]
         self.assertTrue(s_open_m)
         self.assertIsNotNone(err_m)
-        is_open_m, f_err_m = mod._linux_inspect_file_open(state_db, missing_proc)
         self.assertTrue(is_open_m)
         self.assertIsNotNone(f_err_m)
-        proc_m, proc_err_m = mod._linux_is_profile_in_use_by_process(acp.parent, missing_proc)
+        proc_m, proc_err_m = procs_m[acp.parent]
         self.assertTrue(proc_m)
         self.assertIsNotNone(proc_err_m)
 
@@ -3778,10 +3795,11 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(mod.is_profile_in_use_by_process(pdir_real), (True, None))
 
     def test_probe_oserror_trash_still_exists_and_self_update_keeps_0700(self):
-        # (1) Broken lsof and gio binaries return structured errors instead of raw OSError crashes.
+        # (1) Broken/missing lsof, missing ps, and broken gio return structured fail-closed errors on the production path.
         t = self.root / "t_oserr_bins"
         acps, del_ids = make_fixture(t, del_sizes=(512,))
         acp = acps[0]
+        state_db = t / "userdata" / "statev2.sqlite"
         bad_bin_dir = self.root / "bad_bins_oserr"
         bad_bin_dir.mkdir()
         for name in ("lsof", "gio"):
@@ -3792,13 +3810,30 @@ class TestT3SessionCleaner(unittest.TestCase):
         with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
             os.environ, {"PATH": f"{bad_bin_dir}:{os.environ['PATH']}"}, clear=False
         ):
-            uuids, s_open, err1 = mod.inspect_open_handles(acp)
-            self.assertEqual(uuids, set())
+            s_open, s_err, per_p, _ = mod.inspect_plan_probes(
+                state_db, mode="full", check_state_open=True, profile_inodes={acp: {}},
+                need_summaries=True, need_session_handles=True, check_procs=False,
+            )
             self.assertTrue(s_open)
-            self.assertTrue(err1)
-            f_open, err2 = mod.inspect_file_open(t / "userdata" / "statev2.sqlite")
-            self.assertTrue(f_open)
-            self.assertTrue(err2)
+            self.assertTrue(s_err)
+            uuids, sum_open, p_err = per_p[acp]
+            self.assertEqual(uuids, set())
+            self.assertTrue(sum_open)
+            self.assertTrue(p_err)
+
+        empty_path_dir = self.root / "empty_bin_dir"
+        empty_path_dir.mkdir()
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"PATH": str(empty_path_dir)}, clear=False
+        ):
+            _, reps_missing = mod.build_plan(
+                t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False
+            )
+            self.assertIn("lsof not found", reps_missing[0].lsof_error or "")
+            self.assertIn("lsof not found", reps_missing[0].t3_lsof_error or "")
+            self.assertTrue(reps_missing[0].proc_checked)
+            self.assertIn("ps not found", reps_missing[0].proc_error or "")
+            self.assertTrue(mod.build_menu_snapshot(reps_missing).profiles_busy)
 
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
             os.environ, {"PATH": f"{bad_bin_dir}:{os.environ['PATH']}"}, clear=False
@@ -5955,12 +5990,21 @@ class TestT3SessionCleaner(unittest.TestCase):
         uid = "33333333-3333-3333-3333-000000000001"
         db = "conversation_summaries.db"
         files = (db, db + "-wal", db + "-shm", mod.JETBOX_SUMMARIES_FILENAME)
-        own = f"p{os.getpid()}\nn/data/conversations/{uid}.db\n" + "".join(f"n/data/{f}\n" for f in files)
-        with mock.patch("shutil.which", return_value="lsof"), mock.patch("subprocess.run") as run:
-            for other in ("", *files):
-                text = own + (f"p{os.getpid() + 1}\nn/data/{other}\n" if other else "")
-                run.return_value = subprocess.CompletedProcess([], 0, text, "")
-                self.assertEqual(mod._darwin_inspect_open_handles(self.root), ({uid}, bool(other), None), other)
+        prefix = "/data/"
+        specs = {self.root: (prefix, set(), {})}
+        own = f"p{os.getpid()}\nf3\nn/data/conversations/{uid}.db\n" + "".join(f"f4\nn/data/{f}\n" for f in files)
+        for other in ("", *files):
+            text = own + (f"p{os.getpid() + 1}\nf5\nn/data/conversations/{uid}.db\nf6\nn/data/{other}\n" if other else "")
+            _, parsed = mod._darwin_parse_lsof_batch(
+                text,
+                state_canon=None,
+                state_ident=None,
+                check_state_open=False,
+                profile_specs=specs,
+                need_summaries=True,
+                need_session_handles=True,
+            )
+            self.assertEqual(parsed[self.root], ({uid} if other else set(), bool(other)), other)
 
     def test_index_wal_checkpoint(self):
         uid = "33333333-3333-3333-3333-000000000001"
