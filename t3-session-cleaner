@@ -325,7 +325,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_sdb_changed": "备份期间 conversation_summaries.db 已发生变化",
         "prune_err_scope": "备份期间会话状态或索引清理依据发生变化，已停止清理该 Profile",
         "prune_err_pb_only": "jetbox_summaries_proto.pb 已更新，但 conversation_summaries.db 提交失败（{err}）。已删/旧版/空壳行重跑清理可自动收敛；其他情况（如未关联会话）请使用备份还原。",
-        "prune_err_interrupted_committed": "已提交删除 {n} 行并完成缓存同步，随后被用户中断（Ctrl-C）。",
+        "prune_err_interrupted_committed": "已提交删除 {n} 行，随后被用户中断（Ctrl-C）。",
         "prune_err_pb_changed": "备份期间 jetbox_summaries_proto.pb 已发生变化",
         "prune_err_staging_leftover": "备份期间检测到残留暂存目录 {path}",
         "prune_err_staging_err": "备份后无法检查暂存目录（{err}）",
@@ -570,7 +570,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "prune_err_sdb_changed": "conversation_summaries.db changed during backup",
         "prune_err_scope": "Session or index eligibility changed during backup. Stopped pruning this profile.",
         "prune_err_pb_only": "Updated jetbox_summaries_proto.pb, but conversation_summaries.db commit failed ({err}). Re-run cleanup to converge deleted/superseded/empty-shell rows, or restore from backup (required for unlinked sessions).",
-        "prune_err_interrupted_committed": "Committed deletion of {n} row(s) and synced cache before interruption (Ctrl-C).",
+        "prune_err_interrupted_committed": "Committed deletion of {n} row(s) before interruption (Ctrl-C).",
         "prune_err_pb_changed": "jetbox_summaries_proto.pb changed during backup",
         "prune_err_staging_leftover": "leftover staging directory detected after backup ({path})",
         "prune_err_staging_err": "cannot inspect staging directory after backup ({err})",
@@ -3452,7 +3452,8 @@ def prune_summaries_db(
                 remove_set, cleaned_ids or set(),
             )
             sdb_uri = f"file:{urllib.parse.quote(sdb.resolve().as_posix(), safe='/')}?mode=rw"
-            with closing(sqlite3.connect(sdb_uri, uri=True, timeout=5.0)) as conn:
+            # Zero busy timeout: any writer lock right after final probes means another process entered.
+            with closing(sqlite3.connect(sdb_uri, uri=True, timeout=0.0)) as conn:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     if observer.execute("PRAGMA data_version").fetchone()[0] != version:
@@ -6101,9 +6102,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.prune_summaries:
         snap_cli = build_menu_snapshot(reports)
         est_orphans = estimate_pruned_summaries(reports, chosen, allowed_acps=snap_cli.ready_acps)
-        chosen_acps = {s.acp_dir for s in chosen}
+        chosen_by_acp: Dict[Path, Set[str]] = {}
+        for s in chosen:
+            chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
         for rep in reports:
-            if not rep.orphan_summary_ids and not rep.summaries_read_error and rep.acp_dir not in chosen_acps:
+            has_chosen_row = any(uid in rep.summary_ids for uid in chosen_by_acp.get(rep.acp_dir, ()))
+            if not rep.orphan_summary_ids and not rep.summaries_read_error and not has_chosen_row:
                 continue
             reason = _index_skip_reason(rep, tr)
             if reason:

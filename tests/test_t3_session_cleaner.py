@@ -7461,7 +7461,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             lines = mod._render_home_card(snap_narrow, "24", inner_w, mod.make_style(True), mod.Translator(lang))
             for ln in lines:
                 if ln:
-                    self.assertLessEqual(mod.display_width(ln), inner_w + 6, f"[{lang}] overflow: {ln!r}")
+                    self.assertLessEqual(mod.display_width(ln), inner_w + 4, f"[{lang}] overflow: {ln!r}")
 
         painted: list = []
         with mock.patch.object(mod, "paint_screen", side_effect=lambda b: painted.append("\n".join(b))), mock.patch.object(
@@ -7481,17 +7481,21 @@ class TestT3SessionCleaner(unittest.TestCase):
         jpb_m.write_bytes(self._pb_summary_entry(u_active, b"act") + self._pb_summary_entry(u_orphan, b"orp"))
         jpb_m.chmod(0o640)
         seen_masks: list = []
+        restored_masks: list = []
         orig_sigmask = signal.pthread_sigmask
 
         def spy_sigmask(how, mask):
             if how == signal.SIG_BLOCK:
                 seen_masks.append(set(mask))
+            elif how == signal.SIG_SETMASK:
+                restored_masks.append(set(mask))
             return orig_sigmask(how, mask)
 
         with mock.patch("signal.pthread_sigmask", side_effect=spy_sigmask):
             deleted_m, removed_pb_m, _ = mod.prune_summaries_db(acp_m, [u_orphan], tr=mod.Translator("en"))
         self.assertEqual((deleted_m, removed_pb_m), (1, 1))
         self.assertIn({signal.SIGINT, signal.SIGTERM, signal.SIGHUP}, seen_masks)
+        self.assertTrue(restored_masks)
         self.assertEqual(jpb_m.stat().st_mode & 0o777, 0o640)
 
         # (5) Non-WAL (DELETE journal) + concurrent reader fails fast with pb_only, then converges on retry.
