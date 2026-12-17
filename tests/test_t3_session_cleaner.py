@@ -3467,14 +3467,20 @@ class TestT3SessionCleaner(unittest.TestCase):
             other_hash = hashlib.sha256(other_db.read_bytes()).hexdigest()
             real_backup = mod.backup_summaries_to_trash
             real_connect = sqlite3.connect
-            agy_flag = {"on": False}
+            agy_procs: list = []
 
             def backup_and_mutate(*a, **kw):
                 bname = real_backup(*a, **kw)
                 if scenario == "pb_modified":
                     jpb.write_bytes(jpb_orig + self._pb_summary_entry(u_new, b"new"))
                 elif scenario == "agy_started":
-                    agy_flag["on"] = True
+                    p = subprocess.Popen(
+                        [sys.executable, "-c", "import sys, time; print('READY', flush=True); time.sleep(30)",
+                         "--gemini-dir", str(acp.parent.resolve())],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    )
+                    agy_procs.append(p)
+                    self.assertEqual(p.stdout.readline().strip(), "READY")
                 elif scenario == "sdb_removed":
                     for suf in ("", "-wal", "-shm", "-journal"):
                         p = Path(str(sdb) + suf)
@@ -3496,14 +3502,19 @@ class TestT3SessionCleaner(unittest.TestCase):
                     raise sqlite3.OperationalError("simulated connect failure")
                 return real_connect(path, *a, **kw)
 
-            def fake_proc(_pdir):
-                return (True, None) if agy_flag["on"] else (False, None)
-
-            with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=backup_and_mutate), mock.patch.object(
-                mod, "is_profile_in_use_by_process", side_effect=fake_proc
-            ), mock.patch("sqlite3.connect", side_effect=fake_connect):
-                with self.assertRaises(mod.SummariesPruneError) as ctx:
-                    mod.prune_summaries_db(acp, [u_orphan], tr=mod.Translator("en"))
+            try:
+                with mock.patch.object(mod, "backup_summaries_to_trash", side_effect=backup_and_mutate), mock.patch(
+                    "sqlite3.connect", side_effect=fake_connect
+                ):
+                    with self.assertRaises(mod.SummariesPruneError) as ctx:
+                        mod.prune_summaries_db(acp, [u_orphan], tr=mod.Translator("en"))
+            finally:
+                for p in agy_procs:
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=3)
+                    p.stdout.close()
+                    p.stderr.close()
 
             self.assertTrue(ctx.exception.backup_name.startswith("t3-session-cleaner-summaries-backup-"))
             if scenario == "pb_modified":
