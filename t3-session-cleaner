@@ -1015,7 +1015,7 @@ def _term_size() -> Tuple[int, int]:
     except (OSError, ValueError):
         pass
     cols, rows = shutil.get_terminal_size((92, 24))
-    return cols, rows
+    return cols or 92, rows or 24  # before Python 3.11 an unknown size comes back as 0x0
 
 
 def term_width() -> int:

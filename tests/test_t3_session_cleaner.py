@@ -351,6 +351,12 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
+        # SCRIPT starts through "env python3"; make that the interpreter running this suite.
+        py_dir = self.root / "py_bin"
+        py_dir.mkdir()
+        (py_dir / "python3").write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+        (py_dir / "python3").chmod(0o755)
+        os.environ["PATH"] = f"{py_dir}{os.pathsep}{os.environ['PATH']}"
         self.env = {
             **os.environ,
             "XDG_CONFIG_HOME": str(self.cfg_dir),
@@ -7843,6 +7849,47 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("窗口过小（92×19）", strip_ansi(caps[9]))
         self.assertIn("标准清理", strip_ansi(caps[13]))
         self.assertTrue(target.exists())
+
+    def test_tui_unknown_window_size_still_usable(self):
+        t = self.root / "t_tui_unknown_size"
+        make_fixture(t, del_sizes=(4096,), del_age_hours=72.0)
+        rc, caps = run_pty(
+            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
+            self.env, cols=0, rows=0, steps=[(b"\r", "确认执行清理"), (b"\x1b", "已取消操作"), b"q"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("标准清理", strip_ansi(caps[0]))
+
+    def test_tui_index_only_confirm_counts_ready_and_busy_rows_separately(self):
+        t = self.root / "t_tui_idx_mixed"
+        acps, _ = make_fixture(t, del_sizes=(), multi_profile=True)
+        for acp, rows in ((acps[0], 2), (acps[1], 3)):
+            conn = sqlite3.connect(acp / "conversation_summaries.db")
+            conn.execute("DELETE FROM conversation_summaries WHERE conversation_id LIKE '33333333-%'")
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?)",
+                [(f"33333333-3333-3333-3333-{i:012d}", "", 0, "2026-11-20", "") for i in range(rows)],
+            )
+            conn.commit()
+            conn.close()
+        agy = subprocess.Popen(
+            [sys.executable, "-c", "import time; print('READY', flush=True); time.sleep(30)",
+             "--gemini-dir", str(acps[1].parent.resolve())],
+            stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(agy.stdout.readline().strip(), "READY")
+            rc, caps = run_pty(
+                [str(SCRIPT), "--t3-home", str(t), "--lang", "zh"],
+                self.env, cols=92, rows=26, steps=[(b"\r", "约 2 条失效索引"), b"\x1b", b"q"],
+            )
+        finally:
+            agy.terminate()
+            agy.wait(timeout=3)
+            agy.stdout.close()
+        self.assertEqual(rc, 0)
+        self.assertIn("2 条 · 3 占用", strip_ansi(caps[0]))
+        self.assertIn("另有 3 条因 agy 运行中暂保留", strip_ansi(caps[1]))
 
     def test_tui_pages_fit_minimum_window_and_warnings_fold(self):
         t = self.root / "t_tui_min_window"
