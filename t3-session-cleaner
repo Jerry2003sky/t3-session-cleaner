@@ -4243,9 +4243,9 @@ def _read_raw_key() -> str:
                 if 0x40 <= bn[0] <= 0x7E:
                     break
             return _CSI_KEYS.get(bytes(seq), "")
-        if b1 == b"]":  # OSC reply: swallow it whole so its letters never act as keys
+        if b1 == b"]":  # OSC reply: swallow all of it, however long or split, so its letters never act as keys
             osc = bytearray()
-            while len(osc) < 256 and not osc.endswith((b"\x07", b"\x1b\\")) and select.select([fd], [], [], 0.15)[0]:
+            while not osc.endswith((b"\x07", b"\x1b\\")) and select.select([fd], [], [], 1.0)[0]:
                 bn = os.read(fd, 1)
                 if not bn:
                     break

@@ -7959,6 +7959,22 @@ class TestT3SessionCleaner(unittest.TestCase):
         # The "a" digits of a reply must not act as the select-all key.
         self.assertIn("已选 0 项", strip_ansi((caps[4] + caps[5]).split("\x1b[H")[-1]))
 
+        # Neither the tail of a split reply nor an oversized one may reach the page as keys.
+        def split_reply(_proc, master):
+            os.write(master, b"\x1b]11;rgb:1a1a/")
+            time.sleep(0.4)
+            os.write(master, b"1b1b/aaaa\x07")
+
+        rc, caps = run_pty(
+            cmd, env, cols=92, rows=26,
+            steps=[
+                (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), split_reply, (b"\x1b[B", "已选 0 项"), b"\x1b",
+                (b"\x1b[A\x1b[A\x1b[A\r", "确认执行清理"), b"\x1b]11;" + b"x" * 300 + b"y\x07", (b"\x1b", "已取消操作"), b"q",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(list(t.rglob("22222222-*.db"))), 2)
+
         # A repeated or malformed reply changes nothing; without color nothing is asked.
         rc, caps = run_pty(cmd, env, cols=92, rows=26, steps=[dark, b"\x1b]11;bad\x07", b"\x1b[B", b"q"])
         self.assertEqual(rc, 0)
