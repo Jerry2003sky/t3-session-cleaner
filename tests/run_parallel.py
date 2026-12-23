@@ -91,7 +91,8 @@ def main():
     signal.signal(signal.SIGINT, signal.default_int_handler)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pythons", nargs="*", default=[sys.executable])
-    parser.add_argument("-j", type=int, default=os.cpu_count() or 1, help="total worker limit")
+    parser.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 1) // 2),
+                        help="total worker limit (default: half the CPUs)")
     args = parser.parse_args()
     if args.j < 1:
         parser.error("-j must be positive")
