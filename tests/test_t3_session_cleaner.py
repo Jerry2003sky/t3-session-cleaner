@@ -1770,14 +1770,14 @@ class TestT3SessionCleaner(unittest.TestCase):
             steps=[
                 (b"\r", "同步清理对应的 1 条 summaries.db 索引"),
                 (b"y", "2 · 可清理"),
-                (b"\r", "同步清理 summaries.db 约 2 条失效索引"),
+                (b"\r", "备份后清理 summaries.db 约 2 条失效索引"),
                 (b"y", "已干净"),
                 b"q",
             ],
         )
         self.assertEqual(rc, 0)
         home0 = strip_ansi(caps[0].split("\x1b[H")[-1])
-        self.assertIn("全部已删、旧版会话及对应索引", home0)
+        self.assertIn("已删(含冷静期)、旧版及索引", home0)
         self.assertBoxAligned(caps[0], 92, "deep-home-zh")
 
         conf = strip_ansi(caps[1].split("\x1b[H")[-1])
@@ -1834,7 +1834,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 (b"y", "1 · Ready"),
                 (b"\r", "Also remove 1 matching summaries.db"),
                 (b"y", "removed 1 index"),
-                (b"\r", "Prune ~1 stale index"),
+                (b"\r", "Back up and prune ~1 stale index"),
                 (b"y", "Pruned 1 stale index"),
                 b"q",
             ],
@@ -1882,7 +1882,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                     (b"y", "1 · agy running"),
                     stop_holder,
                     (b"r", "1 · Ready"),
-                    (b"\x1b[A\x1b[A\r", "Prune ~1 stale index"),
+                    (b"\x1b[A\x1b[A\r", "Back up and prune ~1 stale index"),
                     (b"y", "Pruned 1 stale index"),
                     b"q",
                 ],
@@ -7362,7 +7362,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                     # Initial cursor lands on View details (idx 4) when top 3 items are disabled; move up 2 to Prune index (idx 2).
                     (b"\x1b[A\x1b[A", "agy running"),
                     stop_agy,
-                    (b"\r", "Prune ~1 stale index"),
+                    (b"\r", "Back up and prune ~1 stale index"),
                     (b"y", "Pruned 1 stale index"),
                     b"q",
                 ],
@@ -7562,13 +7562,157 @@ class TestT3SessionCleaner(unittest.TestCase):
                 steps=[
                     (b"\x1b[A\x1b[A", "Unverified"),
                     recover_probe,
-                    (b"\r", "Prune ~1 stale index"),
+                    (b"\r", "Back up and prune ~1 stale index"),
                     (b"y", "Pruned 1 stale index"),
                     b"q",
                 ],
             )
             self.assertEqual(rc_u, 0)
             self.assertNotIn(u_orphan, mod.read_summary_index(acps_u[0])[1])
+
+    def test_tui_custom_return_preserves_state_and_empty_enter(self):
+        t = self.root / "t_tui_custom_return"
+        make_fixture(t, del_sizes=(4096, 2048), del_age_hours=72.0)
+
+        rc, caps = run_pty(
+            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
+            self.env,
+            cols=92,
+            rows=26,
+            steps=[
+                # Enter custom picker from home (std=0, deep=1, summaries=2, custom=3)
+                (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"),
+                # Clear selection, press Enter with 0 items -> stays on picker with inline notice
+                (b"n\r", "未选中任何项目"),
+                # Show active (s), move down 1 to Deleted 2, select it (Space) -> Enter to confirm
+                (b"s\x1b[B \r", "返回勾选页"),
+                # Toggle p on confirm page (ON -> OFF), then Esc -> returns to picker with state preserved
+                (b"p\x1b", "自定义勾选"),
+                # Enter confirm again, cancel via Enter on default-focused Cancel button -> still returns to picker
+                (b"\r", "返回勾选页"),
+                (b"\r", "自定义勾选"),
+                # Esc from picker -> back to home, then Enter custom again -> default pre-selection restored
+                (b"\x1b", "标准清理"),
+                (b"\r", "默认预选 2 项"),
+                (b"\x1b", "标准清理"),
+                b"q",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        # Step 2: 0-item Enter stays on picker and shows inline notice
+        empty_frame = strip_ansi(caps[2].split("\x1b[H")[-1])
+        self.assertIn("自定义勾选", empty_frame)
+        self.assertIn("未选中任何项目", empty_frame)
+        # Step 4 & 6: Returned from confirm to picker with 1 item selected, cursor on Deleted 2, active visible, and p=OFF preserved
+        for step_idx in (4, 6):
+            ret_frame = strip_ansi(caps[step_idx].split("\x1b[H")[-1])
+            self.assertIn("自定义勾选", ret_frame)
+            self.assertIn("已选 1 项", ret_frame)
+            self.assertIn("隐藏活跃", ret_frame)
+            self.assertIn("同步删索引: 关", ret_frame)
+            cursor_lines = [ln for ln in ret_frame.splitlines() if "❯" in ln]
+            self.assertTrue(any("Deleted 2" in ln for ln in cursor_lines), cursor_lines)
+        # Step 8: Re-entering from home restores default pre-selection and active hidden
+        reenter_frame = strip_ansi(caps[8].split("\x1b[H")[-1])
+        self.assertIn("默认预选 2 项", reenter_frame)
+        self.assertIn("显示活跃", reenter_frame)
+        self.assertIn("同步删索引: 开", reenter_frame)
+
+    def test_tui_cooldown_notice_default_preselect_and_index_only_copy(self):
+        # Verify: (1) Deep clean 74-col zh/en menu desc includes cooldown without truncation,
+        # (2) Confirm shows cooldown line for both deep clean and custom selection,
+        # (3) Default pre-selection reflects --include-superseded without hardcoding "Standard clean",
+        # (4) Index-only confirm uses dedicated wording without session-cleanup phrasing.
+        t = self.root / "t_tui_copy_cooldown"
+        u_orph = "33333333-3333-3333-3333-000000000001"
+        acps, _ = make_fixture(t, del_sizes=(4096,), del_age_hours=2.0, orphan_ids=(u_orph,))
+        acp = acps[0]
+        # Add a superseded session so --include-superseded affects default pre-selection
+        u_sup = "44444444-4444-4444-4444-000000000001"
+        c_t3 = sqlite3.connect(t / "userdata" / "statev2.sqlite")
+        c_t3.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-act", "antigravity", json.dumps({"nativeThreadId": u_sup})),
+        )
+        c_t3.commit()
+        c_t3.close()
+        sup_f = acp / "conversations" / f"{u_sup}.db"
+        sup_f.write_bytes(b"S" * 3072)
+        old_ts = time.time() - 72 * 3600
+        os.utime(sup_f, (old_ts, old_ts))
+
+        for lang, exp_deep, exp_cd, exp_pre, exp_idx_body, exp_idx_ok, bad_idx in (
+            (
+                "zh",
+                "含冷静期",
+                "其中 1 项仍在冷静期内（<24h）",
+                "默认预选 1 项",
+                "备份后清理 summaries.db 约 1 条失效索引",
+                "确认备份并清理失效索引",
+                ("同步清理", "打包移入废纸篓"),
+            ),
+            (
+                "en",
+                "cooldown",
+                "1 of these still in cooldown (<24h)",
+                "Pre-selected 1",
+                "Back up and prune ~1 stale index entries in summaries.db",
+                "Back up and prune stale index",
+                ("Single Trash bundle", "Move bundled folder to Trash"),
+            ),
+        ):
+            rc, caps = run_pty(
+                [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--include-superseded", "--lang", lang],
+                self.env,
+                cols=74,
+                rows=24,
+                steps=[
+                    # Initial cursor lands on Deep clean (idx 1) since std has 0 items -> Enter to confirm
+                    (b"\r", exp_cd),
+                    # Cancel deep confirm -> returns to home
+                    (b"\x1b", exp_deep),
+                    # Move down 1 to Prune index (idx 2) -> Enter to index-only confirm
+                    (b"\x1b[B\r", exp_idx_body),
+                    # Cancel index-only confirm -> returns to home
+                    (b"\x1b", exp_deep),
+                    # Move down 1 to Custom (idx 3) -> Enter to picker (default pre-selects superseded!)
+                    (b"\x1b[B\r", exp_pre),
+                    # Select cooldown session (row 0 is DELETED cooldown, Space toggles it ON) -> Enter to confirm
+                    (b" \r", exp_cd),
+                    # Cancel custom confirm -> returns to picker, then Esc -> home, then q -> quit
+                    (b"\x1b", "22222222"),
+                    (b"\x1b", exp_deep),
+                    b"q",
+                ],
+            )
+            self.assertEqual(rc, 0, f"[{lang}]")
+            home = strip_ansi(caps[0].split("\x1b[H")[-1])
+            deep_lines = [ln for ln in home.splitlines() if ("彻底清理" in ln or "Deep clean" in ln)]
+            self.assertEqual(len(deep_lines), 1, deep_lines)
+            self.assertIn(exp_deep, deep_lines[0])
+            self.assertNotIn("…", deep_lines[0], f"[{lang}] deep clean desc truncated at 74 cols: {deep_lines[0]!r}")
+            self.assertBoxAligned(caps[0], 74, f"home-74-{lang}")
+
+            deep_conf = strip_ansi(caps[1].split("\x1b[H")[-1])
+            self.assertIn(exp_cd, deep_conf)
+            self.assertBoxAligned(caps[1], 74, f"deep-conf-74-{lang}")
+
+            idx_conf = strip_ansi(caps[3].split("\x1b[H")[-1])
+            self.assertIn(exp_idx_body, idx_conf)
+            self.assertIn(exp_idx_ok, idx_conf)
+            for forbidden in bad_idx:
+                self.assertNotIn(forbidden, idx_conf, f"[{lang}] index-only confirm leaked {forbidden!r}")
+            self.assertBoxAligned(caps[3], 74, f"idx-conf-74-{lang}")
+
+            picker = strip_ansi(caps[5].split("\x1b[H")[-1])
+            self.assertIn(exp_pre, picker)
+            self.assertNotIn("标准清理", picker)
+            self.assertNotIn("Standard clean", picker)
+            self.assertBoxAligned(caps[5], 74, f"picker-74-{lang}")
+
+            custom_conf = strip_ansi(caps[6].split("\x1b[H")[-1])
+            self.assertIn(exp_cd, custom_conf)
+            self.assertBoxAligned(caps[6], 74, f"custom-conf-74-{lang}")
 
 
 if __name__ == "__main__":

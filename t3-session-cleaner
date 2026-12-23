@@ -157,8 +157,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_std_desc": "清理已删对话 (>{h}h)",
         "act_std_desc_idx": "已删对话 (>{h}h) 及对应索引",
         "act_deep": "彻底清理",
-        "act_deep_desc": "全部已删对话与旧版会话",
-        "act_deep_desc_idx": "全部已删、旧版会话及对应索引",
+        "act_deep_desc": "已删(含冷静期)与旧版会话",
+        "act_deep_desc_idx": "已删(含冷静期)、旧版及索引",
         "act_idx": "清理索引",
         "act_idx_desc": "移除 summaries.db 失效记录",
         "act_idx_need_quit": "{n} 条 · 需结束 agy",
@@ -202,6 +202,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_refresh_err": "刷新失败：{err}",
         "v_custom_title": "自定义勾选",
         "v_custom_selected": "已选 {n} 项 ({sz})",
+        "v_custom_default_selected": "默认预选 {n} 项 ({sz}) · 按 n 清空",
         "v_custom_idx_on": "同步删索引: 开 ({n})",
         "v_custom_idx_off": "同步删索引: 关 ({n})",
         "v_custom_idx_busy": "同步删索引: agy 运行中",
@@ -214,7 +215,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_details_empty": "当前没有任何 Antigravity 本地会话",
         "v_confirm_title": "确认执行清理",
         "v_confirm_sub_trash": "打包移入废纸篓 · 自带 restore.sh",
+        "v_confirm_sub_idx": "备份原库至废纸篓 · 自带 restore.sh",
         "v_confirm_body": "即将清理 {n} 个会话，预计释放 {sz}",
+        "v_confirm_body_idx": "备份后清理 summaries.db 约 {n} 条失效索引",
+        "v_confirm_cooldown": "其中 {n} 项仍在冷静期内（<{h}h）",
         "v_confirm_idx": "同步清理 summaries.db 约 {n} 条失效索引（先备份至废纸篓）",
         "v_confirm_idx_matched": "同步清理对应的 {n} 条 summaries.db 索引（先备份至废纸篓）",
         "v_confirm_idx_off": "暂不清理对应的 {n} 条 summaries.db 索引（按 p 开启）",
@@ -224,7 +228,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_staging": "存在暂存残留，暂不清理对应的 summaries.db 索引",
         "v_confirm_idx_staging_err": "无法检查暂存目录，暂不清理对应的 summaries.db 索引",
         "v_confirm_ok": "确认清理并打包移入废纸篓",
+        "v_confirm_ok_idx": "确认备份并清理失效索引",
         "v_confirm_cancel": "取消，返回主菜单",
+        "v_confirm_cancel_custom": "返回勾选页",
         "v_result_title_warn": "清理完成（含提示）",
         "v_result_title_err": "清理出现异常",
         "k_back_home": "返回主菜单",
@@ -402,8 +408,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_std_desc": "Clean deleted sessions (>{h}h)",
         "act_std_desc_idx": "Deleted (>{h}h) & its index",
         "act_deep": "Deep clean",
-        "act_deep_desc": "All deleted & superseded sessions",
-        "act_deep_desc_idx": "Deleted, superseded & own index",
+        "act_deep_desc": "Deleted, cooldown & old",
+        "act_deep_desc_idx": "Deleted, cooldown, old+idx",
         "act_idx": "Prune index",
         "act_idx_desc": "Remove stale entries in summaries.db",
         "act_idx_need_quit": "{n} entries · Stop agy",
@@ -447,6 +453,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_refresh_err": "Refresh failed: {err}",
         "v_custom_title": "Select Sessions",
         "v_custom_selected": "Selected {n} ({sz})",
+        "v_custom_default_selected": "Pre-selected {n} ({sz}) · n clear",
         "v_custom_idx_on": "Sync index: ON ({n})",
         "v_custom_idx_off": "Sync index: OFF ({n})",
         "v_custom_idx_busy": "Sync index: agy running",
@@ -459,7 +466,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_details_empty": "No Antigravity sessions found on disk.",
         "v_confirm_title": "Confirm Cleanup",
         "v_confirm_sub_trash": "Single Trash bundle · restore.sh included",
+        "v_confirm_sub_idx": "Back up DB to Trash · restore.sh included",
         "v_confirm_body": "Ready to clean {n} session(s), freeing {sz}",
+        "v_confirm_body_idx": "Back up and prune ~{n} stale index entries in summaries.db",
+        "v_confirm_cooldown": "{n} of these still in cooldown (<{h}h)",
         "v_confirm_idx": "Prune ~{n} stale index entries in summaries.db (backed up)",
         "v_confirm_idx_matched": "Also remove {n} matching summaries.db entry(ies) (backed up)",
         "v_confirm_idx_off": "Skip {n} matching summaries.db entry(ies) (press p to enable)",
@@ -469,7 +479,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_staging": "Staging leftover: matching summaries.db rows kept",
         "v_confirm_idx_staging_err": "Cannot inspect staging dir: matching summaries.db rows kept",
         "v_confirm_ok": "Move bundled folder to Trash",
+        "v_confirm_ok_idx": "Back up and prune stale index",
         "v_confirm_cancel": "Cancel and go back",
+        "v_confirm_cancel_custom": "Back to selection",
         "v_result_title_warn": "Cleanup Completed with Notices",
         "v_result_title_err": "Cleanup Failed",
         "k_back_home": "Back to menu",
@@ -4211,19 +4223,24 @@ class RawTerminalSession:
 
 
 def tui_per_session_selector(
-    reports: List[ProfileReport], snap: MenuSnapshot, args: argparse.Namespace, st: Style, tr: Translator
+    reports: List[ProfileReport], snap: MenuSnapshot, args: argparse.Namespace, st: Style, tr: Translator,
+    state: Optional[Dict[str, object]] = None,
 ) -> Optional[Tuple[List[SessionRecord], bool]]:
     all_sessions = [s for rep in reports for s in rep.sessions]
-    checked: Set[Tuple[Path, str]] = {(s.acp_dir, s.uuid) for s in all_sessions if s.selected}
+    initial_checked: Set[Tuple[Path, str]] = {(s.acp_dir, s.uuid) for s in all_sessions if s.selected}
     can_prune_any = any(
         r.acp_dir in snap.ready_acps and r.summaries_db_exists and not r.staging_blocked and not r.summaries_read_error
         for r in reports
     )
     has_staging_leftover = any(r.summaries_db_exists and r.staging_leftovers for r in reports)
     has_staging_err = any(r.summaries_db_exists and r.staging_error for r in reports)
-    prune_summaries = can_prune_any
-    show_active = args.verbose
-    cursor = 0
+    if state is None:
+        state = {}
+    checked: Set[Tuple[Path, str]] = state.setdefault("checked", set(initial_checked))  # type: ignore[assignment]
+    prune_summaries = bool(state.setdefault("prune", can_prune_any))
+    show_active = bool(state.setdefault("show_active", args.verbose))
+    cursor = int(state.setdefault("cursor", 0))  # type: ignore[arg-type]
+    none_sel_notice = False
     now = time.time()
 
     while True:
@@ -4241,7 +4258,8 @@ def tui_per_session_selector(
             footer_pairs.append(("p", tr("k_idx")))
         footer_pairs.extend([("l", tr("k_lang")), ("Enter", tr("k_next")), ("Esc", tr("k_back"))])
         footer_lines = format_footer_lines(st, footer_pairs, width, margin="    ")
-        max_list_lines = max(5, term_rows - 12 - len(footer_lines))
+        notice_rows = 1 if none_sel_notice else 0
+        max_list_lines = max(5, term_rows - 12 - len(footer_lines) - notice_rows)
         chosen_objs = [s for s in all_sessions if (s.acp_dir, s.uuid) in checked]
         est_idx = estimate_pruned_summaries(reports, chosen_objs, only_cleaned=True, allowed_acps=snap.ready_acps)
 
@@ -4264,6 +4282,7 @@ def tui_per_session_selector(
         else:
             idx_badge = st.dim(tr("v_custom_idx_off", n=est_idx))
 
+        sel_key = "v_custom_default_selected" if (initial_checked and checked == initial_checked) else "v_custom_selected"
         buf = [
             "",
             box_top(st, inner_w),
@@ -4274,7 +4293,7 @@ def tui_per_session_selector(
             ),
             box_split_row(
                 st,
-                st.accent_bold(tr("v_custom_selected", n=len(chosen_objs), sz=format_bytes(sum(s.size_bytes for s in chosen_objs)))),
+                st.accent_bold(tr(sel_key, n=len(chosen_objs), sz=format_bytes(sum(s.size_bytes for s in chosen_objs)))),
                 idx_badge,
                 inner_w,
             ),
@@ -4318,10 +4337,16 @@ def tui_per_session_selector(
                 buf.append(f"    {st.dim(f'{start + 1}–{end} / {len(rows)}')}")
 
         buf.append("")
+        if none_sel_notice:
+            buf.append(f"    {st.yellow('⚠ ' + tr('notice_none_sel'))}")
         buf.extend(footer_lines)
         paint_screen(buf)
 
         k = read_key()
+        if k == "resize":
+            continue
+        if k and k != "enter":
+            none_sel_notice = False
         if k in ("esc", "q", "ctrl_c"):
             return None
         if k == "l":
@@ -4350,7 +4375,14 @@ def tui_per_session_selector(
         elif k == "p" and can_prune_any:
             prune_summaries = not prune_summaries
         elif k == "enter":
-            return [s for s in all_sessions if (s.acp_dir, s.uuid) in checked], prune_summaries
+            selected_objs = [s for s in all_sessions if (s.acp_dir, s.uuid) in checked]
+            if not selected_objs:
+                none_sel_notice = True
+                continue
+            state["cursor"] = cursor
+            state["show_active"] = show_active
+            state["prune"] = prune_summaries
+            return selected_objs, prune_summaries
 
 
 def tui_view_all_sessions(reports: List[ProfileReport], st: Style, tr: Translator) -> None:
@@ -4422,16 +4454,21 @@ def tui_confirm_cleanup(
     prune_unverified_reason: Optional[str] = None,
     skipped_busy_summaries: int = 0,
     t3_home: Optional[Path] = None,
+    min_age_hours: float = 24.0,
+    from_custom: bool = False,
     st: Style,
     tr: Translator,
-) -> Optional[bool]:
+) -> Tuple[bool, bool]:
     total_bytes = sum(s.size_bytes for s in chosen)
+    recent_cnt = sum(1 for s in chosen if s.too_recent)
+    h_str = f"{min_age_hours:g}"
     focus, offset = 1, 0  # default to Cancel to prevent accidental double-Enter
 
     while True:
         width = term_width()
         inner_w = width - 6
         body_w = inner_w - 4
+        index_only = (not chosen) and prune_summaries
         remote_header_lines: List[str] = []
         if is_remote_ssh_session():
             r_user, r_host = _remote_identity()
@@ -4447,17 +4484,25 @@ def tui_confirm_cleanup(
                     remote_header_lines.append(box_row(st, st.bold_cyan(wl), inner_w))
             remote_header_lines.append(box_row(st, "", inner_w))
         min_items = 2 if remote_header_lines else 4
-        max_items = max(min_items, max(18, shutil.get_terminal_size((92, 24)).lines) - 16 - len(remote_header_lines))
+        max_items = max(
+            min_items,
+            max(18, shutil.get_terminal_size((92, 24)).lines) - 16 - len(remote_header_lines) - (1 if recent_cnt else 0),
+        )
         max_offset = max(0, len(chosen) - max_items)
         offset = max(0, min(offset, max_offset))
 
         h_left = st.accent("◆ ") + st.hi(tr("v_confirm_title"))
-        h_right = st.subtle(tr("v_confirm_sub_trash"))
+        h_right = st.subtle(tr("v_confirm_sub_idx" if index_only else "v_confirm_sub_trash"))
         buf = ["", box_top(st, inner_w), box_split_row(st, h_left, h_right, inner_w), box_row(st, "", inner_w)]
         buf.extend(remote_header_lines)
 
         if chosen:
             buf.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
+            if recent_cnt > 0:
+                cd_line = tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)
+                for i, wl in enumerate(wrap_display_lines(cd_line, body_w - 2)):
+                    pfx = f"{st.yellow('⚠')} " if i == 0 else "  "
+                    buf.append(box_row(st, pfx + st.yellow(wl), inner_w))
             if offset > 0:
                 buf.append(box_row(st, st.dim(f"  ↑ +{offset}"), inner_w))
             for s in chosen[offset : offset + max_items]:
@@ -4473,25 +4518,29 @@ def tui_confirm_cleanup(
                 buf.append(box_row(st, row_txt, inner_w))
             if (rem := len(chosen) - (offset + max_items)) > 0:
                 buf.append(box_row(st, st.dim(f"  ↓ +{rem}"), inner_w))
+        elif index_only and orphan_summary_count > 0:
+            for wl in wrap_display_lines(tr("v_confirm_body_idx", n=str(orphan_summary_count)), body_w):
+                buf.append(box_row(st, wl, inner_w))
 
         idx_spec: Optional[Tuple[str, object, object]] = None
-        if prune_summaries and orphan_summary_count > 0:
-            idx_key = "v_confirm_idx_matched" if only_cleaned_summaries else "v_confirm_idx"
-            idx_spec = (tr(idx_key, n=str(orphan_summary_count)), st.lavender, lambda x: x)
-        elif can_toggle_prune and orphan_summary_count > 0:
-            idx_spec = (tr("v_confirm_idx_off", n=str(orphan_summary_count)), st.dim, st.dim)
-        elif prune_block_reason == "busy" and orphan_summary_count > 0:
-            idx_spec = (tr("v_confirm_idx_busy", n=str(orphan_summary_count)), st.yellow, st.subtle)
-        elif prune_block_reason == "unverified" and orphan_summary_count > 0:
-            idx_spec = (
-                tr("v_confirm_idx_unverified", n=str(orphan_summary_count), err=prune_unverified_reason or ""),
-                st.yellow,
-                st.subtle,
-            )
-        elif prune_block_reason == "staging":
-            idx_spec = (tr("v_confirm_idx_staging"), st.yellow, st.subtle)
-        elif prune_block_reason == "staging_err":
-            idx_spec = (tr("v_confirm_idx_staging_err"), st.yellow, st.subtle)
+        if not index_only:
+            if prune_summaries and orphan_summary_count > 0:
+                idx_key = "v_confirm_idx_matched" if only_cleaned_summaries else "v_confirm_idx"
+                idx_spec = (tr(idx_key, n=str(orphan_summary_count)), st.lavender, lambda x: x)
+            elif can_toggle_prune and orphan_summary_count > 0:
+                idx_spec = (tr("v_confirm_idx_off", n=str(orphan_summary_count)), st.dim, st.dim)
+            elif prune_block_reason == "busy" and orphan_summary_count > 0:
+                idx_spec = (tr("v_confirm_idx_busy", n=str(orphan_summary_count)), st.yellow, st.subtle)
+            elif prune_block_reason == "unverified" and orphan_summary_count > 0:
+                idx_spec = (
+                    tr("v_confirm_idx_unverified", n=str(orphan_summary_count), err=prune_unverified_reason or ""),
+                    st.yellow,
+                    st.subtle,
+                )
+            elif prune_block_reason == "staging":
+                idx_spec = (tr("v_confirm_idx_staging"), st.yellow, st.subtle)
+            elif prune_block_reason == "staging_err":
+                idx_spec = (tr("v_confirm_idx_staging_err"), st.yellow, st.subtle)
         if idx_spec is not None:
             idx_line, dot_fn, txt_fn = idx_spec
             for i, wl in enumerate(wrap_display_lines(idx_line, body_w - 2)):
@@ -4504,7 +4553,9 @@ def tui_confirm_cleanup(
                 buf.append(box_row(st, pfx + st.subtle(wl), inner_w))
         buf.extend([box_bottom(st, inner_w), ""])
 
-        for idx, label in enumerate((tr("v_confirm_ok"), tr("v_confirm_cancel"))):
+        ok_label = tr("v_confirm_ok_idx" if index_only else "v_confirm_ok")
+        cancel_label = tr("v_confirm_cancel_custom" if from_custom else "v_confirm_cancel")
+        for idx, label in enumerate((ok_label, cancel_label)):
             if focus == idx:
                 buf.append(f"  {st.accent_bold('❯ ')}{st.accent_bold(label)}")
             else:
@@ -4520,7 +4571,7 @@ def tui_confirm_cleanup(
 
         k = read_key()
         if k in ("esc", "q", "n", "ctrl_c"):
-            return None
+            return False, prune_summaries
         if k == "l":
             tr.toggle_and_save()
         elif k == "p" and can_toggle_prune:
@@ -4532,9 +4583,9 @@ def tui_confirm_cleanup(
         elif k == "pgdn":
             offset = min(max_offset, offset + max_items)
         elif k == "y":
-            return prune_summaries
+            return True, prune_summaries
         elif k == "enter":
-            return prune_summaries if focus == 0 else None
+            return (focus == 0), prune_summaries
 
 
 def tui_show_cleanup_result(
@@ -5181,25 +5232,49 @@ def run_interactive_menu(
                 skipped_busy_summaries = snap.busy_orphan_cnt
                 do_prune_summaries = True
             elif action_key == "custom":
-                res = tui_per_session_selector(reports, snap, args, st, tr)
-                if res is None:
-                    continue
-                chosen, sel_prune = res
-                if not chosen:
-                    status_notice = ("warn", tr("notice_none_sel"))
-                    continue
-                only_cleaned_summaries = True
-                can_prune, est_orphans, prune_block_reason = can_prune_summaries_now(
-                    reports, snap, chosen, only_cleaned=True
-                )
-                skipped_busy_summaries = estimate_pruned_summaries(
-                    reports, chosen, only_cleaned=True, allowed_acps=snap.busy_acps
-                )
-                do_prune_summaries = sel_prune and can_prune
-                can_toggle_prune = can_prune
+                sel_state: Dict[str, object] = {}
+                while True:
+                    res = tui_per_session_selector(reports, snap, args, st, tr, state=sel_state)
+                    if res is None:
+                        break
+                    chosen, sel_prune = res
+                    only_cleaned_summaries = True
+                    can_prune, est_orphans, prune_block_reason = can_prune_summaries_now(
+                        reports, snap, chosen, only_cleaned=True
+                    )
+                    skipped_busy_summaries = estimate_pruned_summaries(
+                        reports, chosen, only_cleaned=True, allowed_acps=snap.busy_acps
+                    )
+                    do_prune_summaries = sel_prune and can_prune
+                    can_toggle_prune = can_prune
+                    confirmed, confirmed_prune = tui_confirm_cleanup(
+                        chosen,
+                        prune_summaries=do_prune_summaries,
+                        orphan_summary_count=est_orphans,
+                        only_cleaned_summaries=only_cleaned_summaries,
+                        can_toggle_prune=can_toggle_prune,
+                        prune_block_reason=prune_block_reason,
+                        prune_unverified_reason=snap.profiles_unverified_reason,
+                        skipped_busy_summaries=skipped_busy_summaries,
+                        t3_home=t3_home,
+                        min_age_hours=args.min_age,
+                        from_custom=True,
+                        st=st,
+                        tr=tr,
+                    )
+                    if confirmed:
+                        show_res, fatal_rc = run_and_refresh(chosen, confirmed_prune, only_cleaned_summaries)
+                        if fatal_rc is None and show_res is not None:
+                            tui_show_cleanup_result(show_res, st=st, tr=tr)
+                        break
+                    if can_toggle_prune:
+                        sel_state["prune"] = confirmed_prune
+                if fatal_rc is not None:
+                    break
+                continue
 
             # -y applies only to CLI --apply mode and never bypasses TUI confirmation.
-            confirmed_prune = tui_confirm_cleanup(
+            confirmed, confirmed_prune = tui_confirm_cleanup(
                 chosen,
                 prune_summaries=do_prune_summaries,
                 orphan_summary_count=est_orphans,
@@ -5209,10 +5284,11 @@ def run_interactive_menu(
                 prune_unverified_reason=snap.profiles_unverified_reason,
                 skipped_busy_summaries=skipped_busy_summaries,
                 t3_home=t3_home,
+                min_age_hours=args.min_age,
                 st=st,
                 tr=tr,
             )
-            if confirmed_prune is None:
+            if not confirmed:
                 status_notice = ("warn", tr("notice_cancelled"))
                 continue
 
