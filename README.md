@@ -37,7 +37,7 @@ Make sure `~/.local/bin` is in your `$PATH`, then run `t3-session-cleaner`. Run 
 
 ### Interactive TUI
 
-Running `t3-session-cleaner` in a terminal opens the dashboard, where you can inspect disk usage, run a standard or deep clean, prune stale index rows, or pick sessions individually:
+Running `t3-session-cleaner` in a terminal opens the dashboard, where you can inspect disk usage, run a standard or deep clean, prune stale index rows, or pick sessions individually (needs a window of at least 74×20):
 
 <p align="center">
   <img src="./assets/tui-select-en.png" alt="t3-session-cleaner per-session selector" width="760" />
@@ -50,14 +50,14 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` or `j` / `k` | Move cursor / scroll |
+| `↑` / `↓` or `j` / `k` | Move cursor / scroll (`PgUp` / `PgDn` pages long lists) |
 | `Space` | Toggle session selection (picker) |
-| `a` / `n` / `s` | Select all deleted / clear / show active (picker) |
+| `a` / `n` / `s` | Select all deleted (incl. cooldown) / clear / show active (picker) |
 | `p` | Toggle `conversation_summaries.db` sync (when `agy` is idle) |
 | `Enter` | Confirm / open view (`y` quick-confirms on confirm screen) |
 | `r` | Rescan disk & Antigravity running status |
 | `l` | Switch English / 中文 live |
-| `Esc` / `q` / `Ctrl-C` | Back / quit |
+| `Esc` / `q` / `Ctrl-C` | Back / quit (backing out of a manual selection's confirm screen keeps your picks) |
 
 ### CLI Mode
 

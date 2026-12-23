@@ -37,7 +37,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 
 ### 交互式 TUI
 
-在终端直接执行 `t3-session-cleaner` 即可打开主面板，用于查看空间占比、执行标准/彻底清理、清理失效索引，或逐条勾选会话：
+在终端直接执行 `t3-session-cleaner` 即可打开主面板，用于查看空间占比、执行标准/彻底清理、清理失效索引，或逐条勾选会话（终端窗口至少 74×20）：
 
 <p align="center">
   <img src="./assets/tui-select-zh.png" alt="t3-session-cleaner 自定义会话勾选视图" width="760" />
@@ -50,14 +50,14 @@ chmod +x ~/.local/bin/t3-session-cleaner
 
 | 按键 | 功能 |
 | --- | --- |
-| `↑` / `↓` 或 `j` / `k` | 移动光标 / 滚动 |
+| `↑` / `↓` 或 `j` / `k` | 移动光标 / 滚动（长列表可用 `PgUp` / `PgDn` 翻页） |
 | `Space` | 勾选 / 取消会话（自定义勾选页） |
-| `a` / `n` / `s` | 全选已删 / 清空 / 显示或隐藏活跃（自定义勾选页） |
+| `a` / `n` / `s` | 全选已删（含冷静期内）/ 清空 / 显示或隐藏活跃（自定义勾选页） |
 | `p` | 开关 `conversation_summaries.db` 索引同步（需无活跃 `agy`） |
 | `Enter` | 确认 / 打开视图（确认页可按 `y` 快捷确认） |
 | `r` | 原地重新扫描磁盘与 Antigravity 运行状态 |
 | `l` | 实时切换中 / 英文界面 |
-| `Esc` / `q` / `Ctrl-C` | 返回 / 退出 |
+| `Esc` / `q` / `Ctrl-C` | 返回 / 退出（从自定义勾选的确认页返回时保留勾选） |
 
 ### 命令行模式
 

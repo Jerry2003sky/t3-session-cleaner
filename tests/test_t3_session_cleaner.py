@@ -5269,19 +5269,19 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertBoxAligned(caps_tui[1], 100, "remote confirm box")
             self.assertTrue((acp / "conversations" / f"{uid}.db").exists())
 
-        # (3) Confirm height budget: local 18-row terminal shows >=4 items; narrow 74x22 remote terminal with long path keeps confirm/cancel visible.
+        # (3) Confirm height budget: local 20-row (minimum) terminal shows >=4 items; narrow 74x22 remote terminal with long path keeps confirm/cancel visible.
         t_rows = self.root / "t_confirm_rows"
         make_fixture(t_rows, del_sizes=(1024, 1024, 1024, 1024, 1024))
-        rc_loc18, caps_loc18 = run_pty(
+        rc_loc20, caps_loc20 = run_pty(
             [sys.executable, str(SCRIPT), "--t3-home", str(t_rows), "--lang", "en", "-i"],
-            env=self.env, cols=92, rows=18,
+            env=self.env, cols=92, rows=20,
             steps=[(b"\r", "Confirm Cleanup"), (b"n", None), (b"q", None)],
         )
-        self.assertEqual(rc_loc18, 0)
-        loc18_txt = strip_ansi(caps_loc18[1])
-        self.assertIn("Move bundled folder to Trash", loc18_txt)
-        self.assertIn("Cancel and go back", loc18_txt)
-        self.assertGreaterEqual(loc18_txt.count("• 22222222"), 4, loc18_txt)
+        self.assertEqual(rc_loc20, 0)
+        loc20_txt = strip_ansi(caps_loc20[1])
+        self.assertIn("Move bundled folder to Trash", loc20_txt)
+        self.assertIn("Cancel and go back", loc20_txt)
+        self.assertGreaterEqual(loc20_txt.count("• 22222222"), 4, loc20_txt)
 
         long_dep = self.root / ("nested_" + "segment_" * 8) / "deploy_long"
         make_fixture(long_dep, del_sizes=(1024, 1024, 1024, 1024))
@@ -7713,6 +7713,195 @@ class TestT3SessionCleaner(unittest.TestCase):
             custom_conf = strip_ansi(caps[6].split("\x1b[H")[-1])
             self.assertIn(exp_cd, custom_conf)
             self.assertBoxAligned(caps[6], 74, f"custom-conf-74-{lang}")
+
+    def test_tui_split_csi_arrow_does_not_trigger_select_all_and_esc_returns(self):
+        t = self.root / "t_tui_split_csi"
+        make_fixture(t, del_sizes=(4096, 2048), del_age_hours=72.0)
+
+        def send_split_up(_proc, master):
+            os.write(master, b"\x1b[")
+            time.sleep(0.08)
+            os.write(master, b"A")
+
+        rc, caps = run_pty(
+            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
+            self.env,
+            cols=92,
+            rows=26,
+            steps=[
+                # Enter custom picker, clear selection (0 selected), move down to item 2
+                (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"),
+                (b"n\x1b[B", "已选 0 项"),
+                # Send split ESC[ + 80ms + A: must move cursor up (to Deleted 1), NOT trigger 'a' (select all)
+                send_split_up,
+                # Standalone Esc must return immediately to home menu
+                (b"\x1b", "标准清理"),
+                b"q",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        after_split = strip_ansi(caps[3].split("\x1b[H")[-1])
+        self.assertIn("已选 0 项", after_split, f"split ESC[+80ms+A triggered select-all:\n{after_split}")
+        cursor_lines = [ln for ln in after_split.splitlines() if "❯" in ln]
+        self.assertTrue(any("Deleted 1" in ln for ln in cursor_lines), cursor_lines)
+        home_after_esc = strip_ansi(caps[4].split("\x1b[H")[-1])
+        self.assertIn("标准清理", home_after_esc)
+
+    @staticmethod
+    def _frame(capture: str) -> list:
+        return [strip_ansi(ln).rstrip("\r") for ln in capture.split("\x1b[H")[-1].split("\n")]
+
+    def _insert_superseded(self, t: Path, acp: Path, uid: str, size: int) -> None:
+        conn = sqlite3.connect(t / "userdata" / "statev2.sqlite")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-act", "antigravity", json.dumps({"nativeThreadId": uid})),
+        )
+        conn.commit()
+        conn.close()
+        path = acp / "conversations" / f"{uid}.db"
+        path.write_bytes(b"S" * size)
+        old_ts = time.time() - 72 * 3600
+        os.utime(path, (old_ts, old_ts))
+
+    def test_tui_too_small_window_blocks_blind_confirm_and_restores_page(self):
+        t = self.root / "t_tui_small"
+        acps, del_ids = make_fixture(t, del_sizes=(4096, 2048), del_age_hours=72.0)
+        target = acps[0] / "conversations" / f"{del_ids[0]}.db"
+        untouched: list = []
+
+        def resize(cols, rows, keys=b""):
+            def _do(proc, master):
+                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+                os.write(master, keys)  # may reach the app before it repaints
+                proc.send_signal(signal.SIGWINCH)
+            return _do
+
+        def check(_proc, _master):
+            time.sleep(0.5)
+            untouched.append(target.exists() and not list(self.trash_dir.iterdir()))
+
+        rc, caps = run_pty(
+            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
+            self.env,
+            cols=92,
+            rows=26,
+            steps=[
+                (b"\r", "确认执行清理"),
+                (b"p", "暂不清理对应的 2 条"),
+                resize(60, 24, b"y"),
+                b"y",
+                b"\x1b[A\r",
+                b" ap",
+                check,
+                resize(92, 26),
+                resize(92, 19),
+                b"y",
+                check,
+                (b"\x1b", "92×19"),
+                resize(92, 26),
+                b"q",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(untouched, [True, True])
+        self.assertIn("窗口过小（60×24）", strip_ansi(caps[3]))
+        restored = self._frame(caps[8])
+        self.assertEqual(restored, self._frame(caps[2]), "page state must survive a too-small window")
+        self.assertIn("窗口过小（92×19）", strip_ansi(caps[9]))
+        self.assertIn("标准清理", strip_ansi(caps[13]))
+        self.assertTrue(target.exists())
+
+    def test_tui_pages_fit_minimum_window_and_warnings_fold(self):
+        t = self.root / "t_tui_min_window"
+        acps, _ = make_fixture(t, del_sizes=tuple(range(4096, 4096 + 16)), del_age_hours=72.0, multi_profile=True)
+        long_title = "超长标题" * 40
+        conn = sqlite3.connect(t / "userdata" / "statev2.sqlite")
+        conn.execute("UPDATE orchestration_v2_projection_threads SET title=? WHERE thread_id='t-del-15'", (long_title,))
+        conn.commit()
+        conn.close()
+        for i in range(4):
+            leftover = acps[0].parent / ".t3-clean-staging" / f"t3-session-cleaner-2026-12-2{i}_000000"
+            leftover.mkdir(parents=True)
+            (leftover / "marker").write_text("x")
+        profile = acps[0].parent.name
+
+        for lang, more, page_hint, quit_label in (("zh", "条警告", "PgUp/PgDn 翻页", "退出"), ("en", "more warning", "PgUp/PgDn Page", "Quit")):
+            for cols, rows in ((74, 20), (80, 24)):
+                rc, caps = run_pty(
+                    [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", lang],
+                    self.env,
+                    cols=cols,
+                    rows=rows,
+                    steps=[
+                        (b"\r", page_hint),
+                        (b"\x1b[6~", "↑ +"),
+                        (b"\x1b", more),
+                        (b"\x1b[B\x1b[B\x1b[B\r", "◉"),
+                        b"s",
+                        (b"\x1b", more),
+                        (b"\x1b[B\r", "22222222"),
+                        b"\x1b",
+                        b"q",
+                    ],
+                )
+                label = f"{lang}-{cols}x{rows}"
+                self.assertEqual(rc, 0, label)
+                for idx, cap in enumerate(caps[:8]):
+                    self.assertBoxAligned(cap, cols, f"{label}-{idx}")
+                    self.assertLessEqual(len(self._frame(cap)), rows, f"{label}-{idx} scrolls")
+                home = "\n".join(self._frame(caps[0]))
+                self.assertIn(more, home)
+                self.assertIn(quit_label, home)
+                confirm = "\n".join(self._frame(caps[1]))
+                self.assertIn(f"[{profile[:12]}]", confirm)
+                pointers = [[i for i, ln in enumerate(self._frame(caps[k])) if "❯" in ln] for k in (1, 2)]
+                self.assertEqual(pointers[0], pointers[1], f"{label}: paging must not shift the buttons")
+                picker = "\n".join(self._frame(caps[4]))
+                self.assertIn(f"22222222-2222-2222-2222-000000000016  ·  Profile {profile}", picker)
+                self.assertGreater(picker.count("超长标题"), 12)  # two detail lines, not just the truncated row
+                self.assertIn("…", picker)
+
+    def test_tui_ratio_notice_and_show_active_cursor(self):
+        t = self.root / "t_tui_polish"
+        acps, _ = make_fixture(t, active_sz=2500, del_sizes=(2000, 1000), del_age_hours=72.0, multi_profile=True)
+        # In the second profile, so revealing the first profile's active row shifts its index.
+        self._insert_superseded(t, acps[1], "44444444-4444-4444-4444-000000000001", 2000)
+
+        rc, caps = run_pty(
+            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
+            self.env,
+            cols=92,
+            rows=26,
+            steps=[
+                (b"\r", "确认执行清理"),
+                (b"\x1b", "已取消操作。"),
+                b"xz",
+                b"\x1b[B",
+                (b"\x1b[B\x1b[B\r", "自定义勾选"),
+                b"\x1b[B\x1b[Bs",
+                b"\x1b[Fs",
+                b"\x1b",
+                b"q",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        home = "\n".join(self._frame(caps[0]))
+        self.assertIn("已删 30%", home)
+        self.assertIn("彻底可清 50%", home)  # deleted 3000 B + superseded 2000 B of 10000 B
+        for cap in caps[2:4]:  # neutral style, and unknown keys keep the notice
+            cancelled = "\n".join(self._frame(cap))
+            self.assertIn("已取消操作。", cancelled)
+            self.assertNotIn("⚠", cancelled)
+        self.assertNotIn("已取消操作。", "\n".join(self._frame(caps[4])))
+
+        def pointed(cap):
+            return [ln for ln in self._frame(cap) if "❯" in ln]
+
+        self.assertIn("44444444", pointed(caps[6])[0])
+        self.assertIn("隐藏活跃", "\n".join(self._frame(caps[6])))
+        self.assertIn("44444444", pointed(caps[7])[0])  # hidden active row clamps to the nearest remaining one
+        self.assertIn("显示活跃", "\n".join(self._frame(caps[7])))
 
 
 if __name__ == "__main__":
