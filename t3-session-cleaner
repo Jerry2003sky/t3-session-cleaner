@@ -4288,6 +4288,7 @@ class RawTerminalSession:
         self.winch_r: Optional[int] = None
         self.winch_w: Optional[int] = None
         self.prev_winch = None
+        self.prev_wakeup = -1
         self.prev_active_winch: Optional[int] = None
 
     def __enter__(self) -> "RawTerminalSession":
@@ -4300,16 +4301,9 @@ class RawTerminalSession:
             os.set_blocking(r_fd, False)
             os.set_blocking(w_fd, False)
             self.winch_r, self.winch_w = r_fd, w_fd
-            self.prev_winch = signal.getsignal(signal.SIGWINCH)
-
-            def _on_winch(_sig: int, _frame: object) -> None:
-                if self.winch_w is not None:
-                    try:
-                        os.write(self.winch_w, b"R")
-                    except OSError:
-                        pass
-
-            signal.signal(signal.SIGWINCH, _on_winch)
+            # A Python handler alone may not run until the next key if the signal lands just before select() blocks.
+            self.prev_wakeup = signal.set_wakeup_fd(w_fd, warn_on_full_buffer=False)
+            self.prev_winch = signal.signal(signal.SIGWINCH, lambda _sig, _frame: None)
             self.prev_active_winch = _ACTIVE_WINCH_FD
             _ACTIVE_WINCH_FD = r_fd
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J")
@@ -4323,6 +4317,7 @@ class RawTerminalSession:
             signal.signal(signal.SIGWINCH, self.prev_winch)
             self.prev_winch = None
         if self.winch_r is not None:
+            signal.set_wakeup_fd(self.prev_wakeup)
             _ACTIVE_WINCH_FD = self.prev_active_winch
         for fd_attr in ("winch_r", "winch_w"):
             val = getattr(self, fd_attr)
