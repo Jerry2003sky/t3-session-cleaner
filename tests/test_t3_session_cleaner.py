@@ -7,6 +7,7 @@ and T3_CLEAN_TRASH_BIN — never touching ~/.t3, ~/.config, or system Trash.
 from __future__ import annotations
 
 import datetime as dt
+import dataclasses
 import fcntl
 import hashlib
 import importlib.machinery
@@ -539,7 +540,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(rc, 0)
         s0 = strip_ansi(caps[0])
         self.assertIn("<1%", s0)
-        self.assertIn(">99%", s0)
+        self.assertEqual(mod.fmt_pct(9999, 10000), ">99%")
         self.assertBoxAligned(caps[0], 100, "init-100-zh")
         self.assertBoxAligned(caps[1], 74, "winch-74-zh")
         s_csi = strip_ansi(caps[4].split("\x1b[H")[-1])
@@ -1769,7 +1770,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             rows=26,
             steps=[
                 (b"\r", "同步清理对应的 1 条 summaries.db 索引"),
-                (b"y", "2 · 可清理"),
+                (b"y", "2 条     可清理"),
                 (b"\r", "备份后清理 summaries.db 约 2 条失效索引"),
                 (b"y", "已干净"),
                 b"q",
@@ -1777,7 +1778,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         home0 = strip_ansi(caps[0].split("\x1b[H")[-1])
-        self.assertIn("已删(含冷静期)、旧版及索引", home0)
+        self.assertIn("已删（含冷静期）、旧版及索引", home0)
         self.assertBoxAligned(caps[0], 92, "deep-home-zh")
 
         conf = strip_ansi(caps[1].split("\x1b[H")[-1])
@@ -1786,7 +1787,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         home_mid = strip_ansi(caps[2].split("\x1b[H")[-1])
         self.assertIn("无残留文件", home_mid)
-        self.assertIn("2 · 可清理", home_mid)
+        self.assertIn("2 条     可清理", home_mid)
         self.assertIn("并同步清理 1 条索引", home_mid)
         self.assertBoxAligned(caps[2], 92, "deep-mid-zh")
 
@@ -1831,7 +1832,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             steps=[
                 (b"\r", "Also remove 1 matching summaries.db"),
                 (b"p", "Skip 1 matching summaries.db"),
-                (b"y", "1 · Ready"),
+                (b"y", "1      Ready"),
                 (b"\r", "Also remove 1 matching summaries.db"),
                 (b"y", "removed 1 index"),
                 (b"\r", "Back up and prune ~1 stale index"),
@@ -1842,10 +1843,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Also remove 1 matching summaries.db", strip_ansi(caps[1].split("\x1b[H")[-1]))
         self.assertIn("Skip 1 matching summaries.db", strip_ansi(caps[2].split("\x1b[H")[-1]))
-        self.assertIn("1 · Ready", strip_ansi(caps[3].split("\x1b[H")[-1]))
+        self.assertIn("1      Ready", strip_ansi(caps[3].split("\x1b[H")[-1]))
         self.assertIn("Also remove 1 matching summaries.db", strip_ansi(caps[4].split("\x1b[H")[-1]))
         home_after_deep = strip_ansi(caps[5].split("\x1b[H")[-1])
-        self.assertIn("1 · Ready", home_after_deep)
+        self.assertIn("1      Ready", home_after_deep)
         self.assertIn("removed 1 index", home_after_deep)
         self.assertIn("Pruned 1 stale index", strip_ansi(caps[7].split("\x1b[H")[-1]))
 
@@ -1879,9 +1880,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                 rows=26,
                 steps=[
                     (b"\r", "agy running: 1 matching index row(s) kept"),
-                    (b"y", "1 · agy running"),
+                    (b"y", "1  agy running"),
                     stop_holder,
-                    (b"r", "1 · Ready"),
+                    (b"r", "1      Ready"),
                     (b"\x1b[A\x1b[A\r", "Back up and prune ~1 stale index"),
                     (b"y", "Pruned 1 stale index"),
                     b"q",
@@ -1896,8 +1897,8 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertIn("agy running: 1 matching index row(s) kept", strip_ansi(caps[1].split("\x1b[H")[-1]))
-        self.assertIn("1 · agy running", strip_ansi(caps[2].split("\x1b[H")[-1]))
-        self.assertIn("1 · Ready", strip_ansi(caps[4].split("\x1b[H")[-1]))
+        self.assertIn("1  agy running", strip_ansi(caps[2].split("\x1b[H")[-1]))
+        self.assertIn("1      Ready", strip_ansi(caps[4].split("\x1b[H")[-1]))
         self.assertIn("Pruned 1 stale index", strip_ansi(caps[6].split("\x1b[H")[-1]))
         self.assertFalse((acps[0] / "conversations" / f"{del_ids[0]}.db").exists())
         sc = sqlite3.connect(acps[0] / "conversation_summaries.db")
@@ -3222,7 +3223,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(snap_nl.profiles_unverified_reason, "server-owner.sqlite not found")
         self.assertTrue(snap_nl.profiles_busy)
         zh_tr = mod.Translator("zh")
-        card_txt = "\n".join(mod._render_home_card(snap_nl, "24", 84, mod.make_style(True), zh_tr))
+        card_txt = "\n".join(mod._render_home_card(snap_nl, 84, mod.make_style(True), zh_tr))
         self.assertIn("无法确认状态", card_txt)
         self.assertNotIn("运行中", card_txt)
         can_p, est_p, blk_p = mod.can_prune_summaries_now(reps_nl, snap_nl, [], only_cleaned=False)
@@ -3268,7 +3269,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertIsNotNone(snap_p.profiles_unverified_reason)
             self.assertTrue(snap_p.profiles_busy)
             for lang, exp_unv, bad_run in (("zh", "无法确认状态", "运行中"), ("en", "Unverified", "agy running")):
-                card = "\n".join(mod._render_home_card(snap_p, "24", 84, mod.make_style(True), mod.Translator(lang)))
+                card = "\n".join(mod._render_home_card(snap_p, 84, mod.make_style(True), mod.Translator(lang)))
                 self.assertIn(exp_unv, card)
                 self.assertNotIn(bad_run, card)
             self.assertEqual(mod.can_prune_summaries_now(reps_p, snap_p, [], only_cleaned=False), (False, 1, "unverified"))
@@ -7321,8 +7322,8 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertIn(acp_a, snap.busy_acps)
             self.assertEqual(mod.can_prune_summaries_now(reps, snap, [], only_cleaned=False), (True, 1, None))
 
-            card_zh = "\n".join(mod._render_home_card(snap, "24", 92, mod.make_style(True), mod.Translator("zh")))
-            card_en = "\n".join(mod._render_home_card(snap, "24", 92, mod.make_style(True), mod.Translator("en")))
+            card_zh = "\n".join(mod._render_home_card(snap, 92, mod.make_style(True), mod.Translator("zh")))
+            card_en = "\n".join(mod._render_home_card(snap, 92, mod.make_style(True), mod.Translator("en")))
             self.assertIn("1 可清理 · 1 占用", card_zh)
             self.assertIn("1 ready · 1 busy", card_en)
 
@@ -7469,10 +7470,28 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         for lang in ("en", "zh"):
             inner_w = 74 - 6
-            lines = mod._render_home_card(snap_narrow, "24", inner_w, mod.make_style(True), mod.Translator(lang))
+            lines = mod._render_home_card(snap_narrow, inner_w, mod.make_style(True), mod.Translator(lang))
             for ln in lines:
                 if ln:
                     self.assertLessEqual(mod.display_width(ln), inner_w + 4, f"[{lang}] overflow: {ln!r}")
+            tr_n = mod.Translator(lang)
+            for state, key in (
+                (dict(), "idx_busy"),
+                (dict(busy_orphan_cnt=0, unverified_orphan_cnt=128), "idx_unverified"),
+                (dict(busy_orphan_cnt=0, staging_leftovers=[Path("/x/.t3-clean-staging/a")]), "idx_staging"),
+                (dict(owner_mismatch_error="uid 0"), "idx_owner"),
+                (dict(busy_orphan_cnt=0, prunable_orphan_cnt=128), "idx_ready"),
+                (dict(busy_orphan_cnt=0, orphan_summary_cnt=0), "idx_clean"),
+                (dict(busy_orphan_cnt=345, prunable_orphan_cnt=12000, orphan_summary_cnt=12345), None),
+            ):
+                card = mod._render_home_card(dataclasses.replace(snap_narrow, **state), inner_w, mod.make_style(True), tr_n)
+                self.assertEqual({mod.display_width(ln) for ln in card if ln}, {inner_w + 4}, (lang, key))
+                exp = tr_n(key) if key else tr_n("idx_partial_busy", ready=12000, busy=345)
+                self.assertTrue(any(exp in ln for ln in card), (lang, key, card))
+            mixed = dataclasses.replace(snap_narrow, busy_orphan_cnt=0, prunable_orphan_cnt=5, unverified_orphan_cnt=123)
+            idx_line = next(ln for ln in mod._render_home_card(mixed, inner_w, mod.make_style(True), tr_n) if tr_n("idx_ready") in ln)
+            self.assertIn(tr_n("rows_cnt", n=5), idx_line)
+            self.assertNotIn("128", idx_line)
 
         painted: list = []
         with mock.patch.object(mod, "paint_screen", side_effect=lambda b: painted.append("\n".join(b))), mock.patch.object(
@@ -7687,7 +7706,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             )
             self.assertEqual(rc, 0, f"[{lang}]")
             home = strip_ansi(caps[0].split("\x1b[H")[-1])
-            deep_lines = [ln for ln in home.splitlines() if ("彻底清理" in ln or "Deep clean" in ln)]
+            deep_lines = [ln for ln in home.splitlines() if ln.startswith(("   ❯ 彻底清理", "   ❯ Deep clean"))]
             self.assertEqual(len(deep_lines), 1, deep_lines)
             self.assertIn(exp_deep, deep_lines[0])
             self.assertNotIn("…", deep_lines[0], f"[{lang}] deep clean desc truncated at 74 cols: {deep_lines[0]!r}")
@@ -7879,9 +7898,9 @@ class TestT3SessionCleaner(unittest.TestCase):
             mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)[1]
         )
         st, tr = mod.make_style(True), mod.Translator("en")
-        base = len(mod._render_home_card(snap, "24", 68, st, tr, room=1)) - 1
+        base = len(mod._render_home_card(snap, 68, st, tr, room=1)) - 1
         for room, shown, more in ((1, 1, None), (2, 1, 3), (5, 1, 3)):
-            card = "\n".join(mod._render_home_card(snap, "24", 68, st, tr, room=base + room))
+            card = "\n".join(mod._render_home_card(snap, 68, st, tr, room=base + room))
             self.assertLessEqual(card.count("\n") + 1, base + room)
             self.assertEqual(card.count("Leftover staging item"), shown, card)
             self.assertEqual("more warning" in card, more is not None, card)
@@ -7943,8 +7962,12 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         home = "\n".join(self._frame(caps[0]))
-        self.assertIn("已删 30%", home)
-        self.assertIn("彻底可清 50%", home)  # deleted 3000 B + superseded 2000 B of 10000 B
+        self.assertIn("彻底清理可释放 4.9 KB · 50%", home)  # deleted 3000 B + superseded 2000 B of 10000 B
+        # Counts and sizes share the same right-aligned columns in the card and the menu.
+        rows = [ln for ln in self._frame(caps[0]) if ("旧版会话" in ln and "│" in ln) or "彻底清理  " in ln]
+        self.assertEqual(len(rows), 2, home)
+        ends = [disp_w(ln[: ln.rindex(" KB") + 3]) for ln in rows]
+        self.assertEqual(ends[0], ends[1], rows)
         for cap in caps[2:4]:  # neutral style, and unknown keys keep the notice
             cancelled = "\n".join(self._frame(cap))
             self.assertIn("已取消操作。", cancelled)

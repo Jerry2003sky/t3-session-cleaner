@@ -127,15 +127,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "sessions_cnt": "{n} 个会话",
         "items_cnt": "{n} 项",
         "rows_cnt": "{n} 条",
-        "legend_active": "活跃",
-        "legend_clean": "已删",
-        "legend_other": "其它",
         "status_all_clean": "✓ 无残留文件 · 100% 活跃",
         "status_empty": "暂无本地会话",
-        "bar_reclaimable": "彻底可清 {pct}",
+        "bar_reclaimable": "彻底清理可释放",
         "bar_inactive": "非活跃 {pct}",
-        "m_del_old": "已删对话 (>{h}h)",
-        "m_del_new": "冷静期内 (<{h}h)",
+        "m_del_old": "已删对话",
+        "m_del_new": "冷静期内",
         "m_active": "活跃保护",
         "m_super": "旧版会话",
         "m_unknown": "未关联",
@@ -154,11 +151,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "staging_warn_plain": "发现残留暂存项：{path}（请先检查内容，勿直接删除）",
         "staging_warn_err": "无法检查暂存目录：{err}（已暂禁该 Profile 的索引清理）",
         "act_std": "标准清理",
-        "act_std_desc": "清理已删对话 (>{h}h)",
-        "act_std_desc_idx": "已删对话 (>{h}h) 及对应索引",
+        "act_std_desc": "已删超过 {h} 小时的对话",
+        "act_std_desc_idx": "已删超过 {h} 小时的对话及索引",
         "act_deep": "彻底清理",
-        "act_deep_desc": "已删(含冷静期)与旧版会话",
-        "act_deep_desc_idx": "已删(含冷静期)、旧版及索引",
+        "act_deep_desc": "已删（含冷静期）与旧版会话",
+        "act_deep_desc_idx": "已删（含冷静期）、旧版及索引",
         "act_idx": "清理索引",
         "act_idx_desc": "移除 summaries.db 失效记录",
         "act_idx_need_quit": "{n} 条 · 需结束 agy",
@@ -167,7 +164,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_idx_owner": "{n} 条 · 属主不匹配",
         "act_idx_need_staging": "{n} 条 · 需处理暂存",
         "act_custom": "自定义勾选…",
-        "act_custom_desc": "按条目挑选（含未关联会话）",
+        "act_custom_desc": "逐条挑选（含未关联会话）",
         "act_details": "查看全部会话",
         "act_details_desc": "浏览本地会话完整列表",
         "act_quit": "退出",
@@ -380,16 +377,13 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "untitled": "(untitled)",
         "sessions_cnt": "{n} sessions",
         "items_cnt": "{n}",
-        "rows_cnt": "{n} entries",
-        "legend_active": "Active",
-        "legend_clean": "Deleted",
-        "legend_other": "Other",
+        "rows_cnt": "{n}",
         "status_all_clean": "✓ Clean · 100% active",
         "status_empty": "No local sessions",
-        "bar_reclaimable": "{pct} deep-cleanable",
+        "bar_reclaimable": "Deep clean frees",
         "bar_inactive": "{pct} inactive",
-        "m_del_old": "Deleted (>{h}h)",
-        "m_del_new": "Cooldown (<{h}h)",
+        "m_del_old": "Deleted",
+        "m_del_new": "In cooldown",
         "m_active": "Protected",
         "m_super": "Superseded",
         "m_unknown": "Unlinked",
@@ -408,22 +402,22 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "staging_warn_plain": "Leftover staging item: {path} (inspect contents first; do not delete directly)",
         "staging_warn_err": "Cannot inspect staging directory: {err} (index pruning blocked for this profile)",
         "act_std": "Standard clean",
-        "act_std_desc": "Clean deleted sessions (>{h}h)",
-        "act_std_desc_idx": "Deleted (>{h}h) & its index",
+        "act_std_desc": "Deleted over {h}h ago",
+        "act_std_desc_idx": "Deleted >{h}h ago & index",
         "act_deep": "Deep clean",
         "act_deep_desc": "Incl. cooldown & superseded",
         "act_deep_desc_idx": "Incl. cooldown, old & index",
         "act_idx": "Prune index",
-        "act_idx_desc": "Remove stale entries in summaries.db",
+        "act_idx_desc": "Drop stale summaries.db rows",
         "act_idx_need_quit": "{n} entries · Stop agy",
         "act_idx_partial": "{ready} rows · {busy} busy",
         "act_idx_unverified": "{n} entries · Unverified",
         "act_idx_owner": "{n} entries · Owner mismatch",
         "act_idx_need_staging": "{n} entries · Resolve staging",
         "act_custom": "Select manually…",
-        "act_custom_desc": "Pick individual sessions (incl. unlinked)",
+        "act_custom_desc": "Pick sessions one by one (incl. unlinked)",
         "act_details": "View all sessions",
-        "act_details_desc": "Browse complete local session list",
+        "act_details_desc": "Browse all local sessions",
         "act_quit": "Quit",
         "k_move": "Move",
         "k_scroll": "Scroll",
@@ -835,7 +829,7 @@ class Style:
     _CODES = {
         "soft": "38;5;251", "hi": "1;38;5;255", "dim": "38;5;242",
         "border": "38;5;239", "subtle": "38;5;247", "accent": "38;5;111",
-        "accent_bold": "1;38;5;117", "green": "38;5;114", "yellow": "38;5;221",
+        "accent_bold": "1;38;5;117", "green": "38;5;114", "yellow": "38;5;221", "orange": "38;5;173",
         "cyan": "38;5;116", "bold_cyan": "1;38;5;117", "lavender": "38;5;141",
         "red": "38;5;203", "bold_red": "1;38;5;203",
     }
@@ -851,6 +845,14 @@ class Style:
         if code is None:
             raise AttributeError(name)
         return lambda text: self.wrap(code, text)
+
+
+def row_bar(st: Style, text: str, width: int) -> str:
+    """Full-width band behind the row under the cursor; plain text when color is off."""
+    if not st.enabled:
+        return text
+    on, off = "\x1b[48;5;236m", "\x1b[0m"
+    return on + (text + " " * (width - display_width(text))).replace(off, off + on) + off
 
 
 def make_style(no_color: bool = False) -> Style:
@@ -901,8 +903,14 @@ def pad_left(text: str, width: int) -> str:
     return (" " * max(0, width - display_width(t))) + t
 
 
-def box_top(st: Style, inner_w: int, margin: str = "  ") -> str:
-    return margin + st.border("╭" + "─" * inner_w + "╮")
+def box_top(st: Style, inner_w: int, left: str = "", right: str = "") -> str:
+    """Top border, optionally with a title and a right-hand note set into the line."""
+    if not left:
+        return "  " + st.border("╭" + "─" * inner_w + "╮")
+    fill = inner_w - display_width(left) - 3
+    if right and fill - display_width(right) >= 4:
+        return f"  {st.border('╭─')} {left} {st.border('─' * (fill - display_width(right) - 3))} {right} {st.border('─╮')}"
+    return f"  {st.border('╭─')} {left} {st.border('─' * fill + '╮')}"
 
 
 def box_bottom(st: Style, inner_w: int, margin: str = "  ") -> str:
@@ -924,11 +932,9 @@ def box_split_row(st: Style, left: str, right: str, inner_w: int, margin: str = 
     return box_row(st, truncate_width(strip_ansi(left), body_w), inner_w, margin)
 
 
-def render_storage_bar(
-    st: Style, bar_w: int, active_bytes: int, cleanable_bytes: int, other_bytes: int
-) -> str:
+def render_storage_bar(st: Style, bar_w: int, segments: Sequence[Tuple[int, Callable[[str], str]]]) -> str:
     """Segmented slim bar with 1-cell breathing gaps between non-zero segments."""
-    present = [(v, fn) for v, fn in ((active_bytes, st.green), (cleanable_bytes, st.yellow), (other_bytes, st.lavender)) if v > 0]
+    present = [(v, fn) for v, fn in segments if v > 0]
     total = sum(v for v, _ in present)
     if total <= 0 or bar_w <= 0:
         return st.border("─" * max(0, bar_w))
@@ -949,7 +955,7 @@ def format_footer_lines(
     st: Style, pairs: Sequence[Tuple[str, str]], max_w: int, margin: str = "  "
 ) -> List[str]:
     sep = st.border("  ·  ")
-    avail = max(24, max_w - display_width(margin))
+    avail = max(24, max_w - 2 - display_width(margin))
     lines: List[str] = []
     cur: List[str] = []
     cur_w = 0
@@ -1008,11 +1014,9 @@ def term_width() -> int:
     return max(MIN_TUI_COLS, min(100, _term_size()[0]))
 
 
-def flex_metric_cell(st: Style, label: str, value: str, cell_w: int, value_style) -> str:
-    vw = display_width(value)
-    lbl = truncate_width(label, max(6, cell_w - vw - 2))
-    gap = " " * max(1, cell_w - display_width(lbl) - vw)
-    return st.dim(lbl + gap + value) if value_style is None else (st.subtle(lbl) + gap + value_style(value))
+def format_stat(cnt: str, val: str, cnt_fn: Callable[[str], str], val_fn: Callable[[str], str]) -> str:
+    """Right-aligned count and value columns; a value wider than its column pushes the count left."""
+    return f"{cnt_fn(cnt) + '  ' if cnt else ''}{' ' * max(0, 9 - display_width(val))}{val_fn(val)}"
 
 
 # ------------------------- Core helpers -------------------------
@@ -1163,10 +1167,10 @@ def clip_lines(lines: List[str], limit: int) -> List[str]:
 
 
 def drop_blanks(lines: List[str], count: int) -> List[str]:
-    """Remove up to `count` spacer rows (empty or bare box borders), topmost first."""
+    """Remove up to `count` spacer rows (empty, bare box borders, or rules), topmost first."""
     out: List[str] = []
     for ln in lines:
-        if count > 0 and not strip_ansi(ln).strip(" │"):
+        if count > 0 and not strip_ansi(ln).strip(" │─"):
             count -= 1
         else:
             out.append(ln)
@@ -4341,8 +4345,8 @@ def tui_per_session_selector(
         if can_prune_any:
             footer_pairs.append(("p", tr("k_idx")))
         footer_pairs.extend([("l", tr("k_lang")), ("Enter", tr("k_next")), ("Esc", tr("k_back"))])
-        # 13 = header 7, range 1, spacers 2, details 3
-        footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 13, len(rows))
+        # 12 = header 6, range 1, spacers 2, details 3
+        footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 12, len(rows))
         chosen_objs = [s for s in all_sessions if (s.acp_dir, s.uuid) in checked]
         est_idx = estimate_pruned_summaries(reports, chosen_objs, only_cleaned=True, allowed_acps=snap.ready_acps)
 
@@ -4368,11 +4372,9 @@ def tui_per_session_selector(
         sel_key = "v_custom_default_selected" if (initial_checked and checked == initial_checked) else "v_custom_selected"
         buf = [
             "",
-            box_top(st, inner_w),
-            box_split_row(
-                st, st.accent("◆ ") + st.hi(tr("v_custom_title")),
+            box_top(
+                st, inner_w, st.accent("◆ ") + st.hi(tr("v_custom_title")),
                 st.subtle(f"{format_bytes(sum(s.size_bytes for s in all_sessions))} · {tr('sessions_cnt', n=len(all_sessions))}"),
-                inner_w,
             ),
             box_split_row(
                 st,
@@ -4397,7 +4399,7 @@ def tui_per_session_selector(
                 is_cur = idx == cursor
                 is_checked = (s.acp_dir, s.uuid) in checked
                 dot = st.dim("·") if not s.selectable_in_tui else (
-                    st.yellow("◉") if is_checked else st.subtle("○")
+                    st.accent_bold("◉") if is_checked else st.dim("○")
                 )
                 ptr = st.accent_bold("❯ ") if is_cur else "  "
                 title_str = truncate_width(t[5], tw)
@@ -4408,13 +4410,13 @@ def tui_per_session_selector(
                 elif not s.selectable_in_tui:
                     fns = (st.dim,) * 6
                 elif is_checked:
-                    fns = (st.yellow, st.subtle, st.yellow, st.dim, st.subtle, st.yellow)
+                    fns = (getattr(st, session_badge(s, tr)[1]), st.subtle, st.soft, st.subtle, st.subtle, st.soft)
                 else:
-                    _, b_col = session_badge(s, tr)
-                    fns = (lambda x, c=b_col: colorize(st, c, x), st.dim, st.subtle, st.dim, st.dim, lambda x: x)
+                    fns = (getattr(st, session_badge(s, tr)[1]), st.dim, st.subtle, st.dim, st.dim, st.subtle)
 
                 styled = [fn(val) for fn, val in zip(fns, cells)]
-                buf.append(f"    {ptr}{dot} " + "  ".join(styled))
+                line = f"  {ptr}{dot} " + "  ".join(styled)
+                buf.append("  " + (row_bar(st, line, width - 4) if is_cur else line))
 
             if len(rows) > max_list_lines:
                 buf.append(f"    {st.dim(f'{start + 1}–{end} / {len(rows)}')}")
@@ -4483,12 +4485,8 @@ def tui_view_all_sessions(reports: List[ProfileReport], st: Style, tr: Translato
 
         buf = [
             "",
-            box_top(st, inner_w),
-            box_split_row(
-                st, st.accent("◆ ") + st.hi(tr("v_details_title")),
-                st.subtle(f"{format_bytes(total_bytes)} · {tr('sessions_cnt', n=len(all_sessions))}"),
-                inner_w,
-            ),
+            box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("v_details_title"))),
+            box_row(st, st.hi(format_bytes(total_bytes)) + st.subtle(f"  {tr('sessions_cnt', n=len(all_sessions))}"), inner_w),
             box_bottom(st, inner_w),
             "",
         ]
@@ -4570,13 +4568,14 @@ def tui_confirm_cleanup(
         h_left = st.accent("◆ ") + st.hi(tr("v_confirm_title"))
         h_right = st.subtle(tr("v_confirm_sub_idx" if index_only else "v_confirm_sub_trash"))
         blank = box_row(st, "", inner_w)
-        head = ["", box_top(st, inner_w), box_split_row(st, h_left, h_right, inner_w), blank, *remote_header_lines]
+        head = ["", box_top(st, inner_w, h_left, h_right), blank, *remote_header_lines]
         tail: List[str] = []
 
         if chosen:
             head.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
             if recent_cnt > 0:
                 head.append(box_row(st, st.yellow("⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)), inner_w))
+            head.append(blank)
         elif index_only and orphan_summary_count > 0:
             for wl in wrap_display_lines(tr("v_confirm_body_idx", n=str(orphan_summary_count)), body_w):
                 head.append(box_row(st, wl, inner_w))
@@ -4601,6 +4600,7 @@ def tui_confirm_cleanup(
                 idx_spec = (tr("v_confirm_idx_staging_err"), st.yellow, st.subtle)
         if idx_spec is not None:
             idx_line, dot_fn, txt_fn = idx_spec
+            tail.append(blank)
             for i, wl in enumerate(clip_lines(wrap_display_lines(idx_line, body_w - 2), 3)):
                 pfx = f"{dot_fn('•')} " if i == 0 else "  "
                 tail.append(box_row(st, pfx + txt_fn(wl), inner_w))
@@ -4615,27 +4615,28 @@ def tui_confirm_cleanup(
         cancel_label = tr("v_confirm_cancel_custom" if from_custom else "v_confirm_cancel")
         for idx, label in enumerate((ok_label, cancel_label)):
             if focus == idx:
-                tail.append(f"  {st.accent_bold('❯ ')}{st.accent_bold(label)}")
+                tail.append("  " + row_bar(st, st.accent_bold(f" ❯ {label}"), width - 4))
             else:
-                tail.append(f"    {st.subtle(label)}")
+                tail.append(f"     {st.subtle(label)}")
 
         tail.append("")
         footer_pairs = [("↑↓", tr("k_select")), ("Enter", tr("k_confirm")), ("y", tr("k_quick_y"))]
         if can_toggle_prune:
             footer_pairs.append(("p", tr("k_idx")))
         footer_pairs.extend([("l", tr("k_lang")), ("Esc", tr("k_back"))])
-        footer_lines = format_footer_lines(st, footer_pairs, width, margin="    ")
+        footer_lines = format_footer_lines(st, footer_pairs, width, margin="     ")
 
         def room() -> int:
             return _term_size()[1] - len(head) - len(tail) - len(footer_lines)
 
         if room() < len(chosen):
-            head = drop_blanks(head, min(4, len(chosen)) + 2 - room())
-            tail = drop_blanks(tail, min(4, len(chosen)) + 2 - room())
+            head = drop_blanks(head, min(8, len(chosen)) + 2 - room())
+            tail = drop_blanks(tail, min(8, len(chosen)) + 2 - room())
         paged = room() < len(chosen)
-        if paged:
+        if paged:  # the reserved ↑/↓ rows below double as spacers
+            head, tail = head[: -1 if head[-1] == blank else None], tail[1 if tail[0] == blank else 0 :]
             footer_pairs.insert(1, ("PgUp/PgDn", tr("k_page")))
-            footer_lines = format_footer_lines(st, footer_pairs, width, margin="    ")
+            footer_lines = format_footer_lines(st, footer_pairs, width, margin="     ")
         max_items = max(1, room() - 2) if paged else len(chosen)
         max_offset = max(0, len(chosen) - max_items)
         offset = max(0, min(offset, max_offset))
@@ -4702,7 +4703,7 @@ def tui_show_cleanup_result(
                 else:
                     rendered.append("  " + st.subtle(wl))
 
-        max_lines = max(1, _term_size()[1] - 9)
+        max_lines = max(1, _term_size()[1] - 8)
         max_offset = max(0, len(rendered) - max_lines)
         offset = max(0, min(offset, max_offset))
 
@@ -4712,7 +4713,7 @@ def tui_show_cleanup_result(
             else st.yellow("◆ " + tr("v_result_title_warn"))
         )
         h_right = st.subtle(tr("mode_trash_short"))
-        buf = ["", box_top(st, inner_w), box_split_row(st, h_left, h_right, inner_w), box_row(st, "", inner_w)]
+        buf = ["", box_top(st, inner_w, h_left, h_right), box_row(st, "", inner_w)]
         if offset > 0:
             buf.append(box_row(st, st.dim(f"  ↑ +{offset}"), inner_w))
         for line in rendered[offset : offset + max_lines]:
@@ -4724,7 +4725,7 @@ def tui_show_cleanup_result(
         footer_pairs = [("Enter / Esc", tr("k_back_home"))]
         if max_offset > 0:
             footer_pairs[:0] = [("↑↓", tr("k_scroll")), ("PgUp/PgDn", tr("k_page"))]
-        buf.extend(format_footer_lines(st, footer_pairs, width, margin="    "))
+        buf.extend(format_footer_lines(st, footer_pairs, width, margin="     "))
         paint_screen(buf)
 
         k = read_key()
@@ -4857,103 +4858,90 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     )
 
 
-def _fmt_items_pair(items: Sequence[SessionRecord], tr: Translator) -> str:
-    return f"{tr('items_cnt', n=len(items))} · {format_bytes(sum(s.size_bytes for s in items))}"
+def _items_stat(items: Sequence[SessionRecord], tr: Translator) -> Tuple[str, str]:
+    return tr("items_cnt", n=len(items)), format_bytes(sum(s.size_bytes for s in items))
 
 
 def _render_home_card(
-    snap: MenuSnapshot, h_str: str, inner_w: int, st: Style, tr: Translator, room: Optional[int] = None
+    snap: MenuSnapshot, inner_w: int, st: Style, tr: Translator, room: Optional[int] = None
 ) -> List[str]:
     body_w = inner_w - 4
 
-    mode_badge = st.subtle(tr("mode_trash") if body_w >= 68 else tr("mode_trash_short"))
-    buf = [
-        "",
-        box_top(st, inner_w),
-        box_split_row(st, st.accent("◆ ") + st.hi("t3-session-cleaner") + st.subtle(f"  {tr('app_sub')}"), mode_badge, inner_w),
-    ]
+    title = st.accent("◆ ") + st.hi("t3-session-cleaner") + st.subtle(f"  {tr('app_sub')}")
+    buf = ["", box_top(st, inner_w, title, st.subtle(tr("mode_trash") if body_w >= 68 else tr("mode_trash_short")))]
     ssh_badge = _format_ssh_header_badge()
     if ssh_badge:
         buf.append(box_row(st, st.bold_cyan(truncate_width(ssh_badge, body_w)), inner_w))
     buf.append(box_row(st, "", inner_w))
 
-    act_bytes = sum(s.size_bytes for s in snap.active)
-    del_bytes = sum(s.size_bytes for s in snap.del_old + snap.del_recent)
-    other_bytes = sum(s.size_bytes for s in snap.superseded + snap.unknown + snap.del_locked)
-    left_total = st.hi(format_bytes(snap.total_bytes)) + st.subtle(f" · {tr('sessions_cnt', n=len(snap.all_sessions))}")
-
+    left_total = st.hi(format_bytes(snap.total_bytes)) + st.subtle(f"  {tr('sessions_cnt', n=len(snap.all_sessions))}")
+    groups_by_color = (
+        (snap.active, st.green), (snap.del_old, st.yellow), (snap.del_recent, st.orange),
+        (snap.superseded, st.lavender), (snap.unknown, st.cyan), (snap.del_locked, st.border),
+    )
+    segments = [(sum(s.size_bytes for s in items), fn) for items, fn in groups_by_color]
+    inactive = sum(v for v, _ in segments[1:])
+    freeable = sum(s.size_bytes for s in snap.deep_targets)
     if snap.total_bytes == 0:
-        buf.append(box_split_row(st, left_total, st.subtle(tr("status_empty")), inner_w))
-    elif del_bytes + other_bytes == 0:
-        buf.append(box_split_row(st, left_total, st.green(tr("status_all_clean")), inner_w))
+        summary = st.subtle(tr("status_empty"))
+    elif inactive == 0:
+        summary = st.green(tr("status_all_clean"))
+    elif freeable == 0:
+        summary = st.subtle(tr("bar_inactive", pct=fmt_pct(inactive, snap.total_bytes)))
     else:
-        act_p, del_p, oth_p = fmt_pct(act_bytes, snap.total_bytes), fmt_pct(del_bytes, snap.total_bytes), fmt_pct(other_bytes, snap.total_bytes)
-        parts = [f"{st.green('●')} {tr('legend_active')} {act_p}"]
-        if del_bytes > 0:
-            parts.append(f"{st.yellow('●')} {tr('legend_clean')} {del_p}")
-        if other_bytes > 0:
-            parts.append(f"{st.lavender('●')} {tr('legend_other')} {oth_p}")
-        legend = "   ".join(parts)
-        if display_width(left_total) + 2 + display_width(legend) > body_w:
-            legend = "  ".join(parts)
-        if display_width(left_total) + 2 + display_width(legend) <= body_w:
-            buf.append(box_split_row(st, left_total, legend, inner_w))
-        else:
-            buf.extend([box_row(st, left_total, inner_w), box_row(st, legend, inner_w)])
-        deep_bytes = sum(s.size_bytes for s in snap.deep_targets)
-        pct_lbl = st.yellow(tr("bar_reclaimable", pct=fmt_pct(deep_bytes, snap.total_bytes))) if deep_bytes > 0 else st.lavender(tr("bar_inactive", pct=oth_p))
-        bar_w = max(18, min(40, body_w - display_width(pct_lbl) - 3))
-        buf.append(box_row(st, f"{render_storage_bar(st, bar_w, act_bytes, del_bytes, other_bytes)}   {pct_lbl}", inner_w))
-
+        summary = (
+            f"{st.subtle(tr('bar_reclaimable'))} {st.hi(format_bytes(freeable))}"
+            + st.subtle(f" · {fmt_pct(freeable, snap.total_bytes)}")
+        )
+    buf.append(box_split_row(st, left_total, summary, inner_w))
+    if inactive > 0:
+        buf.append(box_row(st, render_storage_bar(st, body_w, segments), inner_w))
     buf.append(box_row(st, "", inner_w))
 
-    col_sep = st.border("   │   ")
-    half_w = (body_w - 7) // 2
-    right_w = body_w - 7 - half_w
+    sep = "   │   " if body_w >= 72 else "  │  "
+    half_w = (body_w - len(sep)) // 2
+    right_w = body_w - len(sep) - half_w
+
+    def cell(label: str, stat: Tuple[str, str], cell_w: int, dot: str, val_fn: Callable[[str], str], on: bool) -> str:
+        right = format_stat(*stat, st.subtle if on else st.dim, val_fn if on else st.dim)
+        lbl = truncate_width(label, max(1, cell_w - display_width(right) - 3))
+        gap = " " * max(1, cell_w - display_width(lbl) - display_width(right) - 2)
+        return f"{dot if on else st.dim('○')} {(st.soft if on else st.dim)(lbl)}{gap}{right}"
+
+    def items_cell(key: str, items: List[SessionRecord], cell_w: int, dot_fn: Callable[[str], str]) -> str:
+        return cell(tr(key), _items_stat(items, tr), cell_w, dot_fn("●"), st.soft, bool(items))
 
     idx_cell = ""
     if snap.any_summaries_db:
-        n_ready = snap.prunable_orphan_cnt
-        n_busy = snap.busy_orphan_cnt
-        n_unv = snap.unverified_orphan_cnt
-        staging_blocked = snap.orphan_summary_cnt > 0 and (n_ready + n_busy + n_unv) == 0
+        n_idx, n_ready, n_busy = snap.orphan_summary_cnt, snap.prunable_orphan_cnt, snap.busy_orphan_cnt
+        n_unv, val_fn = snap.unverified_orphan_cnt, st.subtle
         if snap.owner_mismatch_error:
-            idx_val = (
-                f"{snap.orphan_summary_cnt} · {tr('idx_owner')}" if snap.orphan_summary_cnt > 0 else tr("idx_owner")
-            )
-            idx_style = st.subtle
-        elif staging_blocked:
-            stg_lbl = tr("idx_staging") if snap.staging_leftovers else tr("idx_staging_err")
-            idx_val, idx_style = f"{snap.orphan_summary_cnt} · {stg_lbl}", st.subtle
-        elif n_ready > 0 and n_busy > 0:
-            idx_val, idx_style = tr("idx_partial_busy", ready=n_ready, busy=n_busy), st.lavender
+            idx_key = "idx_owner"
+        elif n_idx > 0 and (n_ready + n_busy + n_unv) == 0:
+            idx_key = "idx_staging" if snap.staging_leftovers else "idx_staging_err"
         elif n_ready > 0:
-            idx_val, idx_style = f"{n_ready} · {tr('idx_ready')}", st.lavender
+            idx_key, n_idx, val_fn = "idx_ready", n_ready, st.soft
         elif n_busy > 0:
-            idx_val, idx_style = f"{n_busy} · {tr('idx_busy')}", st.subtle
+            idx_key, n_idx = "idx_busy", n_busy
         elif n_unv > 0:
-            idx_val, idx_style = f"{n_unv} · {tr('idx_unverified')}", st.subtle
+            idx_key, n_idx = "idx_unverified", n_unv
         elif snap.summaries_read_errors:
-            idx_val, idx_style = tr("idx_read_err"), st.yellow
+            idx_key, val_fn = "idx_read_err", st.yellow
         else:
-            idx_val, idx_style = tr("idx_clean"), None
-        idx_cell = flex_metric_cell(st, tr("m_index"), idx_val, right_w, idx_style)
+            idx_key = "idx_clean"
+        idx_val = tr(idx_key)
+        if idx_key == "idx_ready" and n_busy > 0:
+            idx_val = tr("idx_partial_busy", ready=n_ready, busy=n_busy)
+            n_idx = 0
+        stat = (tr("rows_cnt", n=n_idx) if n_idx > 0 else "", idx_val)
+        idx_cell = cell(tr("m_index"), stat, right_w, st.subtle("○"), val_fn, idx_key != "idx_clean")
 
-    metric_rows = (
-        (
-            flex_metric_cell(st, tr("m_del_old", h=h_str), _fmt_items_pair(snap.del_old, tr), half_w, st.yellow if snap.del_old else None),
-            flex_metric_cell(st, tr("m_active"), _fmt_items_pair(snap.active, tr), right_w, st.green if snap.active else None),
-        ),
-        (
-            flex_metric_cell(st, tr("m_del_new", h=h_str), _fmt_items_pair(snap.del_recent, tr), half_w, st.yellow if snap.del_recent else None),
-            flex_metric_cell(st, tr("m_super"), _fmt_items_pair(snap.superseded, tr), right_w, st.lavender if snap.superseded else None),
-        ),
-        (
-            flex_metric_cell(st, tr("m_unknown"), _fmt_items_pair(snap.unknown, tr), half_w, st.cyan if snap.unknown else None),
-            idx_cell,
-        ),
-    )
-    buf.extend(box_row(st, left + col_sep + right, inner_w) for left, right in metric_rows)
+    for left, right in (
+        (items_cell("m_active", snap.active, half_w, st.green), items_cell("m_super", snap.superseded, right_w, st.lavender)),
+        (items_cell("m_del_old", snap.del_old, half_w, st.yellow), items_cell("m_unknown", snap.unknown, right_w, st.cyan)),
+        (items_cell("m_del_new", snap.del_recent, half_w, st.orange), idx_cell),
+    ):
+        buf.append(box_row(st, left + st.border(sep) + right, inner_w))
     warn_texts: List[str] = []
     if snap.owner_mismatch_error:
         warn_texts.append(tr("owner_mismatch_warn", err=snap.owner_mismatch_error))
@@ -5039,7 +5027,7 @@ def tui_paint_progress(stage_msg: str, *, st: Style, tr: Translator) -> None:
         body_w = inner_w - 4
         h_left = st.accent("◆ ") + st.hi(tr("v_working_title"))
         h_right = st.subtle(tr("mode_trash_short"))
-        buf = ["", box_top(st, inner_w), box_split_row(st, h_left, h_right, inner_w), box_row(st, "", inner_w)]
+        buf = ["", box_top(st, inner_w, h_left, h_right), box_row(st, "", inner_w)]
         for i, wl in enumerate(wrap_display_lines(stage_msg, max(12, body_w - 2))):
             pfx = f"{st.accent('•')} " if i == 0 else "  "
             buf.append(box_row(st, pfx + st.soft(wl), inner_w))
@@ -5059,26 +5047,26 @@ def run_interactive_menu(
     h_str = f"{args.min_age:g}"
     snap = build_menu_snapshot(reports)
 
-    def build_menu_items() -> List[Tuple[str, str, str, str, bool]]:
+    def build_menu_items() -> List[Tuple[str, str, str, Tuple[str, str], bool]]:
         n_ready = snap.prunable_orphan_cnt
         n_busy = snap.busy_orphan_cnt
         n_unv = snap.unverified_orphan_cnt
         staging_blocked = snap.orphan_summary_cnt > 0 and (n_ready + n_busy + n_unv) == 0
-        can_act = not snap.owner_mismatch_error
+        can_act, none = not snap.owner_mismatch_error, ("—", "")
         if snap.owner_mismatch_error:
-            idx_stat = tr("act_idx_owner", n=snap.orphan_summary_cnt) if snap.orphan_summary_cnt > 0 else "—"
+            idx_stat = ("", tr("act_idx_owner", n=snap.orphan_summary_cnt)) if snap.orphan_summary_cnt > 0 else none
         elif staging_blocked:
-            idx_stat = tr("act_idx_need_staging", n=snap.orphan_summary_cnt)
+            idx_stat = ("", tr("act_idx_need_staging", n=snap.orphan_summary_cnt))
         elif n_ready > 0 and n_busy > 0:
-            idx_stat = tr("act_idx_partial", ready=n_ready, busy=n_busy)
+            idx_stat = ("", tr("act_idx_partial", ready=n_ready, busy=n_busy))
         elif n_ready > 0:
-            idx_stat = tr("rows_cnt", n=n_ready)
+            idx_stat = (tr("rows_cnt", n=n_ready), "")
         elif n_busy > 0:
-            idx_stat = tr("act_idx_need_quit", n=n_busy)
+            idx_stat = ("", tr("act_idx_need_quit", n=n_busy))
         elif n_unv > 0:
-            idx_stat = tr("act_idx_unverified", n=n_unv)
+            idx_stat = ("", tr("act_idx_unverified", n=n_unv))
         else:
-            idx_stat = "—"
+            idx_stat = none
         std_sync_idx = (
             can_act and bool(snap.std_targets)
             and estimate_pruned_summaries(reports, snap.std_targets, only_cleaned=True, allowed_acps=snap.ready_acps) > 0
@@ -5091,19 +5079,19 @@ def run_interactive_menu(
             (
                 "std", tr("act_std"),
                 tr("act_std_desc_idx" if std_sync_idx else "act_std_desc", h=h_str),
-                _fmt_items_pair(snap.std_targets, tr) if snap.std_targets else "—",
+                _items_stat(snap.std_targets, tr) if snap.std_targets else none,
                 can_act and bool(snap.std_targets),
             ),
             (
                 "deep", tr("act_deep"),
                 tr("act_deep_desc_idx" if deep_sync_idx else "act_deep_desc"),
-                _fmt_items_pair(snap.deep_targets, tr) if snap.deep_targets else "—",
+                _items_stat(snap.deep_targets, tr) if snap.deep_targets else none,
                 can_act and bool(snap.deep_targets),
             ),
             ("summaries", tr("act_idx"), tr("act_idx_desc"), idx_stat, can_act and n_ready > 0),
-            ("custom", tr("act_custom"), tr("act_custom_desc"), "", can_act),
-            ("details", tr("act_details"), tr("act_details_desc"), tr("items_cnt", n=len(snap.all_sessions)), True),
-            ("quit", tr("act_quit"), "", "", True),
+            ("custom", tr("act_custom"), tr("act_custom_desc"), ("", ""), can_act),
+            ("details", tr("act_details"), tr("act_details_desc"), (tr("items_cnt", n=len(snap.all_sessions)), ""), True),
+            ("quit", tr("act_quit"), "", ("", ""), True),
         ]
 
     cursor = next((i for i, item in enumerate(build_menu_items()[:3]) if item[4]), 4)
@@ -5177,33 +5165,22 @@ def run_interactive_menu(
             buf = [""]
 
             name_w = max(display_width(item[1]) for item in menu_items)
-            for idx, (key, name, desc, stat_txt, actionable) in enumerate(menu_items):
+            for idx, (key, name, desc, stat, actionable) in enumerate(menu_items):
                 if key == "details":
-                    buf.append("")
+                    buf.append("    " + st.border("─" * (inner_w - 2)))
                 is_cur = idx == cursor
-                is_cleanup_stat = key in ("std", "deep", "summaries") and actionable
-                name_pad = pad_right(name, name_w)
-                sw = display_width(stat_txt)
-                desc_str = truncate_width(desc, max(8, body_w - name_w - 3 - (sw + 2 if sw else 0))) if desc else ""
-                gap = " " * max(2, body_w - name_w - (3 + display_width(desc_str) if desc_str else 0) - sw)
-
-                if not is_cur and not actionable:
-                    buf.append(f"     {st.dim(name_pad + (f'   {desc_str}' if desc_str else '') + gap + stat_txt)}")
-                    continue
-
-                s_col = (
-                    st.green(stat_txt) if is_cleanup_stat
-                    else (st.subtle(stat_txt) if (is_cur and stat_txt and stat_txt != "—") else st.dim(stat_txt))
-                )
                 if is_cur:
-                    ptr = st.accent("❯ ") if not actionable else st.accent_bold("❯ ")
-                    n_col = st.accent(name_pad) if not actionable else st.accent_bold(name_pad)
-                    d_col = f"   {(st.dim if not actionable else st.subtle)(desc_str)}" if desc_str else ""
-                    buf.append(f"   {ptr}{n_col}{d_col}{gap}{s_col}")
+                    name_fn, desc_fn = (st.accent_bold, st.subtle) if actionable else (st.accent, st.dim)
+                    cnt_fn, val_fn = (st.soft, st.hi) if actionable else (st.dim, st.dim)
                 else:
-                    n_col = st.subtle(name_pad) if key == "quit" else st.soft(name_pad)
-                    d_col = f"   {st.dim(desc_str)}" if desc_str else ""
-                    buf.append(f"     {n_col}{d_col}{gap}{s_col}")
+                    name_fn, desc_fn = (st.subtle if key == "quit" else st.soft) if actionable else st.dim, st.dim
+                    cnt_fn, val_fn = (st.subtle, st.soft) if actionable else (st.dim, st.dim)
+                stat_txt = format_stat(*stat, cnt_fn, val_fn) if any(stat) else ""
+                sw = display_width(stat_txt)
+                desc_str = truncate_width(desc, max(8, body_w - name_w - 3 - (sw + 2 if sw else 0)))
+                gap = " " * max(2, body_w - name_w - 3 - display_width(desc_str) - sw)
+                line = f" {name_fn('❯ ' if is_cur else '  ')}{name_fn(pad_right(name, name_w))}   {desc_fn(desc_str)}{gap}{stat_txt}"
+                buf.append("  " + (row_bar(st, line, width - 4) if is_cur else line.rstrip()))
 
             buf.append("")
             notice_lines: List[str] = []
@@ -5217,12 +5194,12 @@ def run_interactive_menu(
                 width, margin="     ",
             )
             rows = _term_size()[1]
-            page = _render_home_card(snap, h_str, inner_w, st, tr) + buf + notice_lines + footer_lines
+            page = _render_home_card(snap, inner_w, st, tr) + buf + notice_lines + footer_lines
             page = drop_blanks(page, len(page) - rows)
             if len(page) > rows:
                 # A compact card without warnings plus menu and footer needs at most 17 rows; keep one for warnings.
                 rest = drop_blanks(buf, len(buf)) + notice_lines[: rows - 18] + footer_lines
-                page = _render_home_card(snap, h_str, inner_w, st, tr, room=rows - len(rest)) + rest
+                page = _render_home_card(snap, inner_w, st, tr, room=rows - len(rest)) + rest
             paint_screen(page)
 
             k = read_key()
