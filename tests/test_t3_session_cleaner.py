@@ -7777,6 +7777,15 @@ class TestT3SessionCleaner(unittest.TestCase):
                 proc.send_signal(signal.SIGWINCH)
             return _do
 
+        def stalled_round_trip(proc, master):
+            # Shrink, press y, enlarge again, all before the app gets to run.
+            proc.send_signal(signal.SIGSTOP)
+            for cols, rows, keys in ((60, 15, b"y"), (92, 26, b"")):
+                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+                os.write(master, keys)
+                proc.send_signal(signal.SIGWINCH)
+            proc.send_signal(signal.SIGCONT)
+
         def check(_proc, _master):
             time.sleep(0.5)
             untouched.append(target.exists() and not list(self.trash_dir.iterdir()))
@@ -7800,11 +7809,15 @@ class TestT3SessionCleaner(unittest.TestCase):
                 check,
                 (b"\x1b", "92×19"),
                 resize(92, 26),
+                (b"\r", "确认执行清理"),
+                stalled_round_trip,
+                check,
+                b"\x1b",
                 b"q",
             ],
         )
         self.assertEqual(rc, 0)
-        self.assertEqual(untouched, [True, True])
+        self.assertEqual(untouched, [True, True, True])
         self.assertIn("窗口过小（60×24）", strip_ansi(caps[3]))
         restored = self._frame(caps[8])
         self.assertEqual(restored, self._frame(caps[2]), "page state must survive a too-small window")
@@ -7837,10 +7850,10 @@ class TestT3SessionCleaner(unittest.TestCase):
                         (b"\r", page_hint),
                         (b"\x1b[6~", "↑ +"),
                         (b"\x1b", more),
-                        (b"\x1b[B\x1b[B\x1b[B\r", "◉"),
+                        (b"\x1b[B\x1b[B\x1b[B\r", page_hint),
                         b"s",
                         (b"\x1b", more),
-                        (b"\x1b[B\r", "22222222"),
+                        (b"\x1b[B\r", page_hint if rows == 20 else "22222222"),
                         b"\x1b",
                         b"q",
                     ],
@@ -7861,6 +7874,49 @@ class TestT3SessionCleaner(unittest.TestCase):
                 self.assertIn(f"22222222-2222-2222-2222-000000000016  ·  Profile {profile}", picker)
                 self.assertGreater(picker.count("超长标题"), 12)  # two detail lines, not just the truncated row
                 self.assertIn("…", picker)
+
+        snap = mod.build_menu_snapshot(
+            mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)[1]
+        )
+        st, tr = mod.make_style(True), mod.Translator("en")
+        base = len(mod._render_home_card(snap, "24", 68, st, tr, room=1)) - 1
+        for room, shown, more in ((1, 1, None), (2, 1, 3), (5, 1, 3)):
+            card = "\n".join(mod._render_home_card(snap, "24", 68, st, tr, room=base + room))
+            self.assertLessEqual(card.count("\n") + 1, base + room)
+            self.assertEqual(card.count("Leftover staging item"), shown, card)
+            self.assertEqual("more warning" in card, more is not None, card)
+            if more:
+                self.assertIn(f"{more} more warning", card)
+
+    def test_tui_custom_cleanup_removes_only_picked_sessions_and_index_rows(self):
+        orphan = "33333333-3333-3333-3333-000000000001"
+        for keep_index in (False, True):
+            t = self.root / f"t_tui_custom_run_{keep_index}"
+            acps, del_ids = make_fixture(t, del_sizes=(4096, 2048), del_age_hours=72.0, orphan_ids=(orphan,))
+            rc, _ = run_pty(
+                [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
+                self.env,
+                cols=92,
+                rows=26,
+                steps=[
+                    (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"),
+                    (b"n\rx", "未选中任何项目"),
+                    (b"x", "未选中任何项目"),  # unknown keys keep the notice
+                    (b"\x1b[B \r", "即将清理 1 个会话"),
+                    *([(b"p", "暂不清理对应的 1 条")] if keep_index else []),
+                    (b"y", "已移入废纸篓 1 个会话"),
+                    b"q",
+                ],
+            )
+            self.assertEqual(rc, 0)
+            conv = acps[0] / "conversations"
+            self.assertTrue((conv / f"{del_ids[0]}.db").exists())
+            self.assertFalse((conv / f"{del_ids[1]}.db").exists())
+            conn = sqlite3.connect(acps[0] / "conversation_summaries.db")
+            left = {row[0] for row in conn.execute("SELECT conversation_id FROM conversation_summaries")}
+            conn.close()
+            self.assertTrue({orphan, del_ids[0]} <= left, left)  # pre-existing stale rows stay
+            self.assertEqual(del_ids[1] in left, keep_index)
 
     def test_tui_ratio_notice_and_show_active_cursor(self):
         t = self.root / "t_tui_polish"

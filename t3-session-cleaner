@@ -968,6 +968,16 @@ def format_footer_lines(
     return lines
 
 
+def paged_footer(
+    st: Style, tr: Translator, pairs: List[Tuple[str, str]], width: int, room: int, count: int
+) -> Tuple[List[str], int]:
+    """Footer lines plus rows left for a list of `count` items; hints PgUp/PgDn only when it overflows."""
+    lines = format_footer_lines(st, pairs, width, margin="    ")
+    if count > room - len(lines):
+        lines = format_footer_lines(st, [pairs[0], ("PgUp/PgDn", tr("k_page")), *pairs[1:]], width, margin="    ")
+    return lines, max(1, room - len(lines))
+
+
 def fmt_pct(part: int, total: int) -> str:
     if total <= 0 or part <= 0:
         return "0%"
@@ -4151,14 +4161,16 @@ def read_key() -> str:
         k = _read_raw_key()
         if k in ("esc", "q", "ctrl_c"):
             return k
+        winch_fd = _ACTIVE_WINCH_FD
+        if k == "resize" or (winch_fd is not None and select.select([winch_fd], [], [], 0)[0]):
+            _flush_tty_input()  # keys typed around a resize may have targeted a hidden page
+            return "resize"
         if _tui_too_small():
-            if k == "resize":
-                return k
-        elif _PAINTED_TOO_SMALL:
+            continue
+        if _PAINTED_TOO_SMALL:
             _flush_tty_input()
             return "resize"
-        else:
-            return k
+        return k
 
 
 def _read_raw_key() -> str:
@@ -4327,9 +4339,8 @@ def tui_per_session_selector(
         if can_prune_any:
             footer_pairs.append(("p", tr("k_idx")))
         footer_pairs.extend([("l", tr("k_lang")), ("Enter", tr("k_next")), ("Esc", tr("k_back"))])
-        footer_lines = format_footer_lines(st, footer_pairs, width, margin="    ")
         # 13 = header 7, range 1, spacers 2, details 3
-        max_list_lines = max(1, _term_size()[1] - 13 - len(footer_lines))
+        footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 13, len(rows))
         chosen_objs = [s for s in all_sessions if (s.acp_dir, s.uuid) in checked]
         est_idx = estimate_pruned_summaries(reports, chosen_objs, only_cleaned=True, allowed_acps=snap.ready_acps)
 
@@ -4417,9 +4428,7 @@ def tui_per_session_selector(
         paint_screen(buf)
 
         k = read_key()
-        if k == "resize":
-            continue
-        if k and k != "enter":
+        if k in ("up", "k", "down", "j", "home", "end", "pgup", "pgdn", "space", "a", "n", "s", "p", "l"):
             none_sel_notice = False
         if k in ("esc", "q", "ctrl_c"):
             return None
@@ -4465,8 +4474,8 @@ def tui_view_all_sessions(reports: List[ProfileReport], st: Style, tr: Translato
     while True:
         width = term_width()
         inner_w = width - 6
-        footer_lines = format_footer_lines(st, [("↑↓", tr("k_scroll")), ("l", tr("k_lang")), ("Esc / Enter", tr("k_back"))], width, margin="    ")
-        page_size = max(1, _term_size()[1] - 8 - len(footer_lines))
+        footer_pairs = [("↑↓", tr("k_scroll")), ("l", tr("k_lang")), ("Esc / Enter", tr("k_back"))]
+        footer_lines, page_size = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 8, len(all_sessions))
         max_offset = max(0, len(all_sessions) - page_size)
         offset = max(0, min(offset, max_offset))
 
@@ -4958,11 +4967,12 @@ def _render_home_card(
         avail = max(1, room - len(buf) - 1)
         if len(warn_lines) > avail:
             warn_lines, shown = [], 0
-            groups[0] = clip_lines(groups[0], max(1, avail - 1))
-            while shown < len(groups) and len(warn_lines) + len(groups[shown]) < avail:
+            keep = avail - 1 if avail > 1 and len(groups) > 1 else avail  # the rest holds the "N more" row
+            groups[0] = clip_lines(groups[0], keep)
+            while shown < len(groups) and len(warn_lines) + len(groups[shown]) <= keep:
                 warn_lines += groups[shown]
                 shown += 1
-            if shown < len(groups):
+            if shown < len(groups) and len(warn_lines) < avail:
                 warn_lines.append("⚠ " + tr("home_more_warnings", n=len(groups) - shown))
     buf.extend(box_row(st, st.yellow(wl), inner_w) for wl in warn_lines)
     buf.append(box_bottom(st, inner_w))
