@@ -131,11 +131,11 @@ class TestRepoContracts(unittest.TestCase):
             self.mod.SSH_REMOTE_CMD_MAX_BYTES,
             f"remote SSH command ({cmd_bytes} B) exceeded hard limit ({self.mod.SSH_REMOTE_CMD_MAX_BYTES} B)",
         )
-        # Keep >=10 KiB headroom below the 100 KiB hard cap so growth is caught early.
+        # Keep >=10 KiB headroom below the 120 KiB hard cap so growth is caught early.
         self.assertLess(
             cmd_bytes,
-            92160,
-            f"remote SSH command ({cmd_bytes} B) leaves less than 10 KiB headroom below 100 KiB",
+            112640,
+            f"remote SSH command ({cmd_bytes} B) leaves less than 10 KiB headroom below 120 KiB",
         )
         prefix = "python3 -c '"
         self.assertTrue(cmd.startswith(prefix) and cmd.endswith("'"))

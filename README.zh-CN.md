@@ -133,7 +133,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 <details>
 <summary><strong>技术参考：远程 SSH 传输细节</strong></summary>
 
-- **SSH 路径与服务端限制** — 优先调用当前进程 `PATH` 中首个可执行 `ssh`（找不到时回退 `/usr/bin/ssh`，不适用交互式 shell 的 alias/函数），绝不关闭主机指纹校验。不支持 Dropbear 等严格限制 exec 命令长度的服务端（本地安全上限 100 KiB），也不支持 `ForceCommand` / `RemoteCommand` 冲突目标。
+- **SSH 路径与服务端限制** — 优先调用当前进程 `PATH` 中首个可执行 `ssh`（找不到时回退 `/usr/bin/ssh`，不适用交互式 shell 的 alias/函数），绝不关闭主机指纹校验。不支持 Dropbear 等严格限制 exec 命令长度的服务端（本地安全上限 120 KiB），也不支持 `ForceCommand` / `RemoteCommand` 冲突目标。
 - **双 TTY 镜像与非 PTY 中断** — 仅当本机 `stdin` 和 `stdout` 同为 TTY 时申请远端 PTY（`-t`），否则传 `-T`（且仅在 `stdin` 非 TTY 时加 `-o BatchMode=yes`，因此终端重定向 `stdout` 仍可完成 SSH 认证与指纹确认；同时「终端 `stdin` + 重定向 `stdout`」拒绝交互确认，「管道 `stdin` + 终端 `stdout`」关闭颜色）。非 PTY 模式下本机中断后，已开始的远端清理仍可能继续跑完；`ForceCommand` 返回 `0` 但缺少专用完成码时按「远端结果未知」非零退出。
 - **进程可见性口径** — 经 base64 编码的引导命令（含本开源脚本与透传参数/路径）在远端 `ps` 与命令审计日志中可见，「远端零残留」严格指远端磁盘零投递临时文件与零配置写入。
 

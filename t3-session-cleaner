@@ -101,7 +101,7 @@ UPDATE_MAX_BYTES = 2 * 1024 * 1024
 RELEASE_TAG_URL_RE = re.compile(r"/releases/tag/v(\d+\.\d+\.\d+)$")
 SCRIPT_VERSION_RE = re.compile(r'^__version__\s*=\s*"(\d+\.\d+\.\d+)"\s*$', re.MULTILINE)
 SHA256_SUM_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](?:\./)?t3-session-cleaner$")
-SSH_REMOTE_CMD_MAX_BYTES = 102400
+SSH_REMOTE_CMD_MAX_BYTES = 122880  # Linux caps one exec argument at 128 KiB (MAX_ARG_STRLEN)
 SSH_SIMPLE_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]+")
 SSH_REMOTE_PYTHON_RE = re.compile(r"[A-Za-z0-9_./@+-]+")
 SSH_EXIT_OK = 80
@@ -6019,7 +6019,7 @@ def _build_remote_ssh_command(
     expect_pty: bool,
     script_source: Optional[str] = None,
 ) -> str:
-    """Pack script + argv into a single-line cross-shell command under the 100 KiB safety limit."""
+    """Pack script + argv into a single-line cross-shell command under the 120 KiB safety limit."""
     source = script_source if script_source is not None else Path(os.path.abspath(__file__)).read_text(encoding="utf-8")
     payload = {
         "boot": _REMOTE_SSH_BOOTSTRAP_BODY,

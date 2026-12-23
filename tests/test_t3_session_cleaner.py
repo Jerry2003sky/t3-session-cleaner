@@ -5166,7 +5166,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("refused PTY", strip_ansi("".join(caps_nopty)))
         self.assertTrue(target_db.exists())
 
-        # (5) Command exceeding 100 KiB fails closed with exit 2 without launching ssh.
+        # (5) Command exceeding 120 KiB fails closed with exit 2 without launching ssh.
         huge_source = "".join(f"x_{i} = {i * 7919}\n" for i in range(25000))
         with self.assertRaises(mod.ContractError):
             mod._build_remote_ssh_command("gpu-box", "python3", ["-n"], expect_pty=False, script_source=huge_source)

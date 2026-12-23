@@ -133,7 +133,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 <details>
 <summary><strong>Reference: Remote SSH Transport Details</strong></summary>
 
-- **SSH binary &amp; command limits** — uses the first executable `ssh` on `PATH` (falling back to `/usr/bin/ssh`; shell aliases/functions do not apply) and never disables host-key verification. Servers with tight exec length limits (such as Dropbear; local cap is 100 KiB) or `ForceCommand` / `RemoteCommand` overrides are unsupported.
+- **SSH binary &amp; command limits** — uses the first executable `ssh` on `PATH` (falling back to `/usr/bin/ssh`; shell aliases/functions do not apply) and never disables host-key verification. Servers with tight exec length limits (such as Dropbear; local cap is 120 KiB) or `ForceCommand` / `RemoteCommand` overrides are unsupported.
 - **TTY mirroring &amp; non-PTY interrupts** — allocates a remote PTY (`-t`) only when both local `stdin` and `stdout` are TTYs; otherwise passes `-T` (adding `-o BatchMode=yes` only when `stdin` is not a TTY, so redirecting `stdout` from a terminal still permits SSH auth/host-key prompts, while TTY `stdin` + redirected `stdout` declines interactive confirmation and piped `stdin` + TTY `stdout` disables color). Under non-PTY mode, interrupting locally may still let an already-started remote cleanup finish; `ForceCommand` exiting `0` without a cleaner completion code is treated as an unknown remote outcome.
 - **Process visibility** — the base64-encoded bootstrap command (containing this open-source script and forwarded CLI arguments) is visible in remote `ps` and command audit logs; "zero remote footprint" applies strictly to remote disk files and config.
 
