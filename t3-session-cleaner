@@ -4163,6 +4163,8 @@ def read_key() -> str:
             return k
         winch_fd = _ACTIVE_WINCH_FD
         if k == "resize" or (winch_fd is not None and select.select([winch_fd], [], [], 0)[0]):
+            if winch_fd is not None:
+                _drain_fd(winch_fd)
             _flush_tty_input()  # keys typed around a resize may have targeted a hidden page
             return "resize"
         if _tui_too_small():
