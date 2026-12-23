@@ -37,7 +37,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 
 ### 交互式 TUI
 
-在终端直接执行 `t3-session-cleaner` 即可打开主面板，用于查看空间占比、执行标准/彻底清理、清理失效索引，或逐条勾选会话（终端窗口至少 74×20）：
+在终端直接执行 `t3-session-cleaner` 即可打开主面板，用于查看空间占比、执行标准/彻底清理、清理失效索引，或逐条勾选会话（终端窗口至少 74×20，配色自动适应深色或浅色背景）：
 
 <p align="center">
   <img src="./assets/tui-select-zh.png" alt="t3-session-cleaner 自定义会话勾选视图" width="760" />

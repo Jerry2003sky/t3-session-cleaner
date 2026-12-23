@@ -831,8 +831,16 @@ class Style:
         "border": "38;5;239", "subtle": "38;5;247", "accent": "38;5;111",
         "accent_bold": "1;38;5;117", "green": "38;5;114", "yellow": "38;5;221", "orange": "38;5;173",
         "cyan": "38;5;116", "bold_cyan": "1;38;5;117", "lavender": "38;5;141",
-        "red": "38;5;203", "bold_red": "1;38;5;203",
+        "red": "38;5;203", "bold_red": "1;38;5;203", "bar": "48;5;236",
     }
+    _LIGHT_CODES = {
+        "soft": "38;5;238", "hi": "1;38;5;232", "dim": "38;5;243",
+        "border": "38;5;250", "subtle": "38;5;240", "accent": "38;5;25",
+        "accent_bold": "1;38;5;25", "green": "38;5;28", "yellow": "38;5;94", "orange": "38;5;166",
+        "cyan": "38;5;30", "bold_cyan": "1;38;5;24", "lavender": "38;5;97",
+        "red": "38;5;160", "bold_red": "1;38;5;160", "bar": "48;5;254",
+    }
+    light = False  # set once the terminal reports a light background
 
     def __init__(self, enabled: bool) -> None:
         self.enabled = enabled
@@ -841,7 +849,7 @@ class Style:
         return f"\x1b[{code}m{text}\x1b[0m" if (self.enabled and text) else text
 
     def __getattr__(self, name: str):
-        code = self._CODES.get(name)
+        code = (self._LIGHT_CODES if Style.light else self._CODES).get(name)
         if code is None:
             raise AttributeError(name)
         return lambda text: self.wrap(code, text)
@@ -851,7 +859,7 @@ def row_bar(st: Style, text: str, width: int) -> str:
     """Full-width band behind the row under the cursor; plain text when color is off."""
     if not st.enabled:
         return text
-    on, off = "\x1b[48;5;236m", "\x1b[0m"
+    on, off = st.bar("|").split("|")
     return on + (text + " " * (width - display_width(text))).replace(off, off + on) + off
 
 
@@ -4179,6 +4187,15 @@ def read_key() -> str:
         return k
 
 
+def _is_light_background(osc: bytes) -> Optional[bool]:
+    """Parse an OSC 11 background-color reply; None when it is anything else."""
+    m = re.match(rb"11;rgba?:([0-9a-f]{1,4})/([0-9a-f]{1,4})/([0-9a-f]{1,4})", osc, re.I)
+    if not m:
+        return None
+    red, green, blue = (int(v, 16) / (16 ** len(v) - 1) for v in m.groups())
+    return 0.299 * red + 0.587 * green + 0.114 * blue > 0.5
+
+
 def _read_raw_key() -> str:
     fd = sys.stdin.fileno()
     winch_fd = _ACTIVE_WINCH_FD
@@ -4226,6 +4243,18 @@ def _read_raw_key() -> str:
                 if 0x40 <= bn[0] <= 0x7E:
                     break
             return _CSI_KEYS.get(bytes(seq), "")
+        if b1 == b"]":  # OSC reply: swallow it whole so its letters never act as keys
+            osc = bytearray()
+            while len(osc) < 256 and not osc.endswith((b"\x07", b"\x1b\\")) and select.select([fd], [], [], 0.15)[0]:
+                bn = os.read(fd, 1)
+                if not bn:
+                    break
+                osc.extend(bn)
+            light = _is_light_background(bytes(osc))
+            if light is None or light == Style.light:
+                return ""
+            Style.light = light
+            return "resize"  # repaint with the other palette
         if b1 == b"O":
             return _SS3_KEYS.get(os.read(fd, 1), "") if select.select([fd], [], [], 0.15)[0] else ""
         return ""
@@ -5156,6 +5185,8 @@ def run_interactive_menu(
     fatal_rc: Optional[int] = None
 
     with RawTerminalSession(tr):
+        if st.enabled:
+            sys.stdout.write("\x1b]11;?\x1b\\")  # ask for the background color; read_key handles the reply
         while True:
             menu_items = build_menu_items()
             width = term_width()

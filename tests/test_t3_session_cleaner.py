@@ -7937,6 +7937,39 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertTrue({orphan, del_ids[0]} <= left, left)  # pre-existing stale rows stay
             self.assertEqual(del_ids[1] in left, keep_index)
 
+    def test_tui_follows_terminal_background_color(self):
+        t = self.root / "t_tui_light"
+        make_fixture(t, del_sizes=(4096, 2048), del_age_hours=72.0)
+        cmd = [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"]
+        env = {**self.env, "TERM": "xterm-256color"}
+        dark_bar, light_bar, ask = "\x1b[48;5;236m", "\x1b[48;5;254m", "\x1b]11;?"
+        light, dark = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\", b"\x1b]11;rgb:1a1a/1b1b/aaaa\x07"
+
+        rc, caps = run_pty(
+            cmd, env, cols=92, rows=26,
+            steps=[(light, "标准清理"), (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), dark, b"x", b"\x1b", b"q"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(caps[0].count(ask), 1)
+        self.assertIn(dark_bar, caps[0])
+        for cap in caps[1:4]:
+            self.assertIn(light_bar, cap)
+            self.assertNotIn(dark_bar, cap)
+        self.assertIn(dark_bar, caps[4])
+        # The "a" digits of a reply must not act as the select-all key.
+        self.assertIn("已选 0 项", strip_ansi((caps[4] + caps[5]).split("\x1b[H")[-1]))
+
+        # A repeated or malformed reply changes nothing; without color nothing is asked.
+        rc, caps = run_pty(cmd, env, cols=92, rows=26, steps=[dark, b"\x1b]11;bad\x07", b"\x1b[B", b"q"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn(light_bar, "".join(caps))
+        rc, caps = run_pty([*cmd, "--no-color"], env, cols=92, rows=26, steps=[b"q"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn(ask, "".join(caps))
+
+        style = load_module().Style
+        self.assertEqual(style._CODES.keys(), style._LIGHT_CODES.keys())
+
     def test_tui_ratio_notice_and_show_active_cursor(self):
         t = self.root / "t_tui_polish"
         acps, _ = make_fixture(t, active_sz=2500, del_sizes=(2000, 1000), del_age_hours=72.0, multi_profile=True)

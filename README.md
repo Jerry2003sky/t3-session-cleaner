@@ -37,7 +37,7 @@ Make sure `~/.local/bin` is in your `$PATH`, then run `t3-session-cleaner`. Run 
 
 ### Interactive TUI
 
-Running `t3-session-cleaner` in a terminal opens the dashboard, where you can inspect disk usage, run a standard or deep clean, prune stale index rows, or pick sessions individually (needs a window of at least 74×20):
+Running `t3-session-cleaner` in a terminal opens the dashboard, where you can inspect disk usage, run a standard or deep clean, prune stale index rows, or pick sessions individually (needs a window of at least 74×20; colors follow the terminal's light or dark background):
 
 <p align="center">
   <img src="./assets/tui-select-en.png" alt="t3-session-cleaner per-session selector" width="760" />
