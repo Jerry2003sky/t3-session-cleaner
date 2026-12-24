@@ -21,10 +21,23 @@ import test_t3_session_cleaner as base
 mod = base.mod
 UNKNOWN_ID = "44444444-4444-4444-4444-444444444444"
 SUPER_ID = "55555555-5555-5555-5555-555555555555"
+HOLD_OPEN = "import sys; f = open(sys.argv[1], 'rb'); print('ready', flush=True); sys.stdin.read()"
 
 
 class AutoCleanCase(base.TestT3SessionCleaner):
     """Shares the isolated environment without re-running the inherited tests."""
+
+    @contextlib.contextmanager
+    def _process(self, code: str, *args: str):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), b"ready")
+            yield proc
+        finally:
+            proc.kill()
+            proc.communicate()
 
 
 for _name in dir(base.TestT3SessionCleaner):
@@ -43,18 +56,6 @@ class TestAgyGuard(AutoCleanCase):
         for uid in (UNKNOWN_ID, SUPER_ID):
             os.utime(acps[0] / "conversations" / f"{uid}.db", (stamp, stamp))
         return t, acps, deleted
-
-    @contextlib.contextmanager
-    def _process(self, code: str, *args: str):
-        proc = subprocess.Popen(
-            [sys.executable, "-c", code, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE
-        )
-        try:
-            self.assertEqual(proc.stdout.readline().strip(), b"ready")
-            yield proc
-        finally:
-            proc.kill()
-            proc.communicate()
 
     def _agy(self, acp: Path):
         """A process that names the profile like T3's agy but holds no session or index file."""
@@ -368,14 +369,27 @@ class TestSchedule(AutoCleanCase):
         acps, deleted = base.make_fixture(t)
         self._settings(ignore_cooldown=True, index=False)
         held, free = (acps[0] / "conversations" / f"{u}.db" for u in deleted[:2])
-        code = "import sys; f = open(sys.argv[1], 'rb'); print('ready', flush=True); sys.stdin.read()"
-        with subprocess.Popen([sys.executable, "-c", code, str(held)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-            self.assertEqual(proc.stdout.readline().strip(), b"ready")
+        with self._process(HOLD_OPEN, str(held)):
             self.assertEqual(self._run(t), 0)
-            proc.stdin.close()
         self.assertTrue(held.exists())
         self.assertFalse(free.exists())
         self.assertEqual(self._last()["state"], "done")  # already left out by the scan, not only by the final check
+
+    def test_run_checks_open_files_again_right_before_moving(self):
+        t = self.root / "t_late"
+        acps, deleted = base.make_fixture(t)
+        self._settings(ignore_cooldown=True, index=False)
+        held, free = (acps[0] / "conversations" / f"{u}.db" for u in deleted[:2])
+        real = mod._run_cleanup
+
+        def opened_after_the_scan(home, chosen, **kwargs):
+            self.assertEqual(len(chosen), 2)
+            with self._process(HOLD_OPEN, str(held)):
+                return real(home, chosen, **kwargs)
+
+        with mock.patch.object(mod, "_run_cleanup", side_effect=opened_after_the_scan):
+            self.assertEqual(self._run(t), 0)
+        self.assertEqual((held.exists(), free.exists(), self._last()["state"]), (True, False, "partial"))
 
     def test_leftover_problems_are_not_reported_as_nothing_to_clean(self):
         for problem in ("staging", "index"):
@@ -541,6 +555,19 @@ class TestSchedule(AutoCleanCase):
             self.assertIn("OnCalendar=*-*-* 07:30:00\nPersistent=true", timer)
             self.assertEqual((mod.read_auto_job().command, mod.read_auto_job().config_dir), (expected, self.cfg))
 
+    def test_unusual_paths_and_default_directories_survive_the_job_file(self):
+        t = self.root / "t \u2028 \\ 'x'"
+        base.make_fixture(t)
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+            del os.environ[name]
+        for family in ("darwin", "linux"):
+            with self.subTest(family=family), mock.patch.object(mod, "platform_family", return_value=family):
+                mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+                job = mod.read_auto_job()
+                self.assertEqual(job.command[5:], [str(t.resolve())])
+                self.assertEqual(job.config_dir, self.home / ".config" / "t3-session-cleaner")
+                mod.disable_auto_clean()
+
     def test_changing_the_systemd_timer_does_not_run_it_at_once(self):
         t = self.root / "t_stamp"
         base.make_fixture(t)
@@ -629,13 +656,54 @@ class TestSchedule(AutoCleanCase):
                     left = mod._auto_job_files() + mod._auto_stamp_paths() + [link, self.cfg / "schedule.json"]
                     self.assertEqual([p for p in left if os.path.lexists(p)], [])
 
-    def test_unrestored_job_is_reported(self):
+    def test_unrestored_job_is_reported_and_can_still_be_removed(self):
         t = self.root / "t_lost"
         base.make_fixture(t)
-        mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
-        with mock.patch.object(mod, "_start_auto_job", side_effect=RuntimeError("no")), \
-                self.assertRaisesRegex(RuntimeError, "previous job could not be restored"):
-            mod.enable_auto_clean(mod.AutoSettings(time="07:30"), t, self.tr)
+        for family in ("darwin", "linux"):
+            with self.subTest(family=family), mock.patch.object(mod, "platform_family", return_value=family):
+                mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+
+                def stops_then_fails():
+                    (self.sched / "active").unlink(missing_ok=True)
+                    raise RuntimeError("no")
+
+                with mock.patch.object(mod, "_start_auto_job", side_effect=stops_then_fails), \
+                        self.assertRaisesRegex(RuntimeError, "previous job could not be restored"):
+                    mod.enable_auto_clean(mod.AutoSettings(time="07:30"), t, self.tr)
+                job = mod.read_auto_job()  # its file would load again at the next login
+                self.assertEqual((job.state, len(job.command)), ("idle", 6))
+                self.assertIn("at the next login", mod._auto_warnings(job, t, self.tr)[0])
+                mod.disable_auto_clean()
+                self.assertEqual(mod.read_auto_job().state, "off")
+
+    def test_nothing_changes_when_the_scheduler_cannot_be_asked(self):
+        t = self.root / "t_blind"
+        base.make_fixture(t)
+        missing = {"T3_CLEAN_SCHEDULER_BIN": str(self.root / "missing")}
+        for family in ("darwin", "linux"):
+            for how in ("bus", "missing"):
+                for registered in (True, False):
+                    with self.subTest(family=family, how=how, registered=registered), \
+                            mock.patch.object(mod, "platform_family", return_value=family):
+                        if registered:
+                            mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+                        files = mod._auto_job_files() + [self.cfg / "schedule.json"]
+                        before = [p.read_bytes() if p.exists() else None for p in files]
+                        (self.sched / "bus_down").touch()
+                        with mock.patch.dict(os.environ, missing if how == "missing" else {}), \
+                                mock.patch.object(mod, "_start_auto_job") as start, mock.patch.object(mod, "_stop_auto_job") as stop:
+                            for change in (mod.disable_auto_clean, lambda: mod.enable_auto_clean(mod.AutoSettings(time="07:30"), t, self.tr)):
+                                with self.assertRaisesRegex(RuntimeError, "not found|connect to bus"):
+                                    change()
+                            self.assertEqual(mod.read_auto_job().state, "unknown" if registered else "off")
+                            start.assert_not_called()  # the scheduler may answer again halfway through
+                            stop.assert_not_called()
+                        (self.sched / "bus_down").unlink()
+                        self.assertEqual([p.read_bytes() if p.exists() else None for p in files], before)
+                        mod.disable_auto_clean()
+                        (self.cfg / "schedule.json").unlink(missing_ok=True)
+                        for stamp in mod._auto_stamp_paths():
+                            self.assertFalse(stamp.exists())
 
     def test_status_follows_the_job_not_this_shell(self):
         t = self.root / "t_xdg"
@@ -660,7 +728,7 @@ class TestSchedule(AutoCleanCase):
         t = self.root / "t_damaged"
         base.make_fixture(t)
         for family, damage in (("darwin", lambda b: b[:200]), ("darwin", lambda b: plistlib.dumps(["x"])),
-                               ("darwin", lambda b: b""), ("linux", lambda b: b'ExecStart="x\n'), ("linux", lambda b: b"\xff")):
+                               ("darwin", lambda b: b""), ("darwin", lambda b: b.replace(b"UTF-8", b"UTX-9")), ("linux", lambda b: b'ExecStart="x\n'), ("linux", lambda b: b"\xff")):
             with mock.patch.object(mod, "platform_family", return_value=family):
                 mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
                 path = mod._auto_job_files()[0]

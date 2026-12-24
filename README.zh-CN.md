@@ -74,7 +74,7 @@ t3-session-cleaner --schedule status   # 查看设置、下次与上次运行结
 t3-session-cleaner --schedule off      # 关闭并保留设置
 ```
 
-任务由系统自带的 launchd（macOS）或 systemd 用户定时器（Linux）运行。Linux 退出登录后任务会暂停，如需一直运行，请执行 `loginctl enable-linger`。清理远程服务器时，请在该服务器上安装本工具并开启。在清理进行中关闭时，macOS 会中断并还原，Linux 会让这一次跑完。卸载前请先运行 `--schedule off`。
+任务由系统自带的 launchd（macOS）或 systemd 用户定时器（Linux）运行。Linux 退出登录后任务会暂停，如需一直运行，请执行 `loginctl enable-linger`。清理远程服务器时，请在该服务器上安装本工具并开启。清理进行中如果关闭或保存修改，macOS 会中断并还原，Linux 会让这一次跑完。卸载前请先运行 `--schedule off`。
 
 ### 命令行模式
 

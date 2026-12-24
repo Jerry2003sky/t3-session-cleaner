@@ -74,7 +74,7 @@ t3-session-cleaner --schedule status   # Show settings, next run, and last resul
 t3-session-cleaner --schedule off      # Turn off and keep the settings
 ```
 
-The job runs on the system's own launchd (macOS) or a systemd user timer (Linux). On Linux it pauses while you are logged out; run `loginctl enable-linger` to keep it going. For a remote server, install the tool on that server and turn it on there. Turning it off during a cleanup stops and rolls it back on macOS, and lets it finish on Linux. Run `--schedule off` before uninstalling.
+The job runs on the system's own launchd (macOS) or a systemd user timer (Linux). On Linux it pauses while you are logged out; run `loginctl enable-linger` to keep it going. For a remote server, install the tool on that server and turn it on there. Turning it off or saving changes during a cleanup stops and rolls that cleanup back on macOS, and lets it finish on Linux. Run `--schedule off` before uninstalling.
 
 ### CLI Mode
 
