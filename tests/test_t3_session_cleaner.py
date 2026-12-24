@@ -30,7 +30,7 @@ import termios
 import time
 import unicodedata
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -6834,6 +6834,65 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         self.assertTrue(mutated["done"])
         self.assertNotIn(u_late, state.active_uuids)
+
+    def test_wal_databases_without_sidecar_files_stay_usable(self):
+        """T3 / agy delete -wal and -shm on a clean exit; Apple's SQLite then fails a plain mode=ro open."""
+        u_orphan = "33333333-3333-3333-3333-000000000078"
+        t = self.root / "t_no_sidecars"
+        acps, _ = make_fixture(t, del_sizes=(4096,), orphan_ids=(u_orphan,))
+        state_db = t / "userdata" / "statev2.sqlite"
+        sdb = acps[0] / "conversation_summaries.db"
+
+        def strip_sidecars():
+            for db in (state_db, sdb):
+                with closing(sqlite3.connect(db)) as c:
+                    self.assertEqual(c.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                for suffix in ("-wal", "-shm"):
+                    Path(f"{db}{suffix}").unlink(missing_ok=True)
+
+        # Preview reads both databases without changing a byte of either.
+        strip_sidecars()
+        before = (state_db.read_bytes(), sdb.read_bytes())
+        cmd = [str(SCRIPT), "--t3-home", str(t), "-n", "--prune-summaries", "--skip-lsof"]
+        res = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("unable to open", res.stdout + res.stderr)
+        self.assertEqual((state_db.read_bytes(), sdb.read_bytes()), before)
+
+        # The connection still refuses writes and sees commits made elsewhere (prune relies on data_version).
+        strip_sidecars()
+        with closing(mod.open_readonly_sqlite(sdb)) as ro, closing(sqlite3.connect(sdb)) as writer:
+            version = ro.execute("PRAGMA data_version").fetchone()[0]
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                ro.execute("DELETE FROM conversation_summaries")
+            writer.execute("UPDATE conversation_summaries SET title = 'x' WHERE title = 'Active'")
+            writer.commit()
+            self.assertNotEqual(ro.execute("PRAGMA data_version").fetchone()[0], version)
+
+        # Index pruning works end to end from the same on-disk state.
+        strip_sidecars()
+        out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        self.assertEqual((out.exit_code, out.pruned_rows), (0, 1), out.stderr_lines)
+        self.assertNotIn(u_orphan, mod.read_summary_index(acps[0])[1])
+
+        # Never retry read-write when a rollback journal is present: that would replay it into the database.
+        journal = Path(f"{state_db}-journal")
+        for suffix in ("-wal", "-shm"):
+            Path(f"{state_db}{suffix}").unlink(missing_ok=True)
+        journal.write_bytes(b"")
+        real_connect = sqlite3.connect
+        uris = []
+
+        def deny_ro(target, *a, **kw):
+            uris.append(target)
+            if target.endswith("?mode=ro"):
+                raise sqlite3.OperationalError("unable to open database file")
+            return real_connect(target, *a, **kw)
+
+        with mock.patch.object(mod.sqlite3, "connect", side_effect=deny_ro):
+            with self.assertRaises(sqlite3.OperationalError):
+                mod.open_readonly_sqlite(state_db)
+        self.assertEqual(len(uris), 1)
 
     def test_scoped_build_plan_disk_ids_and_measure_skip(self):
         t = self.root / "t_scoped_plan"

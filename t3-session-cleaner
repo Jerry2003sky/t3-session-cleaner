@@ -1093,8 +1093,28 @@ def format_age(mtime: float, now: float) -> str:
 
 
 def open_readonly_sqlite(path: Path) -> sqlite3.Connection:
-    encoded = urllib.parse.quote(path.resolve().as_posix(), safe="/")
-    return sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=5.0)
+    """Open a connection that cannot modify data, even for a WAL database whose -wal file is gone."""
+    real = path.resolve()
+    uri = f"file:{urllib.parse.quote(real.as_posix(), safe='/')}?mode="
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(uri + "ro", uri=True, timeout=5.0)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
+        # Apple's SQLite cannot create a missing -wal under mode=ro. Not immutable=1: it ignores locks and
+        # concurrent commits. A -journal may be hot, and opening read-write would roll it back.
+        if "unable to open" not in str(exc) or any(os.path.lexists(f"{real}{s}") for s in ("-wal", "-journal")):
+            raise
+    conn = sqlite3.connect(uri + "rw", uri=True, timeout=5.0)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def sanitize_message_text(text: Optional[str]) -> str:
