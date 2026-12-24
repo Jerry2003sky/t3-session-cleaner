@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import io
+import json
 import os
+import plistlib
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -151,7 +156,11 @@ class TestAgyGuard(AutoCleanCase):
 
             with mock.patch.object(mod, "inspect_plan_probes", side_effect=hidden):
                 _, blocked = mod.reverify_before_execute(t, tr, chosen, skip_lsof=False, min_age_hours=0.0)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    mod.main(["--t3-home", str(t), "-n", "--skip-lsof", "--include-unknown", "--min-age", "0", "--lang", "en"])
             self.assertEqual({s.uuid for s, _ in blocked}, {UNKNOWN_ID, SUPER_ID})
+            self.assertIn("agy running", out.getvalue())
 
     def test_guard_is_per_profile(self):
         t, acps, _ = self._fixture("t_multi", multi_profile=True)
@@ -176,6 +185,375 @@ class TestAgyGuard(AutoCleanCase):
         self.assertEqual(list(self.trash_dir.iterdir()), [])
         out = mod._run_cleanup(t, chosen, **kwargs)
         self.assertEqual((out.exit_code, out.cleaned_count), (0, 4))
+
+
+STUB = """#!/bin/sh
+dir=%(dir)s
+echo "$*" >> "$dir/calls"
+case "$*" in
+  print*|*is-active*) [ -e "$dir/active" ] ;;
+  bootout*|*" stop "*|*disable*) rm -f "$dir/active" ;;
+  bootstrap*|*" start "*)
+    if [ -e "$dir/fail" ]; then echo "simulated failure" >&2; exit 5; fi
+    touch "$dir/active" ;;
+esac
+"""
+
+
+class TestSchedule(AutoCleanCase):
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / "home dir"  # the space must survive quoting
+        self.home.mkdir()
+        self.sched = self.root / "sched"
+        self.sched.mkdir()
+        stub = self.sched / "stub"
+        stub.write_text(STUB % {"dir": self.sched}, encoding="utf-8")
+        stub.chmod(0o755)
+        self.script = self.home / "bin" / "t3-session-cleaner"
+        self.script.parent.mkdir()
+        shutil.copy2(base.SCRIPT, self.script)
+        extra = {"HOME": str(self.home), "T3_CLEAN_SCHEDULER_BIN": str(stub)}
+        os.environ.update(extra)
+        self.env.update(extra)
+        self.cfg = self.cfg_dir / "t3-session-cleaner"
+        self.tr = mod.Translator("en")
+        patcher = mock.patch.object(mod, "__file__", str(self.script))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # In-process scheduled runs replace the handler.
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+
+    def _cli(self, *args: str):
+        return subprocess.run(
+            [sys.executable, str(self.script), "--no-color", *args], env=self.env, capture_output=True, text=True,
+            stdin=subprocess.DEVNULL,
+        )
+
+    def _settings(self, **changes) -> None:
+        self.cfg.mkdir(parents=True, exist_ok=True)
+        data = {**vars(mod.AutoSettings()), **changes}
+        (self.cfg / "schedule.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def _last(self) -> dict:
+        return json.loads((self.cfg / "schedule-last.json").read_text(encoding="utf-8"))
+
+    def _run(self, t: Path) -> int:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return mod.run_auto_clean(t, mod.Style(False), self.tr)
+
+    def _rows(self, acp: Path) -> int:
+        with contextlib.closing(base.sqlite3.connect(acp / "conversation_summaries.db")) as conn:
+            return conn.execute("SELECT count(*) FROM conversation_summaries").fetchone()[0]
+
+    @staticmethod
+    def _shell_ids(count: int):
+        return tuple(f"33333333-3333-3333-3333-{i:012d}" for i in range(count))
+
+    # ---- what a scheduled run cleans
+
+    def test_run_follows_the_saved_settings_only(self):
+        for i, (flags, expected) in enumerate((
+            ({}, set()),
+            ({"ignore_cooldown": True}, {"deleted"}),
+            ({"ignore_cooldown": True, "superseded": True}, {"deleted", "super"}),
+            ({"ignore_cooldown": True, "unknown": True}, {"deleted", "unknown"}),
+        )):
+            with self.subTest(flags=flags):
+                t = self.root / f"t_run_{i}"
+                acps, deleted = base.make_fixture(t, del_age_hours=1.0, del_sizes=(1024,))
+                self._insert_superseded(t, acps[0], SUPER_ID, 1024)
+                conv = acps[0] / "conversations"
+                (conv / f"{UNKNOWN_ID}.db").write_bytes(b"U")
+                os.utime(conv / f"{SUPER_ID}.db")
+                self._settings(index=False, **flags)
+                self.assertEqual(self._run(t), 0)
+                names = {"deleted": deleted[0], "super": SUPER_ID, "unknown": UNKNOWN_ID}
+                self.assertEqual({k for k, u in names.items() if not (conv / f"{u}.db").exists()}, expected)
+                self.assertEqual((self._last()["state"], self._last()["sessions"]), ("done", len(expected)))
+
+    def test_default_cooldown_and_nothing_to_do_leaves_trash_alone(self):
+        t = self.root / "t_default"
+        acps, deleted = base.make_fixture(t, del_sizes=(1024,), orphan_ids=self._shell_ids(1))
+        self._settings()
+        res = self._cli("--schedule", "run", "--t3-home", str(t))
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertEqual(self._rows(acps[0]), 1)  # the cleaned profile drops its stale rows too
+        bundles = sorted(p.name for p in self.trash_dir.iterdir())
+        self.assertEqual(len(bundles), 2)
+        last_raw = (self.cfg / "schedule-last.json").read_text(encoding="utf-8")
+        self.assertNotIn(deleted[0], last_raw + res.stdout)
+        self.assertNotIn("Deleted 1", last_raw + res.stdout)
+        res = self._cli("--schedule", "run", "--t3-home", str(t))
+        self.assertIn("nothing to clean", res.stdout)
+        self.assertEqual(sorted(p.name for p in self.trash_dir.iterdir()), bundles)
+
+    def test_index_threshold_counts_each_profile_alone(self):
+        for rows, pruned in ((19, False), (20, True)):
+            with self.subTest(rows=rows):
+                t = self.root / f"t_rows_{rows}"
+                acps, _ = base.make_fixture(t, del_sizes=(), orphan_ids=self._shell_ids(rows))
+                self._settings()
+                self.assertEqual(self._run(t), 0)
+                self.assertEqual(self._rows(acps[0]), 1 if pruned else rows + 1)
+        t = self.root / "t_rows_multi"
+        acps, _ = base.make_fixture(t, del_sizes=(1024,), orphan_ids=self._shell_ids(2), multi_profile=True)
+        self._settings()
+        self.assertEqual(self._run(t), 0)
+        self.assertEqual([self._rows(a) for a in acps], [1, 3])
+        t = self.root / "t_rows_off"
+        acps, _ = base.make_fixture(t, del_sizes=(), orphan_ids=self._shell_ids(30))
+        self._settings(index=False)
+        self.assertEqual(self._run(t), 0)
+        self.assertEqual(self._rows(acps[0]), 31)
+
+    def test_blocked_sessions_do_not_unlock_the_index(self):
+        t = self.root / "t_blocked"
+        acps, _ = base.make_fixture(t, del_sizes=(1024,), orphan_ids=self._shell_ids(2))
+        self._settings()
+        with mock.patch.object(mod, "reverify_before_execute", side_effect=lambda _h, _tr, chosen, **_k: ([], [(s, "x") for s in chosen])):
+            self.assertEqual(self._run(t), 0)
+        self.assertEqual(self._rows(acps[0]), 4)
+        self.assertEqual((self._last()["state"], self._last()["sessions"]), ("partial", 0))
+        self.assertEqual(list(self.trash_dir.iterdir()), [])
+
+    def test_missing_or_invalid_settings_refuse_to_run(self):
+        t = self.root / "t_invalid"
+        _, deleted = base.make_fixture(t)
+        good = vars(mod.AutoSettings())
+        bad = [None, "{", "[]", {"mode": "daily"}, {**good, "extra": 1}, {**good, "mode": "hourly"}, {**good, "every": 5},
+               {**good, "time": "24:00"}, {**good, "index": 1}, {**good, "every": True}, {**good, "time": "12:00\n"}]
+        for raw in bad:
+            with self.subTest(raw=raw):
+                self.cfg.mkdir(parents=True, exist_ok=True)
+                path = self.cfg / "schedule.json"
+                path.unlink() if path.exists() else None
+                if raw is not None:
+                    path.write_text(raw if isinstance(raw, str) else json.dumps(raw), encoding="utf-8")
+                self.assertEqual(self._run(t), 2)
+                self.assertEqual(self._last()["state"], "settings")
+        self.assertEqual(list(self.trash_dir.iterdir()), [])
+
+    def test_safety_refusals_are_recorded(self):
+        t = self.root / "t_refuse"
+        base.make_fixture(t)
+        self._settings()
+        fd = os.open(t / "userdata", os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(self._run(t), 1)
+        finally:
+            os.close(fd)
+        self.assertEqual(self._last()["state"], "busy")
+        with mock.patch.object(mod, "inspect_owner_mismatch", return_value="owner differs"):
+            self.assertEqual(self._run(t), 2)
+        self.assertEqual(self._last()["state"], "refused")
+        real = mod.inspect_plan_probes
+
+        def no_handles(*args, **kwargs):
+            owner, err, handles, procs = real(*args, **kwargs)
+            return owner, err, {acp: (set(), False, "lsof failed") for acp in handles}, procs
+
+        with mock.patch.object(mod, "inspect_plan_probes", side_effect=no_handles):
+            self.assertEqual(self._run(t), 2)
+        self.assertEqual(self._last()["state"], "refused")
+        (t / "userdata" / "statev3.sqlite").write_bytes(b"")
+        self.assertEqual(self._run(t), 2)
+        self.assertEqual(self._last()["state"], "refused")
+        self.assertEqual(list(self.trash_dir.iterdir()), [])
+
+    def test_sigterm_while_trashing_rolls_back(self):
+        t = self.root / "t_term"
+        acps, deleted = base.make_fixture(t)
+        self._settings()
+        started = self.root / "started"
+        slow = self.root / "bin" / "slow_trash"
+        slow.write_text(f"#!/bin/sh\ntouch '{started}'\nsleep 2\nexit 1\n", encoding="utf-8")
+        slow.chmod(0o755)
+        proc = subprocess.Popen(
+            [sys.executable, str(self.script), "--schedule", "run", "--t3-home", str(t)],
+            env={**self.env, "T3_CLEAN_TRASH_BIN": str(slow)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 15
+        while not started.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self._last()["state"], "running")
+        proc.terminate()
+        self.assertEqual(proc.wait(15), 130)
+        self.assertEqual(self._last()["state"], "interrupted")
+        self.assertTrue(all((acps[0] / "conversations" / f"{u}.db").exists() for u in deleted))
+        self.assertFalse((acps[0].parent / ".t3-clean-staging").exists())
+
+    # ---- registering the job
+
+    def test_cli_on_status_off_roundtrip(self):
+        t = self.root / "t cli"
+        base.make_fixture(t)
+        self.assertIn("Off", self._cli("--schedule", "status", "--t3-home", str(t)).stdout)
+        for _ in range(2):  # repeating it is harmless
+            res = self._cli("--schedule", "on", "--t3-home", str(t))
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            self.assertIn("daily 12:00", res.stdout)
+            self.assertIn("Files go to the Trash", res.stdout)
+        res = self._cli("--schedule", "status")  # reports the job's own data root
+        self.assertIn("On · daily 12:00", res.stdout)
+        self.assertIn(str(t.resolve()), res.stdout)
+        self.assertNotIn("another data root", res.stdout)
+        # An older version rewriting config.json on a language switch must not touch the schedule.
+        mod.save_lang("zh")
+        self.assertEqual(vars(mod.load_auto_settings()), vars(mod.AutoSettings()))
+        (self.cfg / "schedule.json").write_text("{", encoding="utf-8")
+        self.assertIn("settings missing or invalid", self._cli("--schedule", "status", "--lang", "en").stdout)
+        self.assertEqual(self._cli("--schedule", "off").returncode, 0)  # works without readable settings
+        self.assertFalse((self.sched / "active").exists())
+        self.assertFalse(any(p.exists() for p in mod._auto_job_files()))
+        self.assertEqual(self._cli("--schedule", "off").returncode, 0)
+
+    def test_schedule_rejects_other_modes(self):
+        for extra in (["--apply"], ["-n"], ["-y"], ["-i"], ["--skip-lsof"], ["--min-age", "0"], ["--ssh", "box"], ["--update"], ["--include-unknown"]):
+            with self.subTest(extra=extra):
+                self.assertEqual(self._cli("--schedule", "on", *extra).returncode, 2)
+        self.assertFalse((self.sched / "calls").exists())
+
+    def test_enable_refuses_git_checkout_and_unknown_state_db(self):
+        t = self.root / "t_refuse_on"
+        base.make_fixture(t)
+        (self.script.parent / ".git").mkdir()
+        self.assertIn("Git checkout", self._cli("--schedule", "on", "--t3-home", str(t)).stderr)
+        (self.script.parent / ".git").rmdir()
+        (t / "userdata" / "statev3.sqlite").write_bytes(b"")
+        self.assertEqual(self._cli("--schedule", "on", "--t3-home", str(t)).returncode, 2)
+        self.assertFalse(any(p.exists() for p in mod._auto_job_files()))
+
+    def test_failed_registration_restores_the_previous_job(self):
+        t = self.root / "t_restore"
+        base.make_fixture(t)
+        for family in ("darwin", "linux"):
+            with self.subTest(family=family), mock.patch.object(mod, "platform_family", return_value=family), \
+                    mock.patch.object(mod.time, "sleep"):
+                files = mod._auto_job_files() + [mod._auto_path("schedule.json")]
+                (self.sched / "fail").touch()
+                with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                    mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+                (self.sched / "fail").unlink()
+                self.assertFalse(any(p.exists() for p in files))
+                mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+                before = [p.read_bytes() for p in files]
+                real = mod._start_auto_job
+                calls = []
+
+                def fail_once():
+                    calls.append(1)
+                    if len(calls) == 1:
+                        (self.sched / "active").unlink()
+                        raise RuntimeError("no")
+                    real()
+
+                with mock.patch.object(mod, "_start_auto_job", side_effect=fail_once), self.assertRaises(RuntimeError):
+                    mod.enable_auto_clean(mod.AutoSettings(mode="interval", every=3), t, self.tr)
+                self.assertEqual([p.read_bytes() for p in files], before)
+                self.assertIsNotNone(mod.registered_auto_command())
+                mod.disable_auto_clean()
+                self.assertIsNone(mod.registered_auto_command())
+                (self.cfg / "schedule.json").unlink()
+
+    def test_job_files_carry_exact_paths_times_and_environment(self):
+        t = self.root / 't %h $HOME & "q"'
+        base.make_fixture(t)
+        os.environ["XDG_DATA_HOME"] = str(self.root / "data %u")
+        settings = mod.AutoSettings(mode="interval", every=12)
+        expected = [mod._auto_command(t)[0], str(self.script), "--schedule", "run", "--t3-home", str(t.resolve())]
+        with mock.patch.object(mod, "platform_family", return_value="darwin"):
+            mod.enable_auto_clean(settings, t, self.tr)
+            job = plistlib.loads(mod._auto_job_files()[0].read_bytes())
+            self.assertEqual(job["ProgramArguments"], expected)
+            self.assertEqual(job["StartCalendarInterval"], [{"Hour": 0, "Minute": 0}, {"Hour": 12, "Minute": 0}])
+            self.assertEqual(job["EnvironmentVariables"]["XDG_DATA_HOME"], str(self.root / "data %u"))
+            self.assertEqual(mod.registered_auto_command(), expected)
+        with mock.patch.object(mod, "platform_family", return_value="linux"):
+            mod.enable_auto_clean(mod.AutoSettings(time="07:30"), t, self.tr)
+            service, timer = (p.read_text(encoding="utf-8") for p in mod._auto_job_files())
+            self.assertIn('data %%u"', service)
+            self.assertIn("$$HOME", service)
+            self.assertIn("OnCalendar=*-*-* 07:30:00\nPersistent=true", timer)
+            self.assertEqual(mod.registered_auto_command(), expected)
+
+    def test_changing_the_systemd_timer_does_not_run_it_at_once(self):
+        t = self.root / "t_stamp"
+        base.make_fixture(t)
+        with mock.patch.object(mod, "platform_family", return_value="linux"):
+            mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+            stamp = Path(os.environ["XDG_DATA_HOME"]) / "systemd/timers/stamp-t3-session-cleaner-auto.timer"
+            os.utime(stamp, (1, 1))
+            (self.sched / "calls").unlink()
+            mod.enable_auto_clean(mod.AutoSettings(time="07:30"), t, self.tr)
+            calls = (self.sched / "calls").read_text(encoding="utf-8")
+            self.assertLess(calls.index(" stop "), calls.index("daemon-reload"))
+            self.assertLess(calls.index("daemon-reload"), calls.index(" start "))
+            self.assertLess(abs(time.time() - stamp.stat().st_mtime), 60)
+            mod.disable_auto_clean()
+            self.assertFalse(stamp.exists())
+
+    def test_virtualenv_uses_its_base_interpreter(self):
+        with mock.patch.object(mod.sys, "_base_executable", "/base/python3", create=True):
+            self.assertEqual(mod._auto_command(self.root)[0], "/base/python3")
+
+    # ---- settings page
+
+    def test_tui_page_saves_reports_and_turns_off(self):
+        t = self.root / "t_tui"
+        base.make_fixture(t)
+        for lang, cols, rows in (("zh", 74, 20), ("en", 100, 30)):
+            with self.subTest(lang=lang):
+                tr = mod.Translator(lang)
+                rc, caps = base.run_pty(
+                    [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=cols, rows=rows,
+                    steps=[
+                        (b"jjjjj", "❯ " + tr("act_auto")),
+                        (b"\r", tr("auto_note_trash")),
+                        (b"\x1b[C", tr("auto_dirty")),  # daily -> interval
+                        (b"jjjjj ", tr("off")),  # stale index off
+                        (b"j\r", tr("auto_saved", when=tr("auto_every", h=6))),
+                        (b"\r", tr("auto_turn_off")),
+                        (b"k\r", tr("auto_stopped")),
+                        b"\x1b",
+                    ],
+                )
+                self.assertEqual(rc, 0)
+                for cap in caps[1:-1]:
+                    if "╭" in cap:
+                        self.assertBoxAligned(cap, cols, lang)
+                        self.assertLessEqual(len(cap.split("\x1b[H")[-1].split("\n")), rows)
+                saved = mod.load_auto_settings()
+                self.assertEqual((saved.mode, saved.index), ("interval", False))
+                self.assertFalse((self.sched / "active").exists())
+                (self.cfg / "schedule.json").unlink()
+
+    def test_tui_page_reports_a_failed_registration(self):
+        t = self.root / "t_tui_fail"
+        base.make_fixture(t)
+        env = {**self.env, "T3_CLEAN_SCHEDULER_BIN": str(self.root / "missing")}
+        rc, _ = base.run_pty(
+            [sys.executable, str(self.script), "--t3-home", str(t), "--lang", "en"], env, cols=74, rows=20,
+            steps=[b"jjjjj", b"\r", (b"k\r", "Could not change auto clean"), b"\x1b", b"\x1b"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.cfg / "schedule.json").exists())
+
+    def test_remote_session_has_no_auto_clean_entry(self):
+        t = self.root / "t_remote"
+        base.make_fixture(t)
+        _, reports = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        frames = []
+        args = mod.build_arg_parser().parse_args([])
+        for remote in (False, True):
+            with mock.patch.object(mod, "is_remote_ssh_session", return_value=remote), \
+                    mock.patch.object(mod, "RawTerminalSession"), mock.patch.object(mod, "read_key", return_value="esc"), \
+                    mock.patch.object(mod, "paint_screen", side_effect=frames.append), \
+                    mock.patch.object(mod.sys, "stdin") as fake_in, mock.patch.object(mod.sys, "stdout") as fake_out:
+                fake_in.isatty.return_value = fake_out.isatty.return_value = True
+                mod.run_interactive_menu(t, reports, args, mod.Style(False), self.tr)
+        self.assertEqual([any("Auto clean" in ln for ln in f) for f in frames], [True, False])
 
 
 if __name__ == "__main__":

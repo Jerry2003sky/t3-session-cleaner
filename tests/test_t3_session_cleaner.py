@@ -346,6 +346,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 "XDG_CONFIG_HOME": str(self.cfg_dir),
                 "XDG_DATA_HOME": str(self.xdg_data_dir),
                 "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
+                "T3_CLEAN_SCHEDULER_BIN": str(self.root / "no-scheduler"),
             },
             clear=False,
         )

@@ -46,7 +46,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 - **标准清理** — 清理超过 24 小时冷静期的已删对话。
 - **彻底清理** — 清理全部已删对话（忽略冷静期）以及撤回、`/clear` 或恢复失败后留下的**旧版会话**及其子代理（子代理自身产物会一并移入废纸篓）。
 - **清理索引** — 在目标 Profile 无活跃 Antigravity（`agy`）会话时移除 `conversation_summaries.db` 失效记录（并同步清理 `jetbox_summaries_proto.pb` 对应缓存），无需退出 T3 Code。
-- **未关联会话** — 磁盘上无对应 T3 线程记录的会话，默认绝不自动清理（可在「自定义勾选…」或 CLI `--include-unknown` 中手动挑选；若对应 Profile 的 `conversation_summaries.db` 读取失败则会暂禁清理）。
+- **未关联会话** — 磁盘上无对应 T3 线程记录的会话，默认绝不自动清理（可在「自定义勾选…」或 CLI `--include-unknown` 中手动挑选，也可在「自动清理…」中主动开启；若对应 Profile 的 `conversation_summaries.db` 读取失败则会暂禁清理）。
 
 | 按键 | 功能 |
 | --- | --- |
@@ -58,6 +58,23 @@ chmod +x ~/.local/bin/t3-session-cleaner
 | `r` | 原地重新扫描磁盘与 Antigravity 运行状态 |
 | `l` | 实时切换中 / 英文界面 |
 | `Esc` / `q` / `Ctrl-C` | 返回 / 退出（从自定义勾选的确认页返回时保留勾选） |
+
+### 自动清理
+
+在主面板打开「自动清理…」，选好时间并开启，之后会在后台按时清理，无需再打开本工具：
+
+- **运行时间** — 每天固定时间（默认 12:00），或从 0 点起每 1 / 3 / 6 / 12 小时一次。
+- **清理范围** — 始终清理已删对话，默认保留 24 小时冷静期，也可选择无视；旧版会话和未关联会话默认不清理，可分别开启。失效索引默认一并清理，对应 Profile 的 `agy` 正在运行时跳过，留到下次。
+- **安全检查不变** — 与手动清理使用同一套保护；检查未通过时不清理，只记录原因。没有可清理的内容时，不会往废纸篓放空包。
+- **仍需自行清空废纸篓** — 文件只是移入废纸篓，清空后才释放空间。
+
+```bash
+t3-session-cleaner --schedule on       # 按已保存的设置开启（首次为默认设置）
+t3-session-cleaner --schedule status   # 查看设置、下次与上次运行结果
+t3-session-cleaner --schedule off      # 关闭并保留设置
+```
+
+任务由系统自带的 launchd（macOS）或 systemd 用户定时器（Linux）运行。Linux 退出登录后任务会暂停，如需一直运行，请执行 `loginctl enable-linger`。清理远程服务器时，请在该服务器上安装本工具并开启。卸载前请先运行 `--schedule off`。
 
 ### 命令行模式
 
@@ -92,7 +109,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ## 安全机制与还原
 
 - **最小管理范围** — 仅检查和管理 T3 Antigravity 目录下的 `conversations/`、`brain/`、`annotations/` 及（无活跃 `agy` 时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录。
-- **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理与 `/swarm` worker、进行中的上下文交接/传输与待执行任务、正在占用的文件，外加默认 **24 小时冷静期**。
+- **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理与 `/swarm` worker、进行中的上下文交接/传输与待执行任务、正在占用的文件，外加默认 **24 小时冷静期**。`agy` 运行时（或无法确认时），24 小时内动过的旧版会话与未关联会话一律保留，即使已选择无视冷静期。
 - **保留可读原标题** — 当 T3 将已删对话标题清洗为 `"Deleted thread"` 时，自动回退读取 `nativeMetadata.title` 或 `conversation_summaries.db` 中的原标题，方便清理前核对。
 - **单包进废纸篓，一键还原** — 每次清理打包为单个时间戳目录移入系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash`），内置 `manifest.json` 与防冲突 `restore.sh`。
 - **支持不退出 T3 安全清索引** — 只要目标 Profile 没有活跃的 `agy` 进程或索引文件占用句柄（并通过 `server-owner.sqlite` 验证同 PID namespace 进程可见性），即使 T3 Code 保持运行（如 Linux 无头常驻服务或正运行其他 agent）也可安全清理 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`；改库前必先将完整 WAL 合并快照（同步改写时含原 `.pb`）与 `restore.sh` 备份进废纸篓。
@@ -117,11 +134,11 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 1. **数据库契约校验** — 发现未知/新版 `statev*.sqlite` 或缺少核心 `orchestration_v2_*` 表/字段时直接拒绝执行（退出码 `2`）。
 2. **安全熔断** — 若 T3 存在活跃 Antigravity 线程且磁盘存在会话，但经 T3 证实的活跃白名单命中数为 0，直接中止防止结构漂移导致误删（`ANTIGRAVITY_CONVERSATION_ID` 仅保护当前会话而不绕过熔断；纯清理索引同样受熔断保护）。
-3. **宽白名单 + 窄删除** — 保护活跃及已归档对话、BFS 递归展开的嵌套子代理与 `/swarm` worker（综合 `conversation_summaries.db`、`.system_generated/subagents/*.json` 与 `.system_generated/swarm/members.json`）、未结束的 handoff/transfer/outbox、`ANTIGRAVITY_CONVERSATION_ID`、文件占用句柄（macOS 用 `lsof`，Linux 用 `/proc`）与默认 24 小时冷静期（取 T3 `deleted_at` 与文件 `mtime` 中较晚者）。清理器须与 T3/agy 运行在同一系统账号（勿用 `sudo`）及同一进程可见环境（PID namespace）下；跨 PID namespace 或同账号不可 dump 的进程无法由句柄探测自动发现。
+3. **宽白名单 + 窄删除** — 保护活跃及已归档对话、BFS 递归展开的嵌套子代理与 `/swarm` worker（综合 `conversation_summaries.db`、`.system_generated/subagents/*.json` 与 `.system_generated/swarm/members.json`）、未结束的 handoff/transfer/outbox、`ANTIGRAVITY_CONVERSATION_ID`、文件占用句柄（macOS 用 `lsof`，Linux 用 `/proc`）与默认 24 小时冷静期（取 T3 `deleted_at` 与文件 `mtime` 中较晚者）。清理器须与 T3/agy 运行在同一系统账号（勿用 `sudo`）及同一进程可见环境（PID namespace）下；跨 PID namespace 或同账号不可 dump 的进程无法由句柄探测自动发现。空闲的 `agy` 会关闭会话文件，但会话仍处于打开状态，因此对应 Profile 的 `agy` 正在运行或无法确认时，24 小时内动过的旧版会话与未关联会话会保留（`--min-age 0` 与 `--skip-lsof` 均不能绕过）；超过 24 小时未动的，仍可能属于在 T3 之外打开着的 `agy`。
 4. **动手前实时复检** — 落盘前重新核对 T3 状态、目录属主、类别变化、文件 `mtime`、冷静期与文件占用，避免竞争条件（TOCTOU）。
 5. **单包废纸篓与安全索引同步**：
    - **文件清理**：打包成单个带时间戳目录移入废纸篓（macOS 经 `/usr/bin/trash`；Linux 同分区使用归属当前用户的私有 `0700` FreeDesktop Trash v1.0 目录原子落盘，跨分区仅用 `gio trash`；无 `gio` 或挂载点拒收时可将 `XDG_DATA_HOME` 指到数据所在分区的私有目录），内含 `manifest.json` 与按 UUID 整组防冲突的 `restore.sh`（失败或按 `Ctrl-C` 中断时自动回滚；回滚未能完成时保留暂存目录与 `restore.sh`，绝不删原件）。
-   - **索引保护**：逐 Profile 判定，仅当目标 Profile 无 `agy` 进程引用（以 `cmdline` 为主防线，因 Linux 上空闲 `agy` 可能不持有 SQLite fd）、无其他进程打开索引句柄、`.t3-clean-staging` 干净且可检查，且通过 `server-owner.sqlite` 进程可见性证明时才允许修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`（若 T3 锁定了 `server-owner.sqlite`，探测必须能在同 PID namespace 中看到其持有者；Linux 缺少 `server-owner.sqlite` 时仍按 Fail-Closed 拒改；`--skip-lsof` 仅跳过会话文件句柄检查，永不绕过索引探测；仅通过 `GEMINI_HOME`/`ANTIGRAVITY_GEMINI_DIR` 环境变量手动启动且无打开句柄的独立 `agy` 不在 `cmdline` 检测范围内）。CLI 模式需显式传入 `--prune-summaries`；TUI 清理会话默认仅对空闲 Profile 同步删除本次清理会话对应的条目（可按 `p` 关闭，既有失效索引交由「清理索引」处理）。改写前校验 SQLite 单表/无触发器/无外键契约与 `.pb` wire 结构，将完整 WAL 合并备份（同步改写时含原 `.pb`）与增量 `restore.sh`（还原脚本仍要求完全退出 T3）送入废纸篓，并在写入前复查全部探测、属主与暂存目录。
+   - **索引保护**：逐 Profile 判定，仅当目标 Profile 无 `agy` 进程引用（以 `cmdline` 为主防线，因 Linux 上空闲 `agy` 可能不持有 SQLite fd）、无其他进程打开索引句柄、`.t3-clean-staging` 干净且可检查，且通过 `server-owner.sqlite` 进程可见性证明时才允许修改 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`（若 T3 锁定了 `server-owner.sqlite`，探测必须能在同 PID namespace 中看到其持有者；Linux 缺少 `server-owner.sqlite` 时仍按 Fail-Closed 拒改；`--skip-lsof` 仅跳过会话文件句柄检查，永不绕过索引探测；仅通过 `GEMINI_HOME`/`ANTIGRAVITY_GEMINI_DIR` 环境变量手动启动且无打开句柄的独立 `agy` 不在 `cmdline` 检测范围内）。CLI 模式需显式传入 `--prune-summaries`；自动清理按其「失效索引」设置执行，且仅在该 Profile 本次清理了会话或失效行达到 20 条时才改写；TUI 清理会话默认仅对空闲 Profile 同步删除本次清理会话对应的条目（可按 `p` 关闭，既有失效索引交由「清理索引」处理）。改写前校验 SQLite 单表/无触发器/无外键契约与 `.pb` wire 结构，将完整 WAL 合并备份（同步改写时含原 `.pb`）与增量 `restore.sh`（还原脚本仍要求完全退出 T3）送入废纸篓，并在写入前复查全部探测、属主与暂存目录。
    - **并发变化与部分写入**：逐个 Profile 在备份前后复检；候选失效、SQLite 检测到并发提交（`PRAGMA data_version`）或替换前 `.pb` 身份/字节变化均立即中止。新 `.pb` 临时文件先在最终复检前、写锁外落盘并 `fsync`，随后在屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP` 的临界区内先 `os.replace` 替换 `.pb` 再执行 `conn.commit()`（最终复检至替换间存在极窄理论窗口）；若 `.pb` 已更新而 SQLite 提交失败，已删/旧版/空壳行重新运行清理即可自动收敛，其他情况（如未关联会话）可通过废纸篓备份还原。
    - **索引清理条件**：仅清理不活跃、磁盘无对应文件、**且**满足以下之一的索引行：
      - T3 中标记为已删或旧版会话（含已删与旧版会话递归展开的子代理与 `/swarm` worker）；
@@ -146,6 +163,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 - 管理数据目录：`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）
 - 语言偏好配置：`~/.config/t3-session-cleaner/config.json`（首次运行按系统 locale 自动判断）
+- 自动清理：同目录下的 `schedule.json`（设置）与 `schedule-last.json`（上次结果，仅含时间、状态、数量与大小）；任务文件为 `~/Library/LaunchAgents/t3-session-cleaner.auto.plist`（macOS）或 `~/.config/systemd/user/t3-session-cleaner-auto.{service,timer}`（Linux）
 - Linux 废纸篓目录：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区校验属主与私有 `0700` 权限后原子移动；跨分区仅用 `gio trash`，或将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）
 
 **退出码**

@@ -9,15 +9,16 @@ Design invariants (fail-closed):
      the parsed active whitelist (guards against T3 schema/format drift).
   3. Wide whitelist (live + archived threads, nested native subagents, pending
      handoffs/transfers/outbox, open file handles, cooldown window) + narrow
-     evidence-based deletion.
+     evidence-based deletion. While `agy` may be running, superseded and unlinked
+     sessions touched within 24h stay: an idle `agy` closes files it still uses.
   4. Real-time re-verification right before touching disk (prevents TOCTOU races).
   5. Default CLI cleanup is pure file-only bundled Trash (manifest.json +
      restore.sh); conversation_summaries.db (and its companion
      jetbox_summaries_proto.pb cache, if present) is only mutated when requested
-     (--prune-summaries in CLI, or synced in TUI when no active Antigravity
-     `agy` process or open index handle holds the target profile, with per-run
-     toggle) after schema verification and a consistent WAL-merged snapshot
-     backup in Trash.
+     (--prune-summaries in CLI, the auto clean setting, or synced in TUI with a
+     per-run toggle) and no active Antigravity `agy` process or open index handle
+     holds the target profile, after schema verification and a consistent
+     WAL-merged snapshot backup in Trash.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ import json
 import math
 import os
 import platform
+import plistlib
 import pwd
 import re
 import select
@@ -169,6 +171,58 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_custom_desc": "逐条挑选（含未关联会话）",
         "act_details": "查看全部会话",
         "act_details_desc": "浏览本地会话完整列表",
+        "act_auto": "自动清理…",
+        "act_auto_desc": "按设定时间在后台清理",
+        "auto_on": "已开启",
+        "auto_off": "未开启",
+        "auto_daily": "每天 {t}",
+        "auto_every": "每 {h} 小时",
+        "auto_mode": "运行方式",
+        "auto_mode_daily": "每天固定时间",
+        "auto_mode_interval": "每隔几小时",
+        "auto_mode_interval_desc": "从 0 点起算的整点",
+        "auto_time": "运行时间",
+        "auto_time_desc": "←→ 每次调整 30 分钟",
+        "auto_gap": "间隔",
+        "auto_cooldown": "冷静期",
+        "auto_cooldown_24": "24 小时",
+        "auto_cooldown_24_desc": "已删对话始终清理，先保留 24 小时",
+        "auto_cooldown_0": "无视",
+        "auto_cooldown_0_desc": "已删对话在下次运行时就清理",
+        "auto_super_desc": "撤回、/clear 等留下的旧会话",
+        "auto_unknown_desc": "T3 中没有记录，请谨慎开启",
+        "auto_index_desc": "agy 运行时跳过，留到下次",
+        "auto_dirty": "有未保存的修改",
+        "auto_save_on": "开启自动清理",
+        "auto_save": "保存修改",
+        "auto_turn_off": "关闭自动清理",
+        "auto_next": "下次运行：{t}",
+        "auto_last": "上次运行：{t} · {what}",
+        "auto_last_none": "上次运行：暂无记录",
+        "auto_home": "数据目录：{path}",
+        "auto_scope": "清理范围：{what}",
+        "auto_r_running": "正在运行",
+        "auto_r_unfinished": "未完成",
+        "auto_r_nothing": "没有可清理的内容",
+        "auto_r_done": "清理 {n} 个会话，{sz}",
+        "auto_r_index": "移除 {r} 条索引",
+        "auto_r_partial": "部分项目已跳过",
+        "auto_r_settings": "设置缺失或无效，未清理；请重新开启",
+        "auto_r_refused": "安全检查未通过；请用 -n 预览查看原因",
+        "auto_r_busy": "另一个清理正在进行，已跳过",
+        "auto_r_interrupted": "被中断",
+        "auto_r_error": "运行出错；请用 -n 预览查看原因",
+        "auto_note_trash": "文件会移入废纸篓，清空废纸篓后才释放空间。",
+        "auto_note_usage": "T3 的历史 token 与费用统计会随会话文件减少。",
+        "auto_warn_missing": "定时任务指向的文件已不存在：{path}；请重新开启。",
+        "auto_warn_home": "当前任务清理的是另一个数据目录：{path}；保存后改为本目录。",
+        "auto_warn_linger": "退出登录后任务会暂停；如需一直运行，请执行 loginctl enable-linger。",
+        "auto_saved": "已开启自动清理：{when}。",
+        "auto_stopped": "已关闭自动清理，设置已保留。",
+        "auto_err": "自动清理设置失败：{err}",
+        "auto_err_git": "当前脚本位于 Git 仓库中，不能用于定时任务；请先安装到 ~/.local/bin 后再开启。",
+        "auto_err_path": "路径含控制字符，无法注册定时任务",
+        "k_change": "调整",
         "act_quit": "退出",
         "k_move": "移动",
         "k_scroll": "滚动",
@@ -423,6 +477,58 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_custom_desc": "Pick sessions one by one (incl. unlinked)",
         "act_details": "View all sessions",
         "act_details_desc": "Browse all local sessions",
+        "act_auto": "Auto clean…",
+        "act_auto_desc": "Clean in the background",
+        "auto_on": "On",
+        "auto_off": "Off",
+        "auto_daily": "daily {t}",
+        "auto_every": "every {h}h",
+        "auto_mode": "Run",
+        "auto_mode_daily": "daily",
+        "auto_mode_interval": "interval",
+        "auto_mode_interval_desc": "On the hour, counted from 00:00",
+        "auto_time": "Time",
+        "auto_time_desc": "←→ moves by 30 minutes",
+        "auto_gap": "Interval",
+        "auto_cooldown": "Cooldown",
+        "auto_cooldown_24": "24 hours",
+        "auto_cooldown_24_desc": "Deleted threads go after 24 hours",
+        "auto_cooldown_0": "ignored",
+        "auto_cooldown_0_desc": "Deleted threads go on the next run",
+        "auto_super_desc": "Left by undo, /clear and the like",
+        "auto_unknown_desc": "No T3 record; enable with care",
+        "auto_index_desc": "Skipped while agy is running",
+        "auto_dirty": "Unsaved changes",
+        "auto_save_on": "Turn on auto clean",
+        "auto_save": "Save changes",
+        "auto_turn_off": "Turn off auto clean",
+        "auto_next": "Next run: {t}",
+        "auto_last": "Last run: {t} · {what}",
+        "auto_last_none": "Last run: none yet",
+        "auto_home": "Data root: {path}",
+        "auto_scope": "Cleans: {what}",
+        "auto_r_running": "running now",
+        "auto_r_unfinished": "did not finish",
+        "auto_r_nothing": "nothing to clean",
+        "auto_r_done": "{n} session(s), {sz}",
+        "auto_r_index": "{r} index entry(ies)",
+        "auto_r_partial": "some items skipped",
+        "auto_r_settings": "settings missing or invalid, nothing cleaned; turn it on again",
+        "auto_r_refused": "stopped by a safety check; preview with -n for the reason",
+        "auto_r_busy": "skipped, another cleanup was running",
+        "auto_r_interrupted": "interrupted",
+        "auto_r_error": "failed; preview with -n for the reason",
+        "auto_note_trash": "Files go to the Trash; space is freed once you empty it.",
+        "auto_note_usage": "T3's past token and cost totals shrink with the session files.",
+        "auto_warn_missing": "The scheduled job points to a missing file: {path}. Turn it on again.",
+        "auto_warn_home": "The current job cleans another data root: {path}. Saving switches it to this one.",
+        "auto_warn_linger": "The job pauses while you are logged out; run loginctl enable-linger to keep it going.",
+        "auto_saved": "Auto clean is on: {when}.",
+        "auto_stopped": "Auto clean is off; settings kept.",
+        "auto_err": "Could not change auto clean: {err}",
+        "auto_err_git": "This script sits in a Git checkout and cannot be scheduled; install it to ~/.local/bin first.",
+        "auto_err_path": "a path contains control characters; cannot register a scheduled job",
+        "k_change": "Change",
         "act_quit": "Quit",
         "k_move": "Move",
         "k_scroll": "Scroll",
@@ -5133,6 +5239,7 @@ def run_interactive_menu(
 
     h_str = f"{args.min_age:g}"
     snap = build_menu_snapshot(reports)
+    auto_command = None if is_remote_ssh_session() else registered_auto_command()
 
     def build_menu_items() -> List[Tuple[str, str, str, Tuple[str, str], bool]]:
         n_ready = snap.prunable_orphan_cnt
@@ -5162,6 +5269,9 @@ def run_interactive_menu(
             can_act and bool(snap.deep_targets)
             and estimate_pruned_summaries(reports, snap.deep_targets, only_cleaned=True, allowed_acps=snap.ready_acps) > 0
         )
+        auto_stat = tr("auto_off") if auto_command is None else _auto_when(_auto_settings_or_default(), tr)
+        # Remote runs never write settings on the host.
+        auto_items = [] if is_remote_ssh_session() else [("auto", tr("act_auto"), tr("act_auto_desc"), ("", auto_stat), True)]
         return [
             (
                 "std", tr("act_std"),
@@ -5178,6 +5288,7 @@ def run_interactive_menu(
             ("summaries", tr("act_idx"), tr("act_idx_desc"), idx_stat, can_act and n_ready > 0),
             ("custom", tr("act_custom"), tr("act_custom_desc"), ("", ""), can_act),
             ("details", tr("act_details"), tr("act_details_desc"), (tr("items_cnt", n=len(snap.all_sessions)), ""), True),
+            *auto_items,
             ("quit", tr("act_quit"), "", ("", ""), True),
         ]
 
@@ -5287,8 +5398,8 @@ def run_interactive_menu(
             page = _render_home_card(snap, inner_w, st, tr) + buf + notice_lines + footer_lines
             page = drop_blanks(page, len(page) - rows)
             if len(page) > rows:
-                # A compact card without warnings plus menu and footer needs at most 17 rows; keep one for warnings.
-                rest = drop_blanks(buf, len(buf)) + notice_lines[: rows - 18] + footer_lines
+                # A compact card without warnings plus menu and footer needs at most 18 rows; keep one for warnings.
+                rest = drop_blanks(buf, len(buf)) + notice_lines[: rows - 19] + footer_lines
                 page = _render_home_card(snap, inner_w, st, tr, room=rows - len(rest)) + rest
             paint_screen(page)
 
@@ -5333,6 +5444,10 @@ def run_interactive_menu(
                 break
             if action_key == "details":
                 tui_view_all_sessions(reports, st, tr)
+                continue
+            if action_key == "auto":
+                status_notice = tui_auto_clean(t3_home, st, tr)
+                auto_command = registered_auto_command()
                 continue
             if snap.owner_mismatch_error and action_key in ("std", "deep", "summaries", "custom"):
                 status_notice = ("warn", tr("notice_owner_mismatch", err=snap.owner_mismatch_error))
@@ -5509,7 +5624,7 @@ def _index_candidates(rep: ProfileReport, cleaned: Set[str], only_cleaned: bool)
 
 def _index_jobs(
     t3_home: Path, cleaned: Dict[Path, Set[str]], tr: Translator, *,
-    only_cleaned: bool, min_age_hours: float,
+    only_cleaned: bool, min_age_hours: float, min_rows: int = 0,
 ) -> Iterable[Tuple[ProfileReport, List[str], bool]]:
     def scan(focus: Optional[Set[Path]] = None) -> Dict[Path, ProfileReport]:
         _, reports = build_plan(
@@ -5529,6 +5644,8 @@ def _index_jobs(
             continue
         ids = _index_candidates(rep, here, only_cleaned)
         if not ids and not rep.summaries_read_error:
+            continue
+        if not here and len(ids) < min_rows:  # each prune leaves a full database backup in the Trash
             continue
         if rescan:
             # Revalidate after earlier backups without adding newly eligible rows.
@@ -5589,7 +5706,7 @@ def _run_cleanup(
 def _run_cleanup_locked(
     t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
-    min_age_hours: float = 24.0, prune_only_cleaned: bool = False,
+    min_age_hours: float = 24.0, prune_only_cleaned: bool = False, prune_min_rows: int = 0,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> CleanupOutcome:
     out = CleanupOutcome()
@@ -5732,7 +5849,7 @@ def _run_cleanup_locked(
                 notify("stage_index_prune")
                 for rep, safe_ids, multi_profile in _index_jobs(
                     t3_home, cleaned_uuids_by_acp, tr, only_cleaned=prune_only_cleaned,
-                    min_age_hours=min_age_hours,
+                    min_age_hours=min_age_hours, min_rows=prune_min_rows,
                 ):
                     if not safe_ids and not rep.summaries_read_error:
                         add_warn(tr("skip_idx_scope", p=sanitize_display_text(rep.profile_name)[:12]))
@@ -5807,6 +5924,472 @@ def execute_cleanup(
     for line in outcome.stderr_lines:
         print(line, file=sys.stderr)
     return outcome.exit_code
+
+
+# ------------------------- Scheduled Cleanup -------------------------
+
+
+AUTO_JOB_LABEL = "t3-session-cleaner.auto"
+AUTO_UNIT = "t3-session-cleaner-auto"
+AUTO_INTERVALS = (1, 3, 6, 12)
+AUTO_INDEX_MIN_ROWS = 20
+AUTO_TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+AUTO_RESULT_KEYS = {
+    "partial": "auto_r_partial", "settings": "auto_r_settings", "refused": "auto_r_refused",
+    "busy": "auto_r_busy", "interrupted": "auto_r_interrupted", "error": "auto_r_error",
+}
+
+
+@dataclass
+class AutoSettings:
+    mode: str = "daily"  # daily | interval
+    time: str = "12:00"
+    every: int = 6
+    ignore_cooldown: bool = False
+    superseded: bool = False
+    unknown: bool = False
+    index: bool = True
+
+    def run_times(self) -> List[Tuple[int, int]]:
+        # Fixed clock times in both modes: launchd drops elapsed-time intervals that pass during sleep.
+        if self.mode == "daily":
+            return [(int(self.time[:2]), int(self.time[3:]))]
+        return [(h, 0) for h in range(0, 24, self.every)]
+
+
+def _auto_path(name: str) -> Path:
+    return config_file_path().with_name(name)
+
+
+def _replace_file(path: Path, data: bytes) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".t3-clean-tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def _write_auto_json(name: str, data: dict) -> None:
+    path = _auto_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _replace_file(path, (json.dumps(data) + "\n").encode("utf-8"))
+
+
+def load_auto_settings() -> AutoSettings:
+    """Load the saved settings; raises ValueError unless every field is present and valid."""
+    raw = json.loads(_auto_path("schedule.json").read_text(encoding="utf-8"))
+    default = AutoSettings()
+    if not isinstance(raw, dict) or set(raw) != set(vars(default)):
+        raise ValueError("unexpected fields")
+    if any(type(raw[k]) is not type(v) for k, v in vars(default).items()):
+        raise ValueError("unexpected value type")
+    if raw["mode"] not in ("daily", "interval") or raw["every"] not in AUTO_INTERVALS or not AUTO_TIME_RE.fullmatch(raw["time"]):
+        raise ValueError("unexpected value")
+    return AutoSettings(**raw)
+
+
+def _auto_settings_or_default() -> AutoSettings:
+    try:
+        return load_auto_settings()
+    except (OSError, ValueError):
+        return AutoSettings()
+
+
+def _scheduler_run(name: str, *args: str) -> "subprocess.CompletedProcess[str]":
+    override = os.environ.get("T3_CLEAN_SCHEDULER_BIN", "").strip()
+    found = override or ("/bin/launchctl" if name == "launchctl" else shutil.which(name))
+    if not found or not os.path.exists(found):
+        raise RuntimeError(f"{name} not found")
+    return subprocess.run([found, *args], capture_output=True, text=True, check=False)
+
+
+def _scheduler_check(name: str, *args: str) -> None:
+    res = _scheduler_run(name, *args)
+    if res.returncode != 0:
+        raise RuntimeError(f"{name} {args[0] if name == 'launchctl' else args[1]}: {(res.stderr or res.stdout).strip() or res.returncode}")
+
+
+def _auto_job_files() -> List[Path]:
+    """Job definition files; the first one holds the command."""
+    if platform_family() == "darwin":
+        return [Path.home() / "Library" / "LaunchAgents" / f"{AUTO_JOB_LABEL}.plist"]
+    base = Path.home() / ".config" / "systemd" / "user"
+    return [base / f"{AUTO_UNIT}.service", base / f"{AUTO_UNIT}.timer"]
+
+
+def _auto_command(t3_home: Path) -> List[str]:
+    # A virtualenv may be deleted later; its base interpreter stays.
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    return [python, os.path.abspath(__file__), "--schedule", "run", "--t3-home", str(t3_home.resolve())]
+
+
+def _systemd_quote(raw: str) -> str:
+    return '"' + raw.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def _auto_job_contents(settings: AutoSettings, command: List[str]) -> List[bytes]:
+    env = {k: os.environ[k] for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME") if os.environ.get(k, "").strip()}
+    if platform_family() == "darwin":
+        return [plistlib.dumps({
+            "Label": AUTO_JOB_LABEL,
+            "ProgramArguments": command,
+            "EnvironmentVariables": env,
+            "StartCalendarInterval": [{"Hour": h, "Minute": m} for h, m in settings.run_times()],
+        })]
+    service = ["[Unit]", "Description=T3 Session Cleaner scheduled cleanup", "", "[Service]", "Type=oneshot"]
+    service += [f"Environment={_systemd_quote(f'{k}={v}')}" for k, v in env.items()]
+    service.append("ExecStart=" + " ".join(_systemd_quote(a).replace("$", "$$") for a in command))
+    timer = ["[Unit]", "Description=T3 Session Cleaner schedule", "", "[Timer]"]
+    timer += [f"OnCalendar=*-*-* {h:02d}:{m:02d}:00" for h, m in settings.run_times()]
+    timer += ["Persistent=true", "", "[Install]", "WantedBy=timers.target"]
+    return [("\n".join(lines) + "\n").encode("utf-8") for lines in (service, timer)]
+
+
+def _auto_job_active() -> bool:
+    try:
+        if platform_family() == "darwin":
+            return _scheduler_run("launchctl", "print", f"gui/{os.getuid()}/{AUTO_JOB_LABEL}").returncode == 0
+        return _scheduler_run("systemctl", "--user", "is-active", f"{AUTO_UNIT}.timer").returncode == 0
+    except RuntimeError:
+        return False
+
+
+def registered_auto_command() -> Optional[List[str]]:
+    """Command of the live scheduled job, or None when the scheduler has no such job."""
+    try:
+        raw = _auto_job_files()[0].read_bytes()
+        if platform_family() == "darwin":
+            command = [str(a) for a in plistlib.loads(raw)["ProgramArguments"]]
+        else:
+            line = next(ln for ln in raw.decode("utf-8").splitlines() if ln.startswith("ExecStart="))
+            command = [a.replace("%%", "%").replace("$$", "$") for a in shlex.split(line[len("ExecStart="):])]
+    except (OSError, ValueError, KeyError, StopIteration, plistlib.InvalidFileException):
+        return None
+    return command if len(command) >= 6 and _auto_job_active() else None
+
+
+def _auto_stamp_path() -> Path:
+    """Where systemd remembers when the timer last ran."""
+    return _linux_home_trash_dir().parent / "systemd" / "timers" / f"stamp-{AUTO_UNIT}.timer"
+
+
+def _start_auto_job() -> None:
+    if platform_family() == "darwin":
+        domain = f"gui/{os.getuid()}"
+        _scheduler_run("launchctl", "bootout", f"{domain}/{AUTO_JOB_LABEL}")
+        for delay in (0.2, 0.5, 1.0, 2.0, 0):  # bootout may still be winding down
+            res = _scheduler_run("launchctl", "bootstrap", domain, str(_auto_job_files()[0]))
+            if res.returncode == 0 or not delay:
+                break
+            time.sleep(delay)
+        if res.returncode != 0:
+            raise RuntimeError(f"launchctl bootstrap: {res.stderr.strip() or res.returncode}")
+        return
+    timer = f"{AUTO_UNIT}.timer"
+    # Reloading a live timer, or starting one without a fresh stamp, runs a "missed" cleanup right away.
+    _scheduler_run("systemctl", "--user", "stop", timer)
+    _scheduler_check("systemctl", "--user", "daemon-reload")
+    stamp = _auto_stamp_path()
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+    _scheduler_check("systemctl", "--user", "enable", timer)
+    _scheduler_check("systemctl", "--user", "start", timer)
+
+
+def _stop_auto_job() -> None:
+    if platform_family() == "darwin":
+        _scheduler_run("launchctl", "bootout", f"gui/{os.getuid()}/{AUTO_JOB_LABEL}")
+        for _ in range(10):
+            if not _auto_job_active():
+                return
+            time.sleep(0.2)
+        raise RuntimeError("launchctl bootout: job is still loaded")
+    _scheduler_check("systemctl", "--user", "disable", "--now", f"{AUTO_UNIT}.timer")
+
+
+def enable_auto_clean(settings: AutoSettings, t3_home: Path, tr: Translator) -> None:
+    """Save the settings and (re)register the job; a failure restores the previous job and settings."""
+    if (Path(__file__).resolve().parent / ".git").exists():
+        raise RuntimeError(tr("auto_err_git"))
+    verify_t3_contract(t3_home / "userdata")
+    command = _auto_command(t3_home)
+    env_paths = [os.environ.get(k, "") for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME")]
+    if any(CTRL_CHAR_RE.search(a) for a in command + env_paths):
+        raise RuntimeError(tr("auto_err_path"))
+    files = _auto_job_files() + [_auto_path("schedule.json")]
+    previous = [p.read_bytes() if p.exists() else None for p in files]
+    was_active = registered_auto_command() is not None
+    try:
+        for path, data in zip(files, _auto_job_contents(settings, command)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _replace_file(path, data)
+        _write_auto_json("schedule.json", vars(settings))
+        _start_auto_job()
+    except (OSError, RuntimeError) as exc:
+        for path, data in zip(files, previous):
+            if data is not None:
+                _replace_file(path, data)
+            elif path.exists():
+                path.unlink()
+        if was_active:
+            try:
+                _start_auto_job()
+            except (OSError, RuntimeError):
+                pass
+        raise RuntimeError(str(exc)) from exc
+
+
+def disable_auto_clean() -> None:
+    files = [p for p in _auto_job_files() if p.exists()]
+    if platform_family() == "darwin" or files:
+        _stop_auto_job()
+    for path in files:
+        path.unlink()
+    if platform_family() == "linux" and files:
+        _scheduler_run("systemctl", "--user", "daemon-reload")
+        if _auto_stamp_path().exists():
+            _auto_stamp_path().unlink()
+
+
+def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
+    """Entry point of the scheduled job (--schedule run); only the saved settings decide what it cleans."""
+
+    def on_term(_sig: int, _frame: object) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # let the rollback finish
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, on_term)
+    last = {"started": time.time(), "state": "running", "sessions": 0, "bytes": 0, "rows": 0}
+    code = 1
+    try:
+        _write_auto_json("schedule-last.json", last)
+        last["state"] = "error"
+        try:
+            cfg = load_auto_settings()
+        except (OSError, ValueError):
+            last["state"], code = "settings", 2
+            return code
+        min_age = 0.0 if cfg.ignore_cooldown else 24.0
+        _, reports = build_plan(
+            t3_home, include_superseded=cfg.superseded, include_unknown=cfg.unknown,
+            min_age_hours=min_age, skip_lsof=False,
+        )
+        if any(rep.owner_mismatch_error or rep.lsof_error for rep in reports):
+            last["state"], code = "refused", 2
+            return code
+        out = _run_cleanup(
+            t3_home, [s for rep in reports for s in rep.sessions if s.selected],
+            prune_summaries=cfg.index, prune_min_rows=AUTO_INDEX_MIN_ROWS, skip_lsof=False,
+            min_age_hours=min_age, st=st, tr=tr,
+        )
+        code = out.exit_code
+        last.update(sessions=out.cleaned_count, bytes=out.cleaned_bytes, rows=out.pruned_rows)
+        if out.lock_busy:
+            last["state"] = "busy"
+        else:
+            last["state"] = {0: "partial" if out.has_warnings else "done", 2: "refused", 130: "interrupted"}.get(code, "error")
+    except KeyboardInterrupt:
+        last["state"], code = "interrupted", 130
+    except ContractError:
+        last["state"], code = "refused", 2
+    except Exception:
+        code = 1
+    finally:
+        try:
+            _write_auto_json("schedule-last.json", last)
+        except OSError:
+            pass
+        print(_auto_result_text(last, tr))
+    return code
+
+
+def _auto_result_text(last: dict, tr: Translator) -> str:
+    state = last["state"]
+    if state == "running":
+        return tr("auto_r_running" if time.time() - last["started"] < 3600 else "auto_r_unfinished")
+    parts = [tr("auto_r_done", n=last["sessions"], sz=format_bytes(last["bytes"]))] if last["sessions"] else []
+    if last["rows"]:
+        parts.append(tr("auto_r_index", r=last["rows"]))
+    if state != "done":
+        parts.append(tr(AUTO_RESULT_KEYS[state]))
+    return " · ".join(parts) or tr("auto_r_nothing")
+
+
+def _auto_last_line(tr: Translator) -> str:
+    try:
+        last = json.loads(_auto_path("schedule-last.json").read_text(encoding="utf-8"))
+        when = dt.datetime.fromtimestamp(last["started"]).strftime("%m-%d %H:%M")
+        return tr("auto_last", t=when, what=_auto_result_text(last, tr))
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return tr("auto_last_none")
+
+
+def _auto_next_run(settings: AutoSettings) -> str:
+    now = dt.datetime.now()
+    runs = [now.replace(hour=h, minute=m, second=0, microsecond=0) for h, m in settings.run_times()]
+    return min(t if t > now else t + dt.timedelta(days=1) for t in runs).strftime("%m-%d %H:%M")
+
+
+def _auto_when(settings: AutoSettings, tr: Translator) -> str:
+    return tr("auto_daily", t=settings.time) if settings.mode == "daily" else tr("auto_every", h=settings.every)
+
+
+def _auto_warnings(command: Optional[List[str]], t3_home: Path, tr: Translator) -> List[str]:
+    if command is None:
+        return []
+    out = [tr("auto_warn_missing", path=escape_display_path(p)) for p in command[:2] if not os.path.exists(p)]
+    try:
+        load_auto_settings()
+    except (OSError, ValueError):
+        out.append(tr("auto_r_settings"))
+    if command[5] != str(t3_home.resolve()):
+        out.append(tr("auto_warn_home", path=escape_display_path(command[5])))
+    if platform_family() == "linux" and not Path("/var/lib/systemd/linger", pwd.getpwuid(os.getuid()).pw_name).exists():
+        out.append(tr("auto_warn_linger"))
+    return out
+
+
+def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) -> int:
+    if action == "run":
+        return run_auto_clean(t3_home, st, tr)
+    settings = _auto_settings_or_default()
+    try:
+        if action == "on":
+            enable_auto_clean(settings, t3_home, tr)
+            print(f"{st.green('✓')} {tr('auto_saved', when=_auto_when(settings, tr))}")
+            for key in ("auto_note_trash", "auto_note_usage"):
+                print(f"  {st.subtle(tr(key))}")
+        elif action == "off":
+            disable_auto_clean()
+            print(f"{st.green('✓')} {tr('auto_stopped')}")
+            return 0
+    except ContractError as exc:
+        print(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"{st.bold_red('ERROR: ')}{tr('auto_err', err=sanitize_message_text(str(exc)))}", file=sys.stderr)
+        return 1
+    command = registered_auto_command()
+    if command is None:
+        print(tr("act_auto").rstrip("…") + tr("colon") + tr("auto_off"))
+    else:
+        if action == "status":
+            print(tr("act_auto").rstrip("…") + tr("colon") + f"{tr('auto_on')} · {_auto_when(settings, tr)}")
+        scope = [tr("m_del_old")]
+        scope += [tr(k) for k, on in (("m_super", settings.superseded), ("m_unknown", settings.unknown), ("m_index", settings.index)) if on]
+        cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_24")
+        print("  " + tr("auto_scope", what=" · ".join(scope) + f" ({cooldown})"))
+        print("  " + tr("auto_home", path=escape_display_path(command[5])))
+        print("  " + tr("auto_next", t=_auto_next_run(settings)))
+    print("  " + _auto_last_line(tr))
+    for warn in _auto_warnings(command, t3_home if action == "on" or command is None else Path(command[5]), tr):
+        print(f"  {st.yellow('⚠ ' + warn)}")
+    return 0
+
+
+def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[str, str]]:
+    """Settings page; returns a notice for the home page after a change, else None."""
+    saved = _auto_settings_or_default()
+    draft = AutoSettings(**vars(saved))
+    command = registered_auto_command()
+    cursor, error = 0, ""
+
+    def step(key: str, delta: int) -> None:
+        if key == "mode":
+            draft.mode = "interval" if draft.mode == "daily" else "daily"
+        elif key == "time":
+            total = (int(draft.time[:2]) * 60 + int(draft.time[3:]) + 30 * delta) % 1440
+            draft.time = f"{total // 60:02d}:{total % 60:02d}"
+        elif key == "every":
+            draft.every = AUTO_INTERVALS[(AUTO_INTERVALS.index(draft.every) + delta) % len(AUTO_INTERVALS)]
+        else:
+            setattr(draft, key, not getattr(draft, key))
+
+    while True:
+        daily = draft.mode == "daily"
+        rows = [
+            ("mode", tr("auto_mode"), tr("auto_mode_daily" if daily else "auto_mode_interval"), "" if daily else tr("auto_mode_interval_desc")),
+            ("time", tr("auto_time"), draft.time, tr("auto_time_desc")) if daily
+            else ("every", tr("auto_gap"), tr("auto_every", h=draft.every), ""),
+            (
+                "ignore_cooldown", tr("auto_cooldown"), tr("auto_cooldown_0" if draft.ignore_cooldown else "auto_cooldown_24"),
+                tr("auto_cooldown_0_desc" if draft.ignore_cooldown else "auto_cooldown_24_desc"),
+            ),
+            ("superseded", tr("m_super"), tr("on" if draft.superseded else "off"), tr("auto_super_desc")),
+            ("unknown", tr("m_unknown"), tr("on" if draft.unknown else "off"), tr("auto_unknown_desc")),
+            ("index", tr("m_index"), tr("on" if draft.index else "off"), tr("auto_index_desc")),
+        ]
+        buttons = [("save", tr("auto_save_on" if command is None else "auto_save"))]
+        if command is not None:
+            buttons.append(("stop", tr("auto_turn_off")))
+        keys = [r[0] for r in rows] + [b[0] for b in buttons]
+        cursor = min(cursor, len(keys) - 1)
+        width = term_width()
+        inner_w = width - 6
+        body_w = inner_w - 4
+
+        state = st.subtle(tr("auto_off")) if command is None else st.green("● " + tr("auto_on"))
+        if draft != saved:
+            state = st.yellow(tr("auto_dirty"))
+        info = [_auto_last_line(tr)]
+        if command is None:
+            info += [tr("auto_note_trash"), tr("auto_note_usage")]
+        else:
+            info.insert(0, tr("auto_next", t=_auto_next_run(saved)))
+        warns = [error] if error else _auto_warnings(command, t3_home, tr)
+        head = ["", box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("act_auto").rstrip("…")), state)]
+        head += [box_row(st, st.subtle(wl), inner_w) for ln in info for wl in wrap_display_lines(ln, body_w)]
+        warn_lines = [wl for w in warns for wl in wrap_display_lines("⚠ " + w, body_w)]
+        name_w = max(display_width(r[1]) for r in rows)
+        val_w = max(display_width(r[2]) for r in rows) + 4
+        tail = [box_bottom(st, inner_w), ""]
+        for i, (_key, name, val, desc) in enumerate(rows):
+            cur = i == cursor
+            shown = f"‹ {val} ›" if cur else f"  {val}"
+            left = f" {(st.accent_bold if cur else st.soft)(('❯ ' if cur else '  ') + pad_right(name, name_w))}   {(st.hi if cur else st.soft)(pad_right(shown, val_w))}"
+            line = left + "  " + st.subtle(truncate_width(desc, max(8, width - 12 - display_width(left))))
+            tail.append("    " + (row_bar(st, line, width - 8) if cur else line.rstrip()))
+        tail.append("")
+        for i, (_key, label) in enumerate(buttons, len(rows)):
+            tail.append("    " + row_bar(st, st.accent_bold(f" ❯ {label}"), width - 8) if i == cursor else f"       {st.subtle(label)}")
+        tail.append("")
+        tail += format_footer_lines(
+            st, [("↑↓", tr("k_move")), ("←→", tr("k_change")), ("Enter", tr("k_confirm")), ("l", tr("k_lang")), ("Esc", tr("k_back"))],
+            width, margin="     ",
+        )
+        rows_left = _term_size()[1] - len(drop_blanks(head + tail, len(head + tail)))
+        head += [box_row(st, st.yellow(wl), inner_w) for wl in clip_lines(warn_lines, max(1, rows_left))]
+        page = head + tail
+        paint_screen(drop_blanks(page, len(page) - _term_size()[1]))
+
+        k = read_key()
+        if k in ("esc", "q", "ctrl_c"):
+            return None
+        if k == "l":
+            tr.toggle_and_save()
+        elif k in ("up", "k"):
+            cursor = (cursor - 1) % len(keys)
+        elif k in ("down", "j"):
+            cursor = (cursor + 1) % len(keys)
+        elif k in ("left", "right", "space", "enter"):
+            key = keys[cursor]
+            if key not in ("save", "stop"):
+                step(key, -1 if k == "left" else 1)
+            elif k == "enter":
+                try:
+                    if key == "stop":
+                        disable_auto_clean()
+                        return "info", tr("auto_stopped")
+                    enable_auto_clean(draft, t3_home, tr)
+                    return "info", tr("auto_saved", when=_auto_when(draft, tr))
+                except (OSError, RuntimeError) as exc:
+                    error = tr("auto_err", err=sanitize_message_text(str(exc)))
+                    command = registered_auto_command()
+                finally:
+                    _flush_tty_input()
 
 
 # ------------------------- Self-Update (GitHub Releases) -------------------------
@@ -6257,6 +6840,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--include-unknown", action="store_true", help="In CLI mode, also include unreferenced UNKNOWN sessions (use with caution).")
     parser.add_argument("--min-age", type=parse_min_age, default=24.0, metavar="HOURS", help="Cooldown window in hours (default: 24).")
     parser.add_argument("--prune-summaries", action="store_true", help="Also prune stale rows in conversation_summaries.db (requires no active Antigravity agy process; backs up to Trash first).")
+    parser.add_argument("--schedule", choices=("on", "off", "status", "run"), metavar="{on,off,status}", default=None, help="Turn scheduled background cleanup on or off, or show its status (change its options in the TUI).")
     parser.add_argument("--lang", choices=("zh", "en"), default=None, help="Override display language for this run (zh or en); defaults to saved preference or system locale.")
     parser.add_argument("--t3-home", type=Path, default=None, help="Override T3 data root directory (default: $T3CODE_HOME or ~/.t3).")
     parser.add_argument("--skip-lsof", action="store_true", help="Bypass open-file check for session files (lsof on macOS, /proc on Linux; index safety checks still run).")
@@ -6280,6 +6864,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
     if args.update and (args.dry_run or args.apply or args.interactive):
         parser.error("--update cannot be combined with -n/--dry-run, --apply, or -i/--interactive.")
+    if args.schedule is not None and (
+        args.update or args.ssh is not None or args.dry_run or args.apply or args.interactive or args.yes
+        or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
+    ):
+        parser.error("--schedule can only be combined with --t3-home, --lang and --no-color.")
     if args.ssh is not None and args.update:
         parser.error("--ssh cannot be combined with --update.")
     if args.ssh is None and args.remote_python is not None:
@@ -6299,6 +6888,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.update:
         return run_self_update(st, tr)
     t3_home = (args.t3_home if args.t3_home is not None else default_t3_home()).expanduser()
+
+    if args.schedule is not None:
+        return run_schedule_command(args.schedule, t3_home, st, tr)
 
     is_tui = args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty())
     probe_index = is_tui or args.prune_summaries or (not args.skip_lsof) or args.include_superseded or args.include_unknown
