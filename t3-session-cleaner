@@ -1093,28 +1093,33 @@ def format_age(mtime: float, now: float) -> str:
 
 
 def open_readonly_sqlite(path: Path) -> sqlite3.Connection:
-    """Open a connection that cannot modify data, even for a WAL database whose -wal file is gone."""
+    """Open a mode=ro connection, first recreating a missing -wal where SQLite cannot do so read-only."""
     real = path.resolve()
     uri = f"file:{urllib.parse.quote(real.as_posix(), safe='/')}?mode="
-    conn: Optional[sqlite3.Connection] = None
-    try:
+
+    def open_ro() -> sqlite3.Connection:
         conn = sqlite3.connect(uri + "ro", uri=True, timeout=5.0)
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-        return conn
-    except sqlite3.Error as exc:
-        if conn is not None:
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return conn
+        except BaseException:
             conn.close()
+            raise
+
+    try:
+        return open_ro()
+    except sqlite3.OperationalError as exc:
         # Apple's SQLite cannot create a missing -wal under mode=ro. Not immutable=1: it ignores locks and
         # concurrent commits. A -journal may be hot, and opening read-write would roll it back.
         if "unable to open" not in str(exc) or any(os.path.lexists(f"{real}{s}") for s in ("-wal", "-journal")):
             raise
-    conn = sqlite3.connect(uri + "rw", uri=True, timeout=5.0)
-    try:
-        conn.execute("PRAGMA query_only=ON")
-        return conn
-    except BaseException:
-        conn.close()
-        raise
+        # Apple's SQLite does not chown sidecars created by root, which would lock T3 / agy out of the database.
+        if not real.is_file() or real.stat().st_uid != os.geteuid():
+            raise
+    with closing(sqlite3.connect(uri + "rw", uri=True, timeout=5.0)) as creator:
+        creator.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        # Attach the reader before the creator closes: the last connection to close, if writable, checkpoints.
+        return open_ro()
 
 
 def sanitize_message_text(text: Optional[str]) -> str:

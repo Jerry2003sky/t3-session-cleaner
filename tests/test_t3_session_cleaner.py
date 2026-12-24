@@ -6843,14 +6843,18 @@ class TestT3SessionCleaner(unittest.TestCase):
         state_db = t / "userdata" / "statev2.sqlite"
         sdb = acps[0] / "conversation_summaries.db"
 
+        def sidecars(db):
+            return [s for s in ("-wal", "-shm", "-journal") if Path(f"{db}{s}").exists()]
+
         def strip_sidecars():
             for db in (state_db, sdb):
                 with closing(sqlite3.connect(db)) as c:
                     self.assertEqual(c.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
                 for suffix in ("-wal", "-shm"):
                     Path(f"{db}{suffix}").unlink(missing_ok=True)
+                self.assertEqual(sidecars(db), [])
 
-        # Preview reads both databases without changing a byte of either.
+        # Preview with the real SQLite of this interpreter, without changing a byte of either database.
         strip_sidecars()
         before = (state_db.read_bytes(), sdb.read_bytes())
         cmd = [str(SCRIPT), "--t3-home", str(t), "-n", "--prune-summaries", "--skip-lsof"]
@@ -6859,40 +6863,79 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertNotIn("unable to open", res.stdout + res.stderr)
         self.assertEqual((state_db.read_bytes(), sdb.read_bytes()), before)
 
-        # The connection still refuses writes and sees commits made elsewhere (prune relies on data_version).
-        strip_sidecars()
-        with closing(mod.open_readonly_sqlite(sdb)) as ro, closing(sqlite3.connect(sdb)) as writer:
-            version = ro.execute("PRAGMA data_version").fetchone()[0]
-            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
-                ro.execute("DELETE FROM conversation_summaries")
-            writer.execute("UPDATE conversation_summaries SET title = 'x' WHERE title = 'Active'")
-            writer.commit()
-            self.assertNotEqual(ro.execute("PRAGMA data_version").fetchone()[0], version)
-
-        # Index pruning works end to end from the same on-disk state.
-        strip_sidecars()
-        out = mod._run_cleanup(t, [], prune_summaries=True, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
-        self.assertEqual((out.exit_code, out.pruned_rows), (0, 1), out.stderr_lines)
-        self.assertNotIn(u_orphan, mod.read_summary_index(acps[0])[1])
-
-        # Never retry read-write when a rollback journal is present: that would replay it into the database.
-        journal = Path(f"{state_db}-journal")
-        for suffix in ("-wal", "-shm"):
-            Path(f"{state_db}{suffix}").unlink(missing_ok=True)
-        journal.write_bytes(b"")
+        # From here on emulate Apple's SQLite so that every interpreter exercises the fallback.
         real_connect = sqlite3.connect
-        uris = []
+        modes = []
 
-        def deny_ro(target, *a, **kw):
-            uris.append(target)
-            if target.endswith("?mode=ro"):
-                raise sqlite3.OperationalError("unable to open database file")
+        def apple_connect(target, *a, **kw):
+            for db in (state_db.resolve(), sdb.resolve()):
+                if str(target).startswith(f"file:{db}?mode="):
+                    modes.append(target[-2:])
+                    if target.endswith("ro") and not Path(f"{db}-wal").exists():
+                        raise sqlite3.OperationalError("unable to open database file")
             return real_connect(target, *a, **kw)
 
-        with mock.patch.object(mod.sqlite3, "connect", side_effect=deny_ro):
-            with self.assertRaises(sqlite3.OperationalError):
-                mod.open_readonly_sqlite(state_db)
-        self.assertEqual(len(uris), 1)
+        patcher = mock.patch.object(mod.sqlite3, "connect", side_effect=apple_connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        # The returned connection is read-only, sees outside commits (prune relies on data_version), and does
+        # not checkpoint them into the database on close even when the writer died and it is the last one left.
+        strip_sidecars()
+        modes.clear()
+        ro = mod.open_readonly_sqlite(sdb)
+        self.assertEqual(modes, ["ro", "rw", "ro"])
+        with closing(ro):
+            version = ro.execute("PRAGMA data_version").fetchone()[0]
+            ro.execute("PRAGMA query_only=OFF")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                ro.execute("DELETE FROM conversation_summaries")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+                    "c.execute(\"UPDATE conversation_summaries SET title = 'x' WHERE title = 'Active'\"); "
+                    "c.commit(); os.kill(os.getpid(), 9)",
+                    str(sdb),
+                ],
+                check=False,
+            )
+            self.assertNotEqual(ro.execute("PRAGMA data_version").fetchone()[0], version)
+            main_before = sdb.read_bytes()
+        self.assertEqual(sdb.read_bytes(), main_before)
+        self.assertGreater(Path(f"{sdb}-wal").stat().st_size, 0)
+
+        # Index pruning works end to end from the same on-disk state, observer connection included.
+        strip_sidecars()
+        modes.clear()
+        self.assertEqual(mod.prune_summaries_db(acps[0], [u_orphan])[0], 1)
+        self.assertEqual(modes[:3], ["ro", "rw", "ro"])
+        self.assertNotIn(u_orphan, mod.read_summary_index(acps[0])[1])
+
+        # Never open read-write next to an existing -wal / -journal, on another user's database (root would
+        # leave sidecars the owner cannot write), or for a missing file.
+        def assert_no_fallback(db, message="unable to open"):
+            existing = sidecars(db)
+            modes.clear()
+            with self.assertRaisesRegex(sqlite3.OperationalError, message):
+                mod.open_readonly_sqlite(db)
+            self.assertEqual(modes, ["ro"])
+            self.assertEqual(sidecars(db), existing)
+
+        strip_sidecars()
+        with mock.patch.object(mod.os, "geteuid", return_value=os.geteuid() + 1):
+            assert_no_fallback(state_db)
+        journal = Path(f"{state_db}-journal")
+        journal.write_bytes(b"")
+        assert_no_fallback(state_db)
+        journal.unlink()
+        wal = Path(f"{state_db}-wal")
+        wal.symlink_to(self.root / "missing-wal-target")
+        assert_no_fallback(state_db)
+        wal.unlink()
+        state_db.unlink()
+        assert_no_fallback(state_db)
 
     def test_scoped_build_plan_disk_ids_and_measure_skip(self):
         t = self.root / "t_scoped_plan"
