@@ -825,6 +825,25 @@ class TestSchedule(AutoCleanCase):
                 self.assertLessEqual(len(cap.split("\x1b[H")[-1].split("\n")), 20)
         self.assertTrue((self.sched / "active").exists())
 
+    def test_tui_page_can_remove_a_job_that_is_not_running(self):
+        t = self.root / "t_tui_idle"
+        base.make_fixture(t)
+        for lang in ("zh", "en"):
+            with self.subTest(lang=lang):
+                mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+                (self.sched / "active").unlink()
+                tr = mod.Translator(lang)
+                rc, caps = base.run_pty(
+                    [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=74, rows=20,
+                    steps=[(b"jjjjj", tr("auto_idle")), (b"\r", tr("auto_turn_off")), (b"k\r", tr("auto_stopped")), b"\x1b"],
+                )
+                self.assertEqual(rc, 0)
+                self.assertIn(tr("auto_save_on"), caps[2])
+                for cap in caps[1:3]:
+                    self.assertBoxAligned(cap, 74, lang)
+                    self.assertLessEqual(len(cap.split("\x1b[H")[-1].split("\n")), 20)
+                self.assertFalse(any(p.exists() for p in mod._auto_job_files()))
+
     def test_tui_page_reports_a_failed_registration(self):
         t = self.root / "t_tui_fail"
         base.make_fixture(t)
