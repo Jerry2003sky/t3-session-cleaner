@@ -58,7 +58,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 STRICT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -986,9 +986,9 @@ def paged_footer(
     st: Style, tr: Translator, pairs: List[Tuple[str, str]], width: int, room: int, count: int
 ) -> Tuple[List[str], int]:
     """Footer lines plus rows left for a list of `count` items; hints PgUp/PgDn only when it overflows."""
-    lines = format_footer_lines(st, pairs, width, margin="    ")
+    lines = format_footer_lines(st, pairs, width, margin="     ")
     if count > room - len(lines):
-        lines = format_footer_lines(st, [pairs[0], ("PgUp/PgDn", tr("k_page")), *pairs[1:]], width, margin="    ")
+        lines = format_footer_lines(st, [pairs[0], ("PgUp/PgDn", tr("k_page")), *pairs[1:]], width, margin="     ")
     return lines, max(1, room - len(lines))
 
 
@@ -4436,7 +4436,7 @@ def tui_per_session_selector(
         ]
 
         if not rows:
-            buf.append(f"    {st.subtle(tr('v_custom_empty' if all_sessions else 'v_details_empty'))}")
+            buf.append(f"     {st.subtle(tr('v_custom_empty' if all_sessions else 'v_details_empty'))}")
         else:
             tuples = make_session_tuples(rows, now, tr)
             widths = compute_table_widths(tuples, width - 5, 9, tr)
@@ -4468,15 +4468,15 @@ def tui_per_session_selector(
                 buf.append("    " + (row_bar(st, line, width - 8) if is_cur else line))
 
             if len(rows) > max_list_lines:
-                buf.append(f"    {st.dim(f'{start + 1}–{end} / {len(rows)}')}")
+                buf.append(f"     {st.dim(f'{start + 1}–{end} / {len(rows)}')}")
 
             cur = rows[cursor]
-            detail = clip_lines(wrap_display_lines(session_title(cur, tr), width - 8), 2)
-            meta = truncate_width(f"ID {cur.uuid}  ·  Profile {sanitize_display_text(cur.profile_name)}", width - 6)
-            buf.extend(["", f"    {st.subtle(meta)}"])
-            buf.extend(f"    {st.soft(wl)}" for wl in (detail + [""])[:2])
+            detail = clip_lines(wrap_display_lines(session_title(cur, tr), width - 10), 2)
+            meta = truncate_width(f"ID {cur.uuid} · Profile {sanitize_display_text(cur.profile_name)}", width - 8)
+            buf.extend(["", f"     {st.subtle(meta)}"])
+            buf.extend(f"     {st.soft(wl)}" for wl in (detail + [""])[:2])
 
-        buf.append(f"    {st.yellow('⚠ ' + tr('notice_none_sel'))}" if none_sel_notice else "")
+        buf.append(f"     {st.yellow('⚠ ' + tr('notice_none_sel'))}" if none_sel_notice else "")
         buf.extend(footer_lines)
         paint_screen(buf)
 
@@ -4540,16 +4540,16 @@ def tui_view_all_sessions(reports: List[ProfileReport], st: Style, tr: Translato
             "",
         ]
         if not all_sessions:
-            buf.append(f"    {st.subtle(tr('v_details_empty'))}")
+            buf.append(f"     {st.subtle(tr('v_details_empty'))}")
         else:
             tuples = make_session_tuples(all_sessions, now, tr)
-            widths = compute_table_widths(tuples, width - 4, 4, tr)
-            buf.append(st.dim(format_table_header("    ", widths, tr)))
+            widths = compute_table_widths(tuples, width - 5, 5, tr)
+            buf.append(st.dim(format_table_header("     ", widths, tr)))
             end = min(len(all_sessions), offset + page_size)
             for idx in range(offset, end):
-                buf.append(format_plain_session_row(st, all_sessions[idx], tuples[idx], widths, tr))
+                buf.append(" " + format_plain_session_row(st, all_sessions[idx], tuples[idx], widths, tr))
             if len(all_sessions) > page_size:
-                buf.append(f"    {st.dim(f'{offset + 1}–{end} / {len(all_sessions)}')}")
+                buf.append(f"     {st.dim(f'{offset + 1}–{end} / {len(all_sessions)}')}")
 
         buf.append("")
         buf.extend(footer_lines)

@@ -8039,7 +8039,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 pointers = [[i for i, ln in enumerate(self._frame(caps[k])) if "❯" in ln] for k in (1, 2)]
                 self.assertEqual(pointers[0], pointers[1], f"{label}: paging must not shift the buttons")
                 picker = "\n".join(self._frame(caps[4]))
-                self.assertIn(f"22222222-2222-2222-2222-000000000016  ·  Profile {profile}", picker)
+                self.assertIn(f"22222222-2222-2222-2222-000000000016 · Profile {profile}", picker)
                 self.assertGreater(picker.count("超长标题"), 12)  # two detail lines, not just the truncated row
                 self.assertIn("…", picker)
 
