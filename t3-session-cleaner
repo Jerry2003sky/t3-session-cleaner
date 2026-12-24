@@ -94,6 +94,8 @@ TERMINAL_OUTBOX_STATUSES = {"succeeded", "cancelled"}
 PURGED_THREAD_TITLE = "Deleted thread"
 JETBOX_SUMMARIES_FILENAME = "jetbox_summaries_proto.pb"
 OWNER_LOCK_FILENAME = "server-owner.sqlite"
+AGY_GUARDED_CATEGORIES = ("SUPERSEDED", "UNKNOWN")
+AGY_GUARD_SECS = 24 * 3600.0
 UPDATE_REPO = "Jerry2003sky/t3-session-cleaner"
 UPDATE_LATEST_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
 UPDATE_DOWNLOAD_BASE = f"https://github.com/{UPDATE_REPO}/releases/download"
@@ -264,6 +266,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_locked": "占用中",
         "note_cooldown": "冷静期内",
         "note_idx_read_err": "索引读取失败",
+        "note_agy": "agy 运行中",
         "note_deleted_on": "{d} 已删",
         "cli_preview": "预览模式 · 只读",
         "cli_apply_trash": "执行清理 · 废纸篓",
@@ -309,6 +312,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_locked": "正被进程占用",
         "rev_modified": "预览后有新写入",
         "rev_cooldown": "已进入冷静期",
+        "rev_agy": "24 小时内动过，且 agy 正在运行或无法确认已退出，可能仍在使用",
+        "err_cleanup_running": "另一个清理正在进行，本次未改动任何文件；请稍后再试。",
         "rev_open_check": "文件占用检测失败 ({err})",
         "rev_idx_read_err": "索引读取失败，禁止清理未关联会话 ({err})",
         "open_check_warn": "文件占用检测异常：{err}",
@@ -514,6 +519,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_unknown": "Unlinked",
         "note_locked": "In use",
         "note_cooldown": "Cooldown",
+        "note_agy": "agy running",
         "note_idx_read_err": "Index unread",
         "note_deleted_on": "Del {d}",
         "cli_preview": "Dry-run · Read-only",
@@ -559,6 +565,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_cat_changed": "category changed ({old} -> {new})",
         "rev_locked": "open by process",
         "rev_modified": "modified after preview",
+        "rev_agy": "touched within 24h while agy is running (or cannot be ruled out); it may still be in use",
+        "err_cleanup_running": "Another cleanup is in progress; nothing was changed. Try again shortly.",
         "rev_cooldown": "entered cooldown",
         "rev_open_check": "open-file check failed ({err})",
         "rev_idx_read_err": "index unreadable; refusing unlinked cleanup ({err})",
@@ -775,10 +783,11 @@ class SessionRecord:
     selected: bool = False
     skip_reason: Optional[str] = None
     unknown_blocked: bool = False
+    agy_blocked: bool = False
 
     @property
     def selectable_in_tui(self) -> bool:
-        return self.category != "ACTIVE" and not self.locked and not self.unknown_blocked
+        return self.category != "ACTIVE" and not self.locked and not self.unknown_blocked and not self.agy_blocked
 
 
 @dataclass
@@ -815,6 +824,7 @@ class CleanupOutcome:
     pruned_rows: int = 0
     has_warnings: bool = False
     has_errors: bool = False
+    lock_busy: bool = False
     stdout_lines: List[str] = field(default_factory=list)
     stderr_lines: List[str] = field(default_factory=list)
     display_items: List[Tuple[str, str]] = field(default_factory=list)
@@ -3874,6 +3884,27 @@ def build_plan(
             proc_in_use, proc_err = proc_res if proc_res is not None else (False, None)
 
             sessions: List[SessionRecord] = []
+            orphan_summary_ids = [] if is_reverify else find_prunable_summary_ids(
+                summaries,
+                active_ids=set(active_map),
+                disk_ids=set(disk_map),
+                deleted_ids=set(deleted_map),
+                superseded_ids=set(superseded_map),
+            )
+            rep = ProfileReport(
+                profile_name, acp_dir, sessions, orphan_summary_ids, set(summaries.keys()),
+                summaries_exists, summaries_open, d["staging_leftovers"], lsof_err, visibility_err,
+                owner_mismatch_error=d["owner_mismatch_err"],
+                active_ids=set(active_map),
+                disk_ids=set(disk_map.keys()),
+                staging_error=d["staging_err"],
+                summaries_read_error=summaries_read_err,
+                proc_checked=proc_checked,
+                proc_in_use=proc_in_use,
+                proc_error=proc_err,
+            )
+            reports.append(rep)
+            agy_maybe_running: Optional[bool] = None
             if need_measure:
                 for uid, (size_bytes, latest_mtime) in measured.items():
                     paths = disk_map[uid]
@@ -3903,42 +3934,28 @@ def build_plan(
                         or (cat == "UNKNOWN" and include_unknown)
                     )
                     unknown_blocked = cat == "UNKNOWN" and summaries_read_err is not None
+                    # reverify probes only the chosen paths; reverify_before_execute runs its own agy check.
+                    agy_blocked = False
+                    if not is_reverify and _needs_agy_guard(cat, latest_mtime, now):
+                        if agy_maybe_running is None:
+                            agy_maybe_running = any(_index_usage(rep))
+                        agy_blocked = agy_maybe_running
                     skip_reason = (
                         "@note_locked" if (eligible and locked)
                         else ("@note_idx_read_err" if (eligible and unknown_blocked)
-                        else ("@note_cooldown" if (eligible and too_recent) else None))
+                        else ("@note_agy" if (eligible and agy_blocked)
+                        else ("@note_cooldown" if (eligible and too_recent) else None)))
                     )
                     selected = eligible and skip_reason is None
 
                     sessions.append(SessionRecord(
                         profile_name, acp_dir, uid, cat, detail, pick_best_title(t3_title, agy_title),
                         sorted(paths), size_bytes, latest_mtime, locked, too_recent, selected, skip_reason,
-                        unknown_blocked=unknown_blocked,
+                        unknown_blocked=unknown_blocked, agy_blocked=agy_blocked,
                     ))
 
                 order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
                 sessions.sort(key=lambda s: (order[s.category], -s.size_bytes))
-
-            orphan_summary_ids = [] if is_reverify else find_prunable_summary_ids(
-                summaries,
-                active_ids=set(active_map),
-                disk_ids=set(disk_map),
-                deleted_ids=set(deleted_map),
-                superseded_ids=set(superseded_map),
-            )
-
-            reports.append(ProfileReport(
-                profile_name, acp_dir, sessions, orphan_summary_ids, set(summaries.keys()),
-                summaries_exists, summaries_open, d["staging_leftovers"], lsof_err, visibility_err,
-                owner_mismatch_error=d["owner_mismatch_err"],
-                active_ids=set(active_map),
-                disk_ids=set(disk_map.keys()),
-                staging_error=d["staging_err"],
-                summaries_read_error=summaries_read_err,
-                proc_checked=proc_checked,
-                proc_in_use=proc_in_use,
-                proc_error=proc_err,
-            ))
 
         if state.has_live_antigravity_threads and total_disk_sessions > 0 and not active_match:
             raise ContractError(
@@ -3951,6 +3968,11 @@ def build_plan(
             prestarted_lsof[0].close()
         if prestarted_ps is not None and prestarted_ps[0] is not None:
             prestarted_ps[0].close()
+
+
+def _needs_agy_guard(category: str, latest_mtime: float, now: float) -> bool:
+    """agy closes an idle session's .db while it stays open, so recent sessions without T3 deletion need agy gone."""
+    return category in AGY_GUARDED_CATEGORIES and now - latest_mtime < AGY_GUARD_SECS
 
 
 def reverify_before_execute(
@@ -3997,6 +4019,20 @@ def reverify_before_execute(
         else:
             s.paths, s.size_bytes = cur.paths, cur.size_bytes
             approved.append(s)
+
+    now = time.time()
+    guarded = {s.acp_dir for s in approved if _needs_agy_guard(s.category, s.latest_mtime, now)}
+    if guarded:
+        _, idx_reports = build_plan(
+            t3_home, include_superseded=True, include_unknown=True, min_age_hours=min_age_hours,
+            skip_lsof=False, focus=guarded, mode="index",
+        )
+        idle = {rep.acp_dir for rep in idx_reports if not any(_index_usage(rep))}
+        for s in approved:
+            if s.acp_dir not in idle and _needs_agy_guard(s.category, s.latest_mtime, now):
+                blocked.append((s, tr("rev_agy")))
+        held = {id(s) for s, _ in blocked}
+        approved = [s for s in approved if id(s) not in held]
     return approved, blocked
 
 
@@ -4022,6 +4058,8 @@ def session_note(s: SessionRecord, tr: Translator) -> str:
         return resolve_note(s.skip_reason, tr)
     if s.unknown_blocked:
         return tr("note_idx_read_err")
+    if s.agy_blocked:
+        return tr("note_agy")
     if s.too_recent and s.category != "ACTIVE":
         return tr("note_cooldown")
     return resolve_note(s.detail, tr)
@@ -4827,7 +4865,7 @@ class MenuSnapshot:
 
     @property
     def deep_targets(self) -> List[SessionRecord]:
-        return self.del_old + self.del_recent + self.superseded
+        return self.del_old + self.del_recent + [s for s in self.superseded if not s.agy_blocked]
 
 
 def _index_usage(
@@ -5525,6 +5563,30 @@ def _index_skip_reason(rep: ProfileReport, tr: Translator) -> Optional[str]:
 
 
 def _run_cleanup(
+    t3_home: Path, chosen: List[SessionRecord], *, st: Style, tr: Translator, **kwargs
+) -> CleanupOutcome:
+    """Run one cleanup while holding an exclusive lock on the T3 userdata directory."""
+    lock_fd: Optional[int] = None
+    try:
+        lock_fd = os.open(t3_home / "userdata", os.O_RDONLY)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        msg = tr("err_cleanup_running")
+        return CleanupOutcome(
+            exit_code=1, has_errors=True, lock_busy=True, display_items=[("err", msg)],
+            stderr_lines=[f"  {st.bold_red('[ERROR]')} {msg}"],
+        )
+    except OSError:
+        pass  # no lock support here, or a missing directory that the re-check below reports
+    try:
+        return _run_cleanup_locked(t3_home, chosen, st=st, tr=tr, **kwargs)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+
+def _run_cleanup_locked(
     t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
     min_age_hours: float = 24.0, prune_only_cleaned: bool = False,
@@ -6239,7 +6301,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t3_home = (args.t3_home if args.t3_home is not None else default_t3_home()).expanduser()
 
     is_tui = args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty())
-    probe_index = is_tui or args.prune_summaries or (not args.skip_lsof)
+    probe_index = is_tui or args.prune_summaries or (not args.skip_lsof) or args.include_superseded or args.include_unknown
 
     try:
         _, reports = build_plan(
