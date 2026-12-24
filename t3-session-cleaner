@@ -856,14 +856,11 @@ class Style:
 
 
 def row_bar(st: Style, text: str, width: int) -> str:
-    """Band behind the row under the cursor, one cell of edge per side; plain text when color is off."""
+    """Band behind the row under the cursor; plain text when color is off."""
     if not st.enabled:
-        return " " + text
+        return text
     on, off = st.bar("|").split("|")
-    # Border lines run through the middle of their cell, so half-block edges end the band exactly on them.
-    edge = on.replace("[48;", "[38;")
-    body = (text + " " * (width - 2 - display_width(text))).replace(off, off + on)
-    return f"{edge}▐{off}{on}{body}{off}{edge}▌{off}"
+    return on + (text + " " * (width - display_width(text))).replace(off, off + on) + off
 
 
 def make_style(no_color: bool = False) -> Style:
@@ -4442,9 +4439,9 @@ def tui_per_session_selector(
             buf.append(f"    {st.subtle(tr('v_custom_empty' if all_sessions else 'v_details_empty'))}")
         else:
             tuples = make_session_tuples(rows, now, tr)
-            widths = compute_table_widths(tuples, width - 4, 8, tr)
+            widths = compute_table_widths(tuples, width - 5, 9, tr)
             bw, uw, sw, aw, nw, tw = widths
-            buf.append(st.dim(format_table_header("        ", widths, tr)))
+            buf.append(st.dim(format_table_header("         ", widths, tr)))
 
             for idx in range(start, end):
                 s, t = rows[idx], tuples[idx]
@@ -4468,7 +4465,7 @@ def tui_per_session_selector(
 
                 styled = [fn(val) for fn, val in zip(fns, cells)]
                 line = f" {ptr}{dot} " + "  ".join(styled)
-                buf.append("  " + (row_bar(st, line, width - 4) if is_cur else " " + line))
+                buf.append("    " + (row_bar(st, line, width - 8) if is_cur else line))
 
             if len(rows) > max_list_lines:
                 buf.append(f"    {st.dim(f'{start + 1}–{end} / {len(rows)}')}")
@@ -4667,7 +4664,7 @@ def tui_confirm_cleanup(
         cancel_label = tr("v_confirm_cancel_custom" if from_custom else "v_confirm_cancel")
         for idx, label in enumerate((ok_label, cancel_label)):
             if focus == idx:
-                tail.append("  " + row_bar(st, "  " + st.accent_bold(f"❯ {label}"), width - 4))
+                tail.append("    " + row_bar(st, st.accent_bold(f" ❯ {label}"), width - 8))
             else:
                 tail.append(f"       {st.subtle(label)}")
 
@@ -5234,8 +5231,8 @@ def run_interactive_menu(
                 # Pointer and names share the columns of the dots and labels in the card above.
                 desc_str = truncate_width(desc, max(8, body_w - name_w - 5 - (sw + 2 if sw else 0)))
                 gap = " " * max(2, body_w - name_w - 5 - display_width(desc_str) - sw)
-                line = f"  {name_fn('❯ ' if is_cur else '  ')}{name_fn(pad_right(name, name_w))}   {desc_fn(desc_str)}{gap}{stat_txt}"
-                buf.append("  " + (row_bar(st, line, width - 4) if is_cur else " " + line.rstrip()))
+                line = f" {name_fn('❯ ' if is_cur else '  ')}{name_fn(pad_right(name, name_w))}   {desc_fn(desc_str)}{gap}{stat_txt}"
+                buf.append("    " + (row_bar(st, line, width - 8) if is_cur else line.rstrip()))
 
             buf.append("")
             notice_lines: List[str] = []

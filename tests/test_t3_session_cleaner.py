@@ -7814,7 +7814,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             )
             self.assertEqual(rc, 0, f"[{lang}]")
             home = strip_ansi(caps[0].split("\x1b[H")[-1])
-            deep_lines = [ln for ln in home.splitlines() if ln.startswith(("  ▐  ❯ 彻底清理", "  ▐  ❯ Deep clean"))]
+            deep_lines = [ln for ln in home.splitlines() if ln.startswith(("     ❯ 彻底清理", "     ❯ Deep clean"))]
             self.assertEqual(len(deep_lines), 1, deep_lines)
             self.assertIn(exp_deep, deep_lines[0])
             self.assertNotIn("…", deep_lines[0], f"[{lang}] deep clean desc truncated at 74 cols: {deep_lines[0]!r}")
@@ -8162,9 +8162,11 @@ class TestT3SessionCleaner(unittest.TestCase):
                     right = border.pop()
                     bands = [ln for ln in raw if band_on in ln]
                     self.assertEqual(len(bands), int(has_band))
-                    for ln in bands:  # half-cell edges sit in the same cells as the border lines
-                        self.assertRegex(strip_ansi(ln), r"^  ▐ ❯ .*▌$" if page == "picker" else r"^  ▐  ❯ .*▌$")
-                        self.assertEqual(disp_w(ln), right)
+                    for ln in bands:  # as wide as the menu divider, with the pointer one cell in
+                        self.assertRegex(strip_ansi(ln), r"^     ❯ ")
+                        self.assertEqual((disp_w(ln.split(band_on)[0]), disp_w(ln)), (4, right - 2))
+                    if page == "menu":
+                        self.assertIn("    " + "─" * (right - 6), [strip_ansi(ln) for ln in raw])
                     if page in ("picker", "view"):
                         titled = [disp_w(ln.rstrip()) for ln in raw if "long title" in ln and band_on not in ln]
                         self.assertTrue(titled)
