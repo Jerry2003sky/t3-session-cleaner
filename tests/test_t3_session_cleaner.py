@@ -7814,7 +7814,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             )
             self.assertEqual(rc, 0, f"[{lang}]")
             home = strip_ansi(caps[0].split("\x1b[H")[-1])
-            deep_lines = [ln for ln in home.splitlines() if ln.startswith(("   ❯ 彻底清理", "   ❯ Deep clean"))]
+            deep_lines = [ln for ln in home.splitlines() if ln.startswith(("  ▐❯ 彻底清理", "  ▐❯ Deep clean"))]
             self.assertEqual(len(deep_lines), 1, deep_lines)
             self.assertIn(exp_deep, deep_lines[0])
             self.assertNotIn("…", deep_lines[0], f"[{lang}] deep clean desc truncated at 74 cols: {deep_lines[0]!r}")
@@ -8134,6 +8134,41 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         style = load_module().Style
         self.assertEqual(style._CODES.keys(), style._LIGHT_CODES.keys())
+
+    def test_tui_cursor_band_and_titles_stay_inside_card_border(self):
+        t = self.root / "t_tui_band"
+        make_fixture(t, del_sizes=(4096, 2048), del_age_hours=72.0)
+        conn = sqlite3.connect(t / "userdata" / "statev2.sqlite")
+        conn.execute("UPDATE orchestration_v2_projection_threads SET title = ?", ("long title " * 20,))
+        conn.commit()
+        conn.close()
+        env = {**self.env, "TERM": "xterm-256color"}
+        band_on = "\x1b[48;5;236m"
+        for cols in (74, 92):
+            rc, caps = run_pty(
+                [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "en"],
+                env, cols=cols, rows=26,
+                steps=[
+                    (b"\x1b[B\x1b[B\x1b[B\r", "Select Sessions"), (b"\r", "Confirm"), (b"\x1b", "Select Sessions"),
+                    (b"\x1b", "Quit"), (b"\x1b[B\r", "long title"), (b"\x1b", "Quit"), b"q",
+                ],
+            )
+            self.assertEqual(rc, 0)
+            for page, cap, has_band in (("menu", caps[0], True), ("picker", caps[1], True), ("confirm", caps[2], True), ("view", caps[5], False)):
+                with self.subTest(cols=cols, page=page):
+                    raw = [ln.rstrip("\r") for ln in cap.split("\x1b[H")[-1].split("\n")]
+                    border = {disp_w(ln) for ln in raw if strip_ansi(ln).startswith("  ╰")}
+                    self.assertEqual(len(border), 1, raw)
+                    right = border.pop()
+                    bands = [ln for ln in raw if band_on in ln]
+                    self.assertEqual(len(bands), int(has_band))
+                    for ln in bands:  # half-cell edges sit in the same cells as the border lines
+                        self.assertRegex(strip_ansi(ln), r"^  ▐ ?❯ .*▌$")
+                        self.assertEqual(disp_w(ln), right)
+                    if page in ("picker", "view"):
+                        titled = [disp_w(ln.rstrip()) for ln in raw if "long title" in ln and band_on not in ln]
+                        self.assertTrue(titled)
+                        self.assertLess(max(titled), right)
 
     def test_tui_ratio_notice_and_show_active_cursor(self):
         t = self.root / "t_tui_polish"
