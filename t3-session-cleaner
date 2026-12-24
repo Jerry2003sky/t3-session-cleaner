@@ -4667,9 +4667,9 @@ def tui_confirm_cleanup(
         cancel_label = tr("v_confirm_cancel_custom" if from_custom else "v_confirm_cancel")
         for idx, label in enumerate((ok_label, cancel_label)):
             if focus == idx:
-                tail.append("  " + row_bar(st, st.accent_bold(f"❯ {label}"), width - 4))
+                tail.append("  " + row_bar(st, "  " + st.accent_bold(f"❯ {label}"), width - 4))
             else:
-                tail.append(f"     {st.subtle(label)}")
+                tail.append(f"       {st.subtle(label)}")
 
         tail.append("")
         footer_pairs = [("↑↓", tr("k_select")), ("Enter", tr("k_confirm")), ("y", tr("k_quick_y"))]
@@ -5231,9 +5231,10 @@ def run_interactive_menu(
                     cnt_fn, val_fn = (st.subtle, st.soft) if actionable else (st.dim, st.dim)
                 stat_txt = format_stat(*stat, cnt_fn, val_fn) if any(stat) else ""
                 sw = display_width(stat_txt)
-                desc_str = truncate_width(desc, max(8, body_w - name_w - 3 - (sw + 2 if sw else 0)))
-                gap = " " * max(2, body_w - name_w - 3 - display_width(desc_str) - sw)
-                line = f"{name_fn('❯ ' if is_cur else '  ')}{name_fn(pad_right(name, name_w))}   {desc_fn(desc_str)}{gap}{stat_txt}"
+                # Pointer and names share the columns of the dots and labels in the card above.
+                desc_str = truncate_width(desc, max(8, body_w - name_w - 5 - (sw + 2 if sw else 0)))
+                gap = " " * max(2, body_w - name_w - 5 - display_width(desc_str) - sw)
+                line = f"  {name_fn('❯ ' if is_cur else '  ')}{name_fn(pad_right(name, name_w))}   {desc_fn(desc_str)}{gap}{stat_txt}"
                 buf.append("  " + (row_bar(st, line, width - 4) if is_cur else " " + line.rstrip()))
 
             buf.append("")
