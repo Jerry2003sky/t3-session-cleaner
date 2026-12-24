@@ -65,7 +65,7 @@ Open **Auto clean…** on the dashboard, choose when it runs, and turn it on. Cl
 
 - **When** — daily at a fixed time (12:00 by default), or every 1 / 3 / 6 / 12 hours counted from midnight.
 - **What** — always deleted threads, with a 24h cooldown you can choose to ignore. Superseded and unlinked sessions are off by default, each with its own switch. Stale index rows are pruned by default; profiles with `agy` running are skipped until the next run.
-- **Same safety checks** — uses the same protections as a manual clean. If a check fails, nothing is cleaned and the reason is recorded. Runs with nothing to clean leave no empty bundle in Trash.
+- **Same safety checks** — uses the same protections as a manual clean. If an overall check fails, nothing is cleaned; if a single item fails, only that item is skipped. `--schedule status` shows the last result and the kind of problem. Runs with nothing to clean leave no empty bundle in Trash.
 - **Trash still needs emptying** — files only move to Trash; space is freed once you empty it.
 
 ```bash
@@ -74,7 +74,7 @@ t3-session-cleaner --schedule status   # Show settings, next run, and last resul
 t3-session-cleaner --schedule off      # Turn off and keep the settings
 ```
 
-The job runs on the system's own launchd (macOS) or a systemd user timer (Linux). On Linux it pauses while you are logged out; run `loginctl enable-linger` to keep it going. For a remote server, install the tool on that server and turn it on there. Run `--schedule off` before uninstalling.
+The job runs on the system's own launchd (macOS) or a systemd user timer (Linux). On Linux it pauses while you are logged out; run `loginctl enable-linger` to keep it going. For a remote server, install the tool on that server and turn it on there. Turning it off during a cleanup stops and rolls it back on macOS, and lets it finish on Linux. Run `--schedule off` before uninstalling.
 
 ### CLI Mode
 

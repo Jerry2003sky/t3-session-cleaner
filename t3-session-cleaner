@@ -59,6 +59,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from xml.parsers.expat import ExpatError
 
 __version__ = "0.6.2"
 
@@ -175,6 +176,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_auto_desc": "按设定时间在后台清理",
         "auto_on": "已开启",
         "auto_off": "未开启",
+        "auto_unknown": "无法确认",
         "auto_daily": "每天 {t}",
         "auto_every": "每 {h} 小时",
         "auto_mode": "运行方式",
@@ -211,15 +213,21 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_r_refused": "安全检查未通过；请用 -n 预览查看原因",
         "auto_r_busy": "另一个清理正在进行，已跳过",
         "auto_r_interrupted": "被中断",
-        "auto_r_error": "运行出错；请用 -n 预览查看原因",
+        "auto_r_attention": "有遗留问题未处理；请用 -n 预览查看",
+        "auto_r_trash": "移入废纸篓失败；请手动清理一次查看原因",
+        "auto_r_index_err": "清理索引失败；请手动清理索引查看原因",
+        "auto_r_error": "运行出错；请手动清理一次查看原因",
         "auto_note_trash": "文件会移入废纸篓，清空废纸篓后才释放空间。",
         "auto_note_usage": "T3 的历史 token 与费用统计会随会话文件减少。",
+        "auto_warn_unknown": "系统定时服务没有响应，任务可能仍在运行：{err}",
+        "auto_warn_file": "任务文件缺失或损坏，无法确认它的设置；请重新开启，或先关闭。",
         "auto_warn_missing": "定时任务指向的文件已不存在：{path}；请重新开启。",
         "auto_warn_home": "当前任务清理的是另一个数据目录：{path}；保存后改为本目录。",
         "auto_warn_linger": "退出登录后任务会暂停；如需一直运行，请执行 loginctl enable-linger。",
         "auto_saved": "已开启自动清理：{when}。",
         "auto_stopped": "已关闭自动清理，设置已保留。",
         "auto_err": "自动清理设置失败：{err}",
+        "auto_err_restore": "；原来的任务也没能恢复，请重新开启",
         "auto_err_git": "当前脚本位于 Git 仓库中，不能用于定时任务；请先安装到 ~/.local/bin 后再开启。",
         "auto_err_path": "路径含控制字符，无法注册定时任务",
         "k_change": "调整",
@@ -481,6 +489,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_auto_desc": "Clean in the background",
         "auto_on": "On",
         "auto_off": "Off",
+        "auto_unknown": "Unknown",
         "auto_daily": "daily {t}",
         "auto_every": "every {h}h",
         "auto_mode": "Run",
@@ -517,15 +526,21 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_r_refused": "stopped by a safety check; preview with -n for the reason",
         "auto_r_busy": "skipped, another cleanup was running",
         "auto_r_interrupted": "interrupted",
-        "auto_r_error": "failed; preview with -n for the reason",
+        "auto_r_attention": "a leftover problem needs attention; preview with -n",
+        "auto_r_trash": "could not move files to the Trash; clean once by hand to see why",
+        "auto_r_index_err": "index pruning failed; prune the index by hand to see why",
+        "auto_r_error": "failed; clean once by hand to see why",
         "auto_note_trash": "Files go to the Trash; space is freed once you empty it.",
         "auto_note_usage": "T3's past token and cost totals shrink with the session files.",
+        "auto_warn_unknown": "The system scheduler did not answer; the job may still be running: {err}",
+        "auto_warn_file": "The job file is missing or damaged, so its settings are unknown. Turn it on again, or turn it off.",
         "auto_warn_missing": "The scheduled job points to a missing file: {path}. Turn it on again.",
         "auto_warn_home": "The current job cleans another data root: {path}. Saving switches it to this one.",
         "auto_warn_linger": "The job pauses while you are logged out; run loginctl enable-linger to keep it going.",
         "auto_saved": "Auto clean is on: {when}.",
         "auto_stopped": "Auto clean is off; settings kept.",
         "auto_err": "Could not change auto clean: {err}",
+        "auto_err_restore": "; the previous job could not be restored either, so turn it on again",
         "auto_err_git": "This script sits in a Git checkout and cannot be scheduled; install it to ~/.local/bin first.",
         "auto_err_path": "a path contains control characters; cannot register a scheduled job",
         "k_change": "Change",
@@ -931,6 +946,7 @@ class CleanupOutcome:
     has_warnings: bool = False
     has_errors: bool = False
     lock_busy: bool = False
+    failed_stage: str = ""  # trash | index
     stdout_lines: List[str] = field(default_factory=list)
     stderr_lines: List[str] = field(default_factory=list)
     display_items: List[Tuple[str, str]] = field(default_factory=list)
@@ -5239,7 +5255,7 @@ def run_interactive_menu(
 
     h_str = f"{args.min_age:g}"
     snap = build_menu_snapshot(reports)
-    auto_command = None if is_remote_ssh_session() else registered_auto_command()
+    auto_job = AutoJob() if is_remote_ssh_session() else read_auto_job()
 
     def build_menu_items() -> List[Tuple[str, str, str, Tuple[str, str], bool]]:
         n_ready = snap.prunable_orphan_cnt
@@ -5269,7 +5285,9 @@ def run_interactive_menu(
             can_act and bool(snap.deep_targets)
             and estimate_pruned_summaries(reports, snap.deep_targets, only_cleaned=True, allowed_acps=snap.ready_acps) > 0
         )
-        auto_stat = tr("auto_off") if auto_command is None else _auto_when(_auto_settings_or_default(), tr)
+        auto_stat = _auto_state_text(auto_job, tr)
+        if auto_job.state == "on" and auto_job.command:
+            auto_stat = _auto_when(_auto_settings_or_default(auto_job.config_dir), tr)
         # Remote runs never write settings on the host.
         auto_items = [] if is_remote_ssh_session() else [("auto", tr("act_auto"), tr("act_auto_desc"), ("", auto_stat), True)]
         return [
@@ -5447,7 +5465,7 @@ def run_interactive_menu(
                 continue
             if action_key == "auto":
                 status_notice = tui_auto_clean(t3_home, st, tr)
-                auto_command = registered_auto_command()
+                auto_job = read_auto_job()
                 continue
             if snap.owner_mismatch_error and action_key in ("std", "deep", "summaries", "custom"):
                 status_notice = ("warn", tr("notice_owner_mismatch", err=snap.owner_mismatch_error))
@@ -5904,6 +5922,7 @@ def _run_cleanup_locked(
             except Exception as exc:
                 add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
 
+    out.failed_stage = "trash" if any_file_error else "index" if out.has_errors else ""
     if (chosen or not prune_summaries) and not interrupted:
         out.stdout_lines.append("\n" + tr("done_trash", n=st.hi(str(out.cleaned_count)), sz=st.green(format_bytes(out.cleaned_bytes))))
         out.display_items.append(("ok" if not out.has_errors else "info", tr("done_trash", n=str(out.cleaned_count), sz=format_bytes(out.cleaned_bytes))))
@@ -5937,6 +5956,7 @@ AUTO_TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 AUTO_RESULT_KEYS = {
     "partial": "auto_r_partial", "settings": "auto_r_settings", "refused": "auto_r_refused",
     "busy": "auto_r_busy", "interrupted": "auto_r_interrupted", "error": "auto_r_error",
+    "attention": "auto_r_attention", "trash": "auto_r_trash", "index": "auto_r_index_err",
 }
 
 
@@ -5957,8 +5977,16 @@ class AutoSettings:
         return [(h, 0) for h in range(0, 24, self.every)]
 
 
-def _auto_path(name: str) -> Path:
-    return config_file_path().with_name(name)
+def _auto_config_dir() -> Path:
+    return Path(os.path.abspath(config_file_path().parent))
+
+
+@dataclass
+class AutoJob:
+    state: str = "off"  # off | on | unknown (the scheduler could not be asked)
+    command: List[str] = field(default_factory=list)  # empty when the job file is missing or damaged
+    config_dir: Path = field(default_factory=_auto_config_dir)  # the one the job reads, whatever this shell uses
+    detail: str = ""
 
 
 def _replace_file(path: Path, data: bytes) -> None:
@@ -5973,14 +6001,14 @@ def _replace_file(path: Path, data: bytes) -> None:
 
 
 def _write_auto_json(name: str, data: dict) -> None:
-    path = _auto_path(name)
+    path = _auto_config_dir() / name
     path.parent.mkdir(parents=True, exist_ok=True)
     _replace_file(path, (json.dumps(data) + "\n").encode("utf-8"))
 
 
-def load_auto_settings() -> AutoSettings:
+def load_auto_settings(config_dir: Path) -> AutoSettings:
     """Load the saved settings; raises ValueError unless every field is present and valid."""
-    raw = json.loads(_auto_path("schedule.json").read_text(encoding="utf-8"))
+    raw = json.loads((config_dir / "schedule.json").read_text(encoding="utf-8"))
     default = AutoSettings()
     if not isinstance(raw, dict) or set(raw) != set(vars(default)):
         raise ValueError("unexpected fields")
@@ -5991,9 +6019,9 @@ def load_auto_settings() -> AutoSettings:
     return AutoSettings(**raw)
 
 
-def _auto_settings_or_default() -> AutoSettings:
+def _auto_settings_or_default(config_dir: Path) -> AutoSettings:
     try:
-        return load_auto_settings()
+        return load_auto_settings(config_dir)
     except (OSError, ValueError):
         return AutoSettings()
 
@@ -6021,8 +6049,11 @@ def _auto_job_files() -> List[Path]:
 
 
 def _auto_command(t3_home: Path) -> List[str]:
-    # A virtualenv may be deleted later; its base interpreter stays.
+    # A virtualenv may be deleted later; its base interpreter stays. Before 3.11 _base_executable can still point into it.
     python = getattr(sys, "_base_executable", None) or sys.executable
+    base_python = os.path.join(sys.base_prefix, "bin", "python3")
+    if sys.prefix != sys.base_prefix and Path(sys.prefix) in Path(python).parents and os.path.exists(base_python):
+        python = base_python
     return [python, os.path.abspath(__file__), "--schedule", "run", "--t3-home", str(t3_home.resolve())]
 
 
@@ -6030,8 +6061,16 @@ def _systemd_quote(raw: str) -> str:
     return '"' + raw.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
 
 
+def _auto_env() -> Dict[str, str]:
+    """Directories the job must share with this shell; always explicit, so the scheduler's own values cannot differ."""
+    env = {"XDG_CONFIG_HOME": str(_auto_config_dir().parent)}
+    if platform_family() == "linux":
+        env["XDG_DATA_HOME"] = str(_linux_home_trash_dir().parent)
+    return env
+
+
 def _auto_job_contents(settings: AutoSettings, command: List[str]) -> List[bytes]:
-    env = {k: os.environ[k] for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME") if os.environ.get(k, "").strip()}
+    env = _auto_env()
     if platform_family() == "darwin":
         return [plistlib.dumps({
             "Label": AUTO_JOB_LABEL,
@@ -6048,38 +6087,57 @@ def _auto_job_contents(settings: AutoSettings, command: List[str]) -> List[bytes
     return [("\n".join(lines) + "\n").encode("utf-8") for lines in (service, timer)]
 
 
-def _auto_job_active() -> bool:
+def _auto_job_active() -> Tuple[Optional[bool], str]:
+    """Whether the scheduler has the job; None plus the reason when it cannot be asked."""
     try:
         if platform_family() == "darwin":
-            return _scheduler_run("launchctl", "print", f"gui/{os.getuid()}/{AUTO_JOB_LABEL}").returncode == 0
-        return _scheduler_run("systemctl", "--user", "is-active", f"{AUTO_UNIT}.timer").returncode == 0
-    except RuntimeError:
-        return False
+            res = _scheduler_run("launchctl", "print", f"gui/{os.getuid()}/{AUTO_JOB_LABEL}")
+            known_off = res.returncode == 113  # no such service; other codes mean the whole domain is unreachable
+        else:
+            res = _scheduler_run("systemctl", "--user", "is-active", f"{AUTO_UNIT}.timer")
+            known_off = bool(res.stdout.strip())  # "inactive"; an unreachable bus prints to stderr only
+    except (OSError, RuntimeError) as exc:
+        return None, str(exc)
+    if res.returncode == 0:
+        return True, ""
+    return (False, "") if known_off else (None, " ".join(res.stderr.split()) or str(res.returncode))
 
 
-def registered_auto_command() -> Optional[List[str]]:
-    """Command of the live scheduled job, or None when the scheduler has no such job."""
+def read_auto_job() -> AutoJob:
+    """The registered job, with the command and config directory taken from its own file."""
+    active, detail = _auto_job_active()
+    if active is False or (active is None and not any(p.exists() for p in _auto_job_files())):
+        return AutoJob()
+    job = AutoJob("on" if active else "unknown", detail=detail)
     try:
         raw = _auto_job_files()[0].read_bytes()
         if platform_family() == "darwin":
-            command = [str(a) for a in plistlib.loads(raw)["ProgramArguments"]]
+            plist = plistlib.loads(raw)
+            command, env = [str(a) for a in plist["ProgramArguments"]], dict(plist["EnvironmentVariables"])
         else:
-            line = next(ln for ln in raw.decode("utf-8").splitlines() if ln.startswith("ExecStart="))
-            command = [a.replace("%%", "%").replace("$$", "$") for a in shlex.split(line[len("ExecStart="):])]
-    except (OSError, ValueError, KeyError, StopIteration, plistlib.InvalidFileException):
-        return None
-    return command if len(command) >= 6 and _auto_job_active() else None
+            unit = [ln.partition("=") for ln in raw.decode("utf-8").splitlines()]
+            words = {k: [a.replace("%%", "%") for _k, _, v in unit if _k == k for a in shlex.split(v)] for k in ("ExecStart", "Environment")}
+            command = [a.replace("$$", "$") for a in words["ExecStart"]]
+            env = dict(a.split("=", 1) for a in words["Environment"])
+        config_dir = Path(env["XDG_CONFIG_HOME"]) / "t3-session-cleaner"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ExpatError):
+        return job
+    if len(command) >= 6:
+        job.command, job.config_dir = command, config_dir
+    return job
 
 
-def _auto_stamp_path() -> Path:
-    """Where systemd remembers when the timer last ran."""
-    return _linux_home_trash_dir().parent / "systemd" / "timers" / f"stamp-{AUTO_UNIT}.timer"
+def _auto_stamp_paths() -> List[Path]:
+    """Where systemd remembers the last run; its own XDG_DATA_HOME may differ from this shell's."""
+    bases = {_linux_home_trash_dir().parent, Path.home() / ".local" / "share"}
+    return [b / "systemd" / "timers" / f"stamp-{AUTO_UNIT}.timer" for b in bases]
 
 
 def _start_auto_job() -> None:
     if platform_family() == "darwin":
         domain = f"gui/{os.getuid()}"
-        _scheduler_run("launchctl", "bootout", f"{domain}/{AUTO_JOB_LABEL}")
+        if _auto_job_active()[0]:
+            _stop_auto_job()
         for delay in (0.2, 0.5, 1.0, 2.0, 0):  # bootout may still be winding down
             res = _scheduler_run("launchctl", "bootstrap", domain, str(_auto_job_files()[0]))
             if res.returncode == 0 or not delay:
@@ -6092,9 +6150,9 @@ def _start_auto_job() -> None:
     # Reloading a live timer, or starting one without a fresh stamp, runs a "missed" cleanup right away.
     _scheduler_run("systemctl", "--user", "stop", timer)
     _scheduler_check("systemctl", "--user", "daemon-reload")
-    stamp = _auto_stamp_path()
-    stamp.parent.mkdir(parents=True, exist_ok=True)
-    stamp.touch()
+    for stamp in _auto_stamp_paths():
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
     _scheduler_check("systemctl", "--user", "enable", timer)
     _scheduler_check("systemctl", "--user", "start", timer)
 
@@ -6102,12 +6160,13 @@ def _start_auto_job() -> None:
 def _stop_auto_job() -> None:
     if platform_family() == "darwin":
         _scheduler_run("launchctl", "bootout", f"gui/{os.getuid()}/{AUTO_JOB_LABEL}")
-        for _ in range(10):
-            if not _auto_job_active():
-                return
-            time.sleep(0.2)
-        raise RuntimeError("launchctl bootout: job is still loaded")
-    _scheduler_check("systemctl", "--user", "disable", "--now", f"{AUTO_UNIT}.timer")
+    else:
+        _scheduler_check("systemctl", "--user", "stop", f"{AUTO_UNIT}.timer")
+    for _ in range(100):  # launchd gives a cleanup in progress 20 s to roll back
+        if _auto_job_active()[0] is False:
+            return
+        time.sleep(0.2)
+    raise RuntimeError("the job is still loaded")
 
 
 def enable_auto_clean(settings: AutoSettings, t3_home: Path, tr: Translator) -> None:
@@ -6116,42 +6175,51 @@ def enable_auto_clean(settings: AutoSettings, t3_home: Path, tr: Translator) -> 
         raise RuntimeError(tr("auto_err_git"))
     verify_t3_contract(t3_home / "userdata")
     command = _auto_command(t3_home)
-    env_paths = [os.environ.get(k, "") for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME")]
-    if any(CTRL_CHAR_RE.search(a) for a in command + env_paths):
+    if any(CTRL_CHAR_RE.search(a) for a in command + list(_auto_env().values())):
         raise RuntimeError(tr("auto_err_path"))
-    files = _auto_job_files() + [_auto_path("schedule.json")]
+    files = _auto_job_files() + [_auto_config_dir() / "schedule.json"]
     previous = [p.read_bytes() if p.exists() else None for p in files]
-    was_active = registered_auto_command() is not None
+    was_active = _auto_job_active()[0]
     try:
         for path, data in zip(files, _auto_job_contents(settings, command)):
             path.parent.mkdir(parents=True, exist_ok=True)
             _replace_file(path, data)
         _write_auto_json("schedule.json", vars(settings))
         _start_auto_job()
-    except (OSError, RuntimeError) as exc:
-        for path, data in zip(files, previous):
-            if data is not None:
-                _replace_file(path, data)
-            elif path.exists():
-                path.unlink()
-        if was_active:
-            try:
+    except BaseException as exc:
+        lost = ""
+        try:
+            for path, data in zip(files, previous):
+                if data is not None:
+                    _replace_file(path, data)
+                elif path.exists():
+                    path.unlink()
+            if was_active:
                 _start_auto_job()
-            except (OSError, RuntimeError):
-                pass
-        raise RuntimeError(str(exc)) from exc
+            elif was_active is False:
+                disable_auto_clean()
+        except (OSError, RuntimeError):
+            lost = tr("auto_err_restore") if was_active else ""
+        if not isinstance(exc, (OSError, RuntimeError)):
+            raise
+        raise RuntimeError(f"{exc}{lost}") from exc
 
 
 def disable_auto_clean() -> None:
-    files = [p for p in _auto_job_files() if p.exists()]
-    if platform_family() == "darwin" or files:
-        _stop_auto_job()
-    for path in files:
+    """Stop the job and remove its files; raises when the scheduler cannot confirm that it is gone."""
+    active, detail = _auto_job_active()
+    files = _auto_job_files()
+    if platform_family() == "linux":
+        files += [files[1].parent / "timers.target.wants" / files[1].name, *_auto_stamp_paths()]
+    files = [p for p in files if os.path.lexists(p)]
+    if active is None and files:
+        raise RuntimeError(detail)
+    for path in files:  # first, so that nothing is left to load at the next login even if stopping fails
         path.unlink()
+    if active:
+        _stop_auto_job()
     if platform_family() == "linux" and files:
         _scheduler_run("systemctl", "--user", "daemon-reload")
-        if _auto_stamp_path().exists():
-            _auto_stamp_path().unlink()
 
 
 def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
@@ -6162,13 +6230,12 @@ def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, on_term)
-    last = {"started": time.time(), "state": "running", "sessions": 0, "bytes": 0, "rows": 0}
+    last = {"started": time.time(), "state": "error", "sessions": 0, "bytes": 0, "rows": 0}
     code = 1
     try:
-        _write_auto_json("schedule-last.json", last)
-        last["state"] = "error"
+        _write_auto_json("schedule-last.json", {**last, "state": "running"})
         try:
-            cfg = load_auto_settings()
+            cfg = load_auto_settings(_auto_config_dir())
         except (OSError, ValueError):
             last["state"], code = "settings", 2
             return code
@@ -6189,8 +6256,12 @@ def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
         last.update(sessions=out.cleaned_count, bytes=out.cleaned_bytes, rows=out.pruned_rows)
         if out.lock_busy:
             last["state"] = "busy"
+        elif code == 0 and any(rep.staging_blocked or rep.summaries_read_error for rep in reports):
+            last["state"] = "attention"  # it blocks index pruning until the user deals with it
+        elif code == 0:
+            last["state"] = "partial" if out.has_warnings else "done"
         else:
-            last["state"] = {0: "partial" if out.has_warnings else "done", 2: "refused", 130: "interrupted"}.get(code, "error")
+            last["state"] = {2: "refused", 130: "interrupted"}.get(code, out.failed_stage or "error")
     except KeyboardInterrupt:
         last["state"], code = "interrupted", 130
     except ContractError:
@@ -6218,9 +6289,11 @@ def _auto_result_text(last: dict, tr: Translator) -> str:
     return " · ".join(parts) or tr("auto_r_nothing")
 
 
-def _auto_last_line(tr: Translator) -> str:
+def _auto_last_line(config_dir: Path, tr: Translator) -> str:
     try:
-        last = json.loads(_auto_path("schedule-last.json").read_text(encoding="utf-8"))
+        last = json.loads((config_dir / "schedule-last.json").read_text(encoding="utf-8"))
+        if any(type(last[k]) is not int for k in ("sessions", "bytes", "rows")):
+            raise ValueError("unexpected value type")
         when = dt.datetime.fromtimestamp(last["started"]).strftime("%m-%d %H:%M")
         return tr("auto_last", t=when, what=_auto_result_text(last, tr))
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
@@ -6237,17 +6310,31 @@ def _auto_when(settings: AutoSettings, tr: Translator) -> str:
     return tr("auto_daily", t=settings.time) if settings.mode == "daily" else tr("auto_every", h=settings.every)
 
 
-def _auto_warnings(command: Optional[List[str]], t3_home: Path, tr: Translator) -> List[str]:
-    if command is None:
-        return []
-    out = [tr("auto_warn_missing", path=escape_display_path(p)) for p in command[:2] if not os.path.exists(p)]
+def _auto_state_text(job: AutoJob, tr: Translator) -> str:
+    return tr({"off": "auto_off", "on": "auto_on", "unknown": "auto_unknown"}[job.state])
+
+
+def _linger_enabled() -> bool:
     try:
-        load_auto_settings()
+        return Path("/var/lib/systemd/linger", pwd.getpwuid(os.getuid()).pw_name).exists()
+    except KeyError:  # no account name to look up
+        return True
+
+
+def _auto_warnings(job: AutoJob, t3_home: Path, tr: Translator) -> List[str]:
+    out = [tr("auto_warn_unknown", err=sanitize_message_text(job.detail))] if job.state == "unknown" else []
+    if job.state == "off":
+        return out
+    if not job.command:
+        return out + [tr("auto_warn_file")]
+    out += [tr("auto_warn_missing", path=escape_display_path(p)) for p in job.command[:2] if not os.path.exists(p)]
+    try:
+        load_auto_settings(job.config_dir)
     except (OSError, ValueError):
         out.append(tr("auto_r_settings"))
-    if command[5] != str(t3_home.resolve()):
-        out.append(tr("auto_warn_home", path=escape_display_path(command[5])))
-    if platform_family() == "linux" and not Path("/var/lib/systemd/linger", pwd.getpwuid(os.getuid()).pw_name).exists():
+    if job.command[5] != str(t3_home.resolve()):
+        out.append(tr("auto_warn_home", path=escape_display_path(job.command[5])))
+    if platform_family() == "linux" and not _linger_enabled():
         out.append(tr("auto_warn_linger"))
     return out
 
@@ -6255,7 +6342,7 @@ def _auto_warnings(command: Optional[List[str]], t3_home: Path, tr: Translator) 
 def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) -> int:
     if action == "run":
         return run_auto_clean(t3_home, st, tr)
-    settings = _auto_settings_or_default()
+    settings = _auto_settings_or_default(read_auto_job().config_dir)
     try:
         if action == "on":
             enable_auto_clean(settings, t3_home, tr)
@@ -6272,29 +6359,29 @@ def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) 
     except (OSError, RuntimeError) as exc:
         print(f"{st.bold_red('ERROR: ')}{tr('auto_err', err=sanitize_message_text(str(exc)))}", file=sys.stderr)
         return 1
-    command = registered_auto_command()
-    if command is None:
-        print(tr("act_auto").rstrip("…") + tr("colon") + tr("auto_off"))
-    else:
-        if action == "status":
-            print(tr("act_auto").rstrip("…") + tr("colon") + f"{tr('auto_on')} · {_auto_when(settings, tr)}")
+    job = read_auto_job()
+    if action == "status":
+        when = f" · {_auto_when(settings, tr)}" if job.command else ""
+        print(tr("act_auto").rstrip("…") + tr("colon") + _auto_state_text(job, tr) + when)
+    if job.command:
         scope = [tr("m_del_old")]
         scope += [tr(k) for k, on in (("m_super", settings.superseded), ("m_unknown", settings.unknown), ("m_index", settings.index)) if on]
         cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_24")
         print("  " + tr("auto_scope", what=" · ".join(scope) + f" ({cooldown})"))
-        print("  " + tr("auto_home", path=escape_display_path(command[5])))
-        print("  " + tr("auto_next", t=_auto_next_run(settings)))
-    print("  " + _auto_last_line(tr))
-    for warn in _auto_warnings(command, t3_home if action == "on" or command is None else Path(command[5]), tr):
+        print("  " + tr("auto_home", path=escape_display_path(job.command[5])))
+        if job.state == "on":
+            print("  " + tr("auto_next", t=_auto_next_run(settings)))
+    print("  " + _auto_last_line(job.config_dir, tr))
+    for warn in _auto_warnings(job, t3_home if action == "on" or not job.command else Path(job.command[5]), tr):
         print(f"  {st.yellow('⚠ ' + warn)}")
     return 0
 
 
 def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[str, str]]:
     """Settings page; returns a notice for the home page after a change, else None."""
-    saved = _auto_settings_or_default()
+    job = read_auto_job()
+    saved = _auto_settings_or_default(job.config_dir)
     draft = AutoSettings(**vars(saved))
-    command = registered_auto_command()
     cursor, error = 0, ""
 
     def step(key: str, delta: int) -> None:
@@ -6322,8 +6409,8 @@ def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[s
             ("unknown", tr("m_unknown"), tr("on" if draft.unknown else "off"), tr("auto_unknown_desc")),
             ("index", tr("m_index"), tr("on" if draft.index else "off"), tr("auto_index_desc")),
         ]
-        buttons = [("save", tr("auto_save_on" if command is None else "auto_save"))]
-        if command is not None:
+        buttons = [("save", tr("auto_save_on" if job.state == "off" else "auto_save"))]
+        if job.state != "off":
             buttons.append(("stop", tr("auto_turn_off")))
         keys = [r[0] for r in rows] + [b[0] for b in buttons]
         cursor = min(cursor, len(keys) - 1)
@@ -6331,15 +6418,15 @@ def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[s
         inner_w = width - 6
         body_w = inner_w - 4
 
-        state = st.subtle(tr("auto_off")) if command is None else st.green("● " + tr("auto_on"))
+        state = {"off": st.subtle, "on": st.green, "unknown": st.yellow}[job.state](("" if job.state == "off" else "● ") + _auto_state_text(job, tr))
         if draft != saved:
             state = st.yellow(tr("auto_dirty"))
-        info = [_auto_last_line(tr)]
-        if command is None:
+        info = [_auto_last_line(job.config_dir, tr)]
+        if job.state == "off":
             info += [tr("auto_note_trash"), tr("auto_note_usage")]
-        else:
+        elif job.state == "on" and job.command:
             info.insert(0, tr("auto_next", t=_auto_next_run(saved)))
-        warns = [error] if error else _auto_warnings(command, t3_home, tr)
+        warns = [error] if error else _auto_warnings(job, t3_home, tr)
         head = ["", box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("act_auto").rstrip("…")), state)]
         head += [box_row(st, st.subtle(wl), inner_w) for ln in info for wl in wrap_display_lines(ln, body_w)]
         warn_lines = [wl for w in warns for wl in wrap_display_lines("⚠ " + w, body_w)]
@@ -6387,7 +6474,7 @@ def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[s
                     return "info", tr("auto_saved", when=_auto_when(draft, tr))
                 except (OSError, RuntimeError) as exc:
                     error = tr("auto_err", err=sanitize_message_text(str(exc)))
-                    command = registered_auto_command()
+                    job = read_auto_job()
                 finally:
                     _flush_tty_input()
 

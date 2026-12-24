@@ -336,6 +336,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         os.environ.pop("LC_MESSAGES", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self.home = self.root / "home dir"  # the space must survive quoting
+        self.home.mkdir()
         self.trash_dir = self.root / "trash"
         self.trash_stub = make_stub_trash(self.root / "bin", self.trash_dir)
         self.cfg_dir = self.root / "xdg_cfg"
@@ -343,6 +345,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         env_patcher = mock.patch.dict(
             os.environ,
             {
+                "HOME": str(self.home),
                 "XDG_CONFIG_HOME": str(self.cfg_dir),
                 "XDG_DATA_HOME": str(self.xdg_data_dir),
                 "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
