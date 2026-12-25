@@ -564,6 +564,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         for backed_up_before_upgrade in (False, True):
             with self.subTest(backed_up_before_upgrade=backed_up_before_upgrade):
                 shutil.rmtree(self.trash_dir, ignore_errors=True)
+                self.trash_dir.mkdir()
                 t = self.root / f"t_v4_{backed_up_before_upgrade}"
                 acps, _ = make_fixture(t, del_sizes=())
                 sdb = acps[0] / "conversation_summaries.db"
@@ -615,6 +616,11 @@ class TestT3SessionCleaner(unittest.TestCase):
             (main + meta + "CREATE TABLE conversation_parents (conversation_id TEXT);", "unexpected tables"),
             (main + "CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY, value TEXT, conversation_id TEXT);", "summarystore_meta columns"),
             (main + "CREATE TABLE summarystore_meta (key TEXT, value TEXT);", "summarystore_meta columns"),
+            (main + "CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY, value BLOB);", "summarystore_meta columns"),
+            (
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent TEXT REFERENCES conversation_summaries);" + meta,
+                "foreign key",
+            ),
             (
                 main + "CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY REFERENCES conversation_summaries ON DELETE CASCADE, value TEXT);",
                 "foreign key",
