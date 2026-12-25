@@ -83,7 +83,7 @@ class TestDiagnostics(unittest.TestCase):
 
             # Synthetic exception with embedded secret text and errno.
             try:
-                raise OSError(errno.EACCES, "CANARY_EXC_MSG /Users/CANARY_HOME_SECRET/file")
+                raise OSError(errno.EACCES, f"CANARY_EXC_MSG {t}/file")
             except OSError as exc:
                 d_os = mod.format_diag(exc)
             self.assertIn("PermissionError(EACCES)", d_os)
