@@ -261,6 +261,7 @@ class TestRepoContracts(unittest.TestCase):
             SCRIPT,
             REPO_ROOT / "tests" / "test_t3_session_cleaner.py",
             REPO_ROOT / "tests" / "test_auto_clean.py",
+            REPO_ROOT / "tests" / "test_claude_cleanup.py",
             REPO_ROOT / "tests" / "test_diagnostics.py",
         ]
         review_hits: List[str] = []

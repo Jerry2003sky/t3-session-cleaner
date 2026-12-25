@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""Safely preview, interactively select, and clean orphaned Antigravity sessions
-left behind by T3 Code on macOS and Linux.
+"""Safely preview, interactively select, and clean orphaned Antigravity and Claude Code
+sessions left behind by T3 Code on macOS and Linux.
 
 Design invariants (fail-closed):
   1. Never clean if a newer T3 state DB (e.g. statev3.sqlite) exists or expected
      SQLite tables/columns are missing.
-  2. Never clean if live Antigravity threads exist in T3 yet 0 disk sessions match
-     the parsed active whitelist (guards against T3 schema/format drift).
+  2. Never clean if live Antigravity (or Claude) threads exist in T3 yet 0 disk
+     sessions match the parsed active whitelist (guards against T3 schema drift).
   3. Wide whitelist (live + archived threads, nested native subagents, pending
      handoffs/transfers/outbox, open file handles, cooldown window) + narrow
      evidence-based deletion. While `agy` may be running, superseded and unlinked
      sessions touched within 24h stay: an idle `agy` closes files it still uses.
-  4. Real-time re-verification right before touching disk (prevents TOCTOU races).
+     For Claude Code, `forkedFrom` only expands protection and never deletion;
+     non-T3 native sessions are completely ignored, K=1 rollback buffers are
+     protected by default (root files excluded), superseded forks keep a fixed
+     24h cooldown floor and leave companion directories intact, and deleted
+     sessions keep companion directories whenever any retained `.jsonl` cites them.
+  4. Real-time re-verification right before touching disk (prevents TOCTOU races),
+     including full-file entrypoint verification on Claude candidates.
   5. Default CLI cleanup is pure file-only bundled Trash (manifest.json +
-     restore.sh); conversation_summaries.db (and its companion
-     jetbox_summaries_proto.pb cache, if present) is only mutated when requested
-     (--prune-summaries in CLI, the auto clean setting, or synced in TUI with a
-     per-run toggle) and no active Antigravity `agy` process or open index handle
-     holds the target profile, after schema verification and a consistent
-     WAL-merged snapshot backup in Trash.
+     restore.sh) for Antigravity; mutating ~/.claude requires explicit --claude
+     (or AutoSettings.claude in scheduled mode). conversation_summaries.db (and
+     jetbox_summaries_proto.pb, if present) is only mutated when requested and no
+     active `agy` process or open index handle holds the target profile, after
+     schema verification and a WAL-merged snapshot backup in Trash.
 """
 
 from __future__ import annotations
@@ -54,7 +59,6 @@ import time
 import tty
 import unicodedata
 import urllib.parse
-import zlib
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +73,18 @@ STATE_DB_RE = re.compile(r"^statev(\d+)\.sqlite$")
 CONV_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".meta", ".pb")
 SQLITE_SIDECAR_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal")
 MANAGED_SESSION_DIRS = ("conversations", "brain", "annotations")
+CLAUDE_MANAGED_DIRS = ("projects", "session-env", "file-history")
+CLAUDE_GUARD_SECS = 24 * 3600.0
+CLAUDE_PROFILE_LABEL = "Claude Code"
+CLAUDE_JSONL_HEAD_BYTES = 65536
+CLAUDE_JSONL_TAIL_BYTES = 131072
+CLAUDE_FIRST_LINE_MAX_BYTES = 4 * 1024 * 1024
+CLAUDE_CMDLINE_UUID_RE = re.compile(
+    r"(?:--session-id|--resume|-r)(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
+)
+CLAUDE_COMPANION_REF_RE = re.compile(
+    rb"/projects/([^/\"'\s\\]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/"
+)
 ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ANSI_ESC_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -115,6 +131,7 @@ SSH_EXIT_FAIL_CLOSED = 82
 SSH_EXIT_INTERRUPTED = 83
 SSH_EXIT_PY_TOO_OLD = 84
 SSH_EXIT_NO_PTY = 85
+SSH_EXIT_NO_BZ2 = 86
 
 _REMOTE_SSH_TARGET: Optional[str] = globals().pop("_T3_REMOTE_SSH_TARGET", None)
 _REMOTE_SSH_ACTIVE: bool = bool(globals().pop("_T3_REMOTE_SSH_ACTIVE", False))
@@ -125,7 +142,7 @@ _REMOTE_SSH_ACTIVE: bool = bool(globals().pop("_T3_REMOTE_SSH_ACTIVE", False))
 
 MESSAGES: Dict[str, Dict[str, str]] = {
     "zh": {
-        "app_sub": "Antigravity 残留清理",
+        "app_sub": "T3 会话残留清理",
         "mode_trash": "移入废纸篓 · 可还原",
         "mode_trash_short": "废纸篓 · 可还原",
         "untitled": "(无标题)",
@@ -193,9 +210,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_cooldown_24_desc": "已删对话始终清理，先保留 24 小时",
         "auto_cooldown_0": "无视",
         "auto_cooldown_0_desc": "已删对话在下次运行时就清理",
-        "auto_super_desc": "撤回、/clear 等留下的旧会话",
+        "auto_super_desc": "撤回、/clear、压缩旧代等",
         "auto_unknown_desc": "T3 中没有记录，请谨慎开启",
         "auto_index_desc": "agy 运行时跳过，留到下次",
+        "auto_claude": "Claude Code",
+        "auto_claude_desc": "同时清理 Claude 残留（旧代须开旧版）",
         "auto_dirty": "有未保存的修改",
         "auto_save_on": "开启自动清理",
         "auto_save": "保存修改",
@@ -206,6 +225,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_last_err": "最近故障：{t} · {diag}",
         "diag_copy": "报障请复制：{line}",
         "auto_home": "数据目录：{path}",
+        "auto_claude_home": "Claude 目录：{path}",
         "auto_scope": "清理范围：{what}",
         "auto_r_running": "正在运行",
         "auto_r_unfinished": "未完成",
@@ -229,6 +249,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_warn_file": "任务文件缺失或损坏，无法确认它的设置；请重新开启，或先关闭。",
         "auto_warn_missing": "定时任务指向的文件已不存在：{path}；请重新开启。",
         "auto_warn_home": "当前任务清理的是另一个数据目录：{path}；保存后改为本目录。",
+        "auto_warn_claude_home": "当前任务使用另一个 Claude 目录：{path}；保存后改为本目录。",
         "auto_warn_linger": "退出登录后任务会暂停；如需一直运行，请执行 loginctl enable-linger。",
         "auto_saved": "已开启自动清理：{when}。",
         "auto_stopped": "已关闭自动清理，设置已保留。",
@@ -280,13 +301,15 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_idx_read_err": "同步删索引: 索引异常",
         "v_custom_empty": "当前没有非活跃会话，按 s 可查看活跃会话",
         "v_details_title": "全部本地会话",
-        "v_details_empty": "当前没有任何 Antigravity 本地会话",
+        "v_details_empty": "当前没有任何可管理的本地会话",
         "v_confirm_title": "确认执行清理",
         "v_confirm_sub_trash": "打包移入废纸篓 · 自带 restore.sh",
         "v_confirm_sub_idx": "备份原库至废纸篓 · 自带 restore.sh",
         "v_confirm_body": "即将清理 {n} 个会话，预计释放 {sz}",
         "v_confirm_body_idx": "备份后清理 summaries.db 约 {n} 条失效索引",
         "v_confirm_cooldown": "其中 {n} 项仍在冷静期内（<{h}h）",
+        "confirm_claude_del": "含 Claude 已删会话：移走后无法再用 claude --resume 打开，可用废纸篓内 restore.sh 还原。",
+        "confirm_claude_super": "含 Claude 压缩旧代：不影响继续对话；若要回滚到两次压缩之前，请先运行 restore.sh 再回滚。",
         "v_confirm_idx": "同步清理 summaries.db 约 {n} 条失效索引（先备份至废纸篓）",
         "v_confirm_idx_matched": "同步清理对应的 {n} 条 summaries.db 索引（先备份至废纸篓）",
         "v_confirm_idx_off": "暂不清理对应的 {n} 条 summaries.db 索引（按 p 开启）",
@@ -335,6 +358,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_cooldown": "冷静期内",
         "note_idx_read_err": "索引读取失败",
         "note_agy": "agy 运行中",
+        "note_claude_buf": "回滚缓冲",
+        "note_claude_24h": "24h 保护",
+        "note_claude_live": "运行中",
         "note_deleted_on": "{d} 已删",
         "cli_preview": "预览模式 · 只读",
         "cli_apply_trash": "执行清理 · 废纸篓",
@@ -353,6 +379,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "cli_idx_left": "失效索引：{n} 条记录（每条 <1 KB，无活跃 Antigravity 会话时可用 --prune-summaries 清理）",
         "cli_idx_clean": "失效索引：已干净（0 条记录）",
         "cli_idx_read_err": "索引读取失败：{err}（已暂禁该 Profile 的未关联会话清理）",
+        "cli_claude_hint": "发现 Claude 残留 {n} 项（{sz}）；清理请加 {flags}",
+        "claude_scan_warn": "Claude 扫描失败：{err}",
+        "claude_probe_warn": "Claude 存活探测异常（{err}），24 小时内动过的已删会话暂不清理",
+        "claude_multi_home_warn": "检测到多个 Claude 数据目录，当前仅扫描 {path}",
         "exit_clean": "已退出，未改动任何文件。",
         "done_trash": "完成：打包移入废纸篓 {n} 个会话，释放 {sz}。",
         "trashed_bundle": "已打包移入废纸篓：{name}（内含 manifest.json 与 restore.sh）",
@@ -381,6 +411,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_modified": "预览后有新写入",
         "rev_cooldown": "已进入冷静期",
         "rev_agy": "24 小时内动过，且 agy 正在运行或无法确认已退出，可能仍在使用",
+        "rev_claude_buf": "已变为最近一次压缩的回滚缓冲",
+        "rev_claude_24h": "距离最后写入不足 24 小时（固定保护下限）",
+        "rev_claude_live": "对应 Claude 会话正在运行",
+        "rev_claude_entrypoint": "文件包含非 T3 入口记录（可能被手动 --resume）",
+        "rev_claude_dev": "路径与 Claude 目录不在同一文件系统",
         "err_cleanup_running": "另一个清理正在进行，本次未改动任何文件；请稍后再试。",
         "rev_open_check": "文件占用检测失败 ({err})",
         "rev_idx_read_err": "索引读取失败，禁止清理未关联会话 ({err})",
@@ -432,6 +467,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "ssh_err_nested": "已在远程 SSH 会话中，拒绝再次使用 --ssh 或 --remote-python 分流。",
         "ssh_err_remote_update": "远程 SSH 会话中不支持 --update，请在本机直接执行。",
         "ssh_err_py_too_old": "远端 Python 版本低于 3.8（解释器：{py}），尚未执行清理；请升级或用 --remote-python 指定 Python 3.8+ 路径。",
+        "ssh_err_no_bz2": "Python 缺少 bz2 支持（解释器：{py}），尚未执行清理；请换用完整 Python（远端可用 --remote-python 指定）。",
         "ssh_err_no_pty": "远端拒绝分配 PTY，已在扫描和写入前中止，未执行任何清理。",
         "ssh_err_not_found": "远端解释器可能不可用（{py}，可用 --remote-python 指定）；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
         "ssh_err_transport": "SSH 连接、认证、PTY 或服务端命令限制异常（可能包含服务端拒绝长命令）；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
@@ -444,7 +480,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "home_more_warnings": "另有 {n} 条警告",
     },
     "en": {
-        "app_sub": "Antigravity Cleanup",
+        "app_sub": "T3 Session Cleanup",
         "mode_trash": "Trash bundle · Restorable",
         "mode_trash_short": "Trash · Restorable",
         "untitled": "(untitled)",
@@ -512,9 +548,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_cooldown_24_desc": "Deleted threads go after 24 hours",
         "auto_cooldown_0": "ignored",
         "auto_cooldown_0_desc": "Deleted threads go on the next run",
-        "auto_super_desc": "Left by undo, /clear and the like",
+        "auto_super_desc": "Undo, /clear, or compaction forks",
         "auto_unknown_desc": "No T3 record; enable with care",
         "auto_index_desc": "Skipped while agy is running",
+        "auto_claude": "Claude Code",
+        "auto_claude_desc": "Clean T3 Claude leftovers (forks need Superseded)",
         "auto_dirty": "Unsaved changes",
         "auto_save_on": "Turn on auto clean",
         "auto_save": "Save changes",
@@ -525,6 +563,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_last_err": "Last error: {t} · {diag}",
         "diag_copy": "Report code: {line}",
         "auto_home": "Data root: {path}",
+        "auto_claude_home": "Claude dir: {path}",
         "auto_scope": "Cleans: {what}",
         "auto_r_running": "running now",
         "auto_r_unfinished": "did not finish",
@@ -548,6 +587,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_warn_file": "The job file is missing or damaged, so its settings are unknown. Turn it on again, or turn it off.",
         "auto_warn_missing": "The scheduled job points to a missing file: {path}. Turn it on again.",
         "auto_warn_home": "The current job cleans another data root: {path}. Saving switches it to this one.",
+        "auto_warn_claude_home": "The current job uses another Claude dir: {path}. Saving switches it to this one.",
         "auto_warn_linger": "The job pauses while you are logged out; run loginctl enable-linger to keep it going.",
         "auto_saved": "Auto clean is on: {when}.",
         "auto_stopped": "Auto clean is off; settings kept.",
@@ -599,13 +639,15 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_idx_read_err": "Sync index: read error",
         "v_custom_empty": "No inactive sessions. Press s to view active sessions.",
         "v_details_title": "All Local Sessions",
-        "v_details_empty": "No Antigravity sessions found on disk.",
+        "v_details_empty": "No managed local sessions found on disk.",
         "v_confirm_title": "Confirm Cleanup",
         "v_confirm_sub_trash": "Single Trash bundle · restore.sh included",
         "v_confirm_sub_idx": "Back up DB to Trash · restore.sh included",
         "v_confirm_body": "Ready to clean {n} session(s), freeing {sz}",
         "v_confirm_body_idx": "Back up and prune ~{n} stale index entries in summaries.db",
         "v_confirm_cooldown": "{n} of these still in cooldown (<{h}h)",
+        "confirm_claude_del": "Includes deleted Claude session(s): no longer resumable in Claude Code; restore via restore.sh in Trash.",
+        "confirm_claude_super": "Includes superseded Claude fork(s): ongoing chat is unaffected; run restore.sh before rolling back past 2 compactions.",
         "v_confirm_idx": "Prune ~{n} stale index entries in summaries.db (backed up)",
         "v_confirm_idx_matched": "Also remove {n} matching summaries.db entry(ies) (backed up)",
         "v_confirm_idx_off": "Skip {n} matching summaries.db entry(ies) (press p to enable)",
@@ -653,6 +695,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_locked": "In use",
         "note_cooldown": "Cooldown",
         "note_agy": "agy running",
+        "note_claude_buf": "Rollback buf",
+        "note_claude_24h": "24h guard",
+        "note_claude_live": "Running",
         "note_idx_read_err": "Index unread",
         "note_deleted_on": "Del {d}",
         "cli_preview": "Dry-run · Read-only",
@@ -672,6 +717,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "cli_idx_left": "Stale index: {n} entry(ies) (<1 KB each; run --prune-summaries when Antigravity is idle)",
         "cli_idx_clean": "Stale index: clean (0 entries)",
         "cli_idx_read_err": "Index read failed: {err} (unlinked session cleanup blocked for this profile)",
+        "cli_claude_hint": "Found {n} Claude leftover(s) ({sz}); pass {flags} to clean",
+        "claude_scan_warn": "Claude scan failed: {err}",
+        "claude_probe_warn": "Claude live-session probe failed ({err}); deleted sessions touched within 24h kept",
+        "claude_multi_home_warn": "Multiple Claude data dirs detected; scanning only {path}",
         "exit_clean": "Exited without changing any files.",
         "done_trash": "Done: moved {n} session(s) to Trash, freed {sz}.",
         "trashed_bundle": "Moved bundle to Trash: {name} (includes manifest.json & restore.sh)",
@@ -699,6 +748,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_locked": "open by process",
         "rev_modified": "modified after preview",
         "rev_agy": "touched within 24h while agy is running (or cannot be ruled out); it may still be in use",
+        "rev_claude_buf": "became the K=1 rollback buffer",
+        "rev_claude_24h": "modified within the fixed 24h guard",
+        "rev_claude_live": "Claude session is currently running",
+        "rev_claude_entrypoint": "file contains non-T3 entrypoint records (possibly manually resumed)",
+        "rev_claude_dev": "path is on a different filesystem from Claude home",
         "err_cleanup_running": "Another cleanup is in progress; nothing was changed. Try again shortly.",
         "rev_cooldown": "entered cooldown",
         "rev_open_check": "open-file check failed ({err})",
@@ -751,6 +805,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "ssh_err_nested": "Already inside a remote SSH session; refusing nested --ssh / --remote-python dispatch.",
         "ssh_err_remote_update": "--update is not allowed inside a remote SSH session; run it locally.",
         "ssh_err_py_too_old": "Remote Python is older than 3.8 ({py}); cleanup did not run. Upgrade Python or pass --remote-python.",
+        "ssh_err_no_bz2": "Python lacks bz2 support ({py}); cleanup did not run. Use a full Python build (or pass --remote-python for remote hosts).",
         "ssh_err_no_pty": "Remote host refused PTY allocation; aborted before scanning or modifying any files.",
         "ssh_err_not_found": "Remote interpreter may be unavailable ({py}; use --remote-python to override); no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
         "ssh_err_transport": "SSH transport, authentication, PTY, or server command limit failed (some servers reject long commands); no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
@@ -885,6 +940,10 @@ class OwnerMismatchError(ContractError):
     """Raised when T3/Antigravity data ownership does not match the current effective UID."""
 
 
+class LocalBz2UnavailableError(RuntimeError):
+    """Raised when the local Python interpreter lacks stdlib bz2 support for SSH packaging."""
+
+
 class InterruptedRollback(KeyboardInterrupt):
     """Raised when cleanup is interrupted and the profile is confirmed unchanged or rolled back cleanly."""
 
@@ -955,6 +1014,13 @@ class T3State:
     deleted_timestamps: Dict[str, Optional[float]]
     superseded_uuids: Dict[str, Tuple[str, str]]
     has_live_antigravity_threads: bool
+    claude_active_heads: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
+    claude_active_subagents: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    claude_pending_uuids: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    claude_live_attempts: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
+    claude_deleted_uuids: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    claude_deleted_timestamps: Dict[str, Optional[float]] = field(default_factory=dict)
+    has_live_claude_threads: bool = False
 
 
 @dataclass
@@ -974,10 +1040,19 @@ class SessionRecord:
     skip_reason: Optional[str] = None
     unknown_blocked: bool = False
     agy_blocked: bool = False
+    kind: str = "antigravity"
+    rollback_buffer: bool = False
+    claude_cooldown_blocked: bool = False
 
     @property
     def selectable_in_tui(self) -> bool:
-        return self.category != "ACTIVE" and not self.locked and not self.unknown_blocked and not self.agy_blocked
+        return (
+            self.category != "ACTIVE"
+            and not self.locked
+            and not self.unknown_blocked
+            and not self.agy_blocked
+            and not self.claude_cooldown_blocked
+        )
 
 
 @dataclass
@@ -1001,6 +1076,9 @@ class ProfileReport:
     proc_checked: bool = False
     proc_in_use: bool = False
     proc_error: Optional[str] = None
+    kind: str = "antigravity"
+    claude_scan_error: Optional[str] = None
+    claude_info_warnings: List[str] = field(default_factory=list)
 
     @property
     def staging_blocked(self) -> bool:
@@ -1261,6 +1339,12 @@ def is_antigravity_provider(provider: Optional[str], instance_id: Optional[str] 
     return (provider or "").lower() == "antigravity" or "antigravity" in (instance_id or "").lower()
 
 
+def is_claude_provider(provider: Optional[str], instance_id: Optional[str] = None) -> bool:
+    p = (provider or "").lower()
+    i = (instance_id or "").lower()
+    return p in ("claudeagent", "claude") or "claudeagent" in i or i == "claude"
+
+
 def _explicit_driver(payload: dict, native_ref: Optional[object] = None) -> Optional[str]:
     driver = payload.get("driver")
     if isinstance(driver, str) and driver.strip():
@@ -1278,6 +1362,14 @@ def _is_antigravity_row(provider: Optional[str], payload: dict, native_ref: Opti
     if driver is not None:
         return driver == "antigravity"
     return is_antigravity_provider(provider, payload.get("providerInstanceId"))
+
+
+def _is_claude_row(provider: Optional[str], payload: dict, native_ref: Optional[object] = None) -> bool:
+    """Prefer explicit driver fields when classifying Claude provider rows."""
+    driver = _explicit_driver(payload, native_ref)
+    if driver is not None:
+        return driver in ("claudeagent", "claude")
+    return is_claude_provider(provider, payload.get("providerInstanceId"))
 
 
 def format_bytes(num: int) -> str:
@@ -1504,23 +1596,43 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
     deleted_timestamps: Dict[str, Optional[float]] = {}
     superseded_uuids: Dict[str, Tuple[str, str]] = {}
     has_live_agy = False
+    claude_active_heads: Dict[str, Tuple[str, str, str]] = {}
+    claude_active_subagents: Dict[str, Tuple[str, str]] = {}
+    claude_pending_uuids: Dict[str, Tuple[str, str]] = {}
+    claude_live_attempts: Dict[str, List[Tuple[str, str]]] = {}
+    claude_deleted_uuids: Dict[str, Tuple[str, str]] = {}
+    claude_deleted_timestamps: Dict[str, Optional[float]] = {}
+    has_live_claude = False
 
     def mark(bucket: Dict[str, Tuple[str, str]], u: str, detail: str, title: str) -> None:
         if is_uuid(u) and u not in bucket:
             bucket[u] = (detail, title)
 
-    def mark_deleted(u: str, detail: str, title: str, raw_deleted_at: str) -> None:
+    def mark_deleted_into(
+        uuids: Dict[str, Tuple[str, str]],
+        timestamps: Dict[str, Optional[float]],
+        u: str,
+        detail: str,
+        title: str,
+        raw_deleted_at: str,
+    ) -> None:
         if not is_uuid(u):
             return
         d_ts = parse_iso_utc(raw_deleted_at)
-        if u not in deleted_uuids:
-            deleted_uuids[u] = (detail, title)
-            deleted_timestamps[u] = d_ts
-        elif is_later_ts(d_ts, deleted_timestamps[u]):
-            deleted_uuids[u] = (detail, title or deleted_uuids[u][1])
-            deleted_timestamps[u] = d_ts
-        elif title and not deleted_uuids[u][1]:
-            deleted_uuids[u] = (deleted_uuids[u][0], title)
+        if u not in uuids:
+            uuids[u] = (detail, title)
+            timestamps[u] = d_ts
+        elif is_later_ts(d_ts, timestamps[u]):
+            uuids[u] = (detail, title or uuids[u][1])
+            timestamps[u] = d_ts
+        elif title and not uuids[u][1]:
+            uuids[u] = (uuids[u][0], title)
+
+    def mark_deleted(u: str, detail: str, title: str, raw_deleted_at: str) -> None:
+        mark_deleted_into(deleted_uuids, deleted_timestamps, u, detail, title, raw_deleted_at)
+
+    def mark_claude_deleted(u: str, detail: str, title: str, raw_deleted_at: str) -> None:
+        mark_deleted_into(claude_deleted_uuids, claude_deleted_timestamps, u, detail, title, raw_deleted_at)
 
     cur = conn.cursor()
     live_thread_hints: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
@@ -1546,6 +1658,7 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
         native_ref = payload.get("nativeThreadRef")
         native_id = native_ref.get("nativeId") if isinstance(native_ref, dict) else None
         is_agy = _is_antigravity_row(provider, payload, native_ref)
+        is_claude = _is_claude_row(provider, payload, native_ref)
         if tid in live_threads:
             title, archived_at = live_threads[tid]
             tag = "@note_archived" if archived_at else "@note_active"
@@ -1553,10 +1666,14 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
                 live_threads_with_driver.add(tid)
             if is_agy or (provider or "").lower() == "antigravity":
                 has_live_agy = True
+            if is_claude:
+                has_live_claude = True
+                if is_uuid(native_id) and native_id not in claude_active_heads:
+                    claude_active_heads[native_id] = (tag, title, tid)
             mark(active_uuids, native_id, tag, title)
             for u in extract_uuids((ptid or "") + " " + (pjson or ""), exclude=[tid]):
                 mark(active_uuids, u, tag, title)
-        elif tid in deleted_threads and is_agy:
+        elif tid in deleted_threads and (is_agy or is_claude):
             title, deleted_at = deleted_threads[tid]
             if not title:
                 native_meta = payload.get("nativeMetadata")
@@ -1566,16 +1683,22 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
                     # Defer backfill until all provider_threads rows are read so sibling sessions keep their own titles.
                     recovered_deleted_titles.setdefault(tid, meta_title)
             detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
-            if is_uuid(native_id):
-                mark_deleted(native_id, detail, title, deleted_at)
-            elif m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
-                mark_deleted(m.group(1), detail, title, deleted_at)
+            if is_agy:
+                if is_uuid(native_id):
+                    mark_deleted(native_id, detail, title, deleted_at)
+                elif m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
+                    mark_deleted(m.group(1), detail, title, deleted_at)
+            if is_claude and is_uuid(native_id):
+                mark_claude_deleted(native_id, detail, title, deleted_at)
 
-    if not has_live_agy:
+    if not has_live_agy or not has_live_claude:
         for tid, (dprov, pinst) in live_thread_hints.items():
-            if tid not in live_threads_with_driver and is_antigravity_provider(dprov, pinst):
+            if tid in live_threads_with_driver:
+                continue
+            if not has_live_agy and is_antigravity_provider(dprov, pinst):
                 has_live_agy = True
-                break
+            if not has_live_claude and is_claude_provider(dprov, pinst):
+                has_live_claude = True
 
     for tid, recovered_title in recovered_deleted_titles.items():
         cur_title, deleted_at = deleted_threads[tid]
@@ -1588,6 +1711,7 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
     ):
         payload = parse_json_safe(pjson)
         is_agy = _is_antigravity_row(provider, payload)
+        is_claude = _is_claude_row(provider, payload)
         if tid in live_threads:
             title, _ = live_threads[tid]
             for u in extract_uuids(pjson, exclude=[tid]):
@@ -1595,11 +1719,17 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
             run_id = payload.get("runId")
             if is_agy and payload.get("origin") == "provider_native" and isinstance(run_id, str) and run_id:
                 active_native_subagent_runs.add((tid, run_id))
-        elif tid in deleted_threads and is_agy:
+            if is_claude:
+                for key in ("childSessionId", "nativeThreadId"):
+                    mark(claude_active_subagents, payload.get(key), "@note_subagent", title)
+        elif tid in deleted_threads and (is_agy or is_claude):
             title, deleted_at = deleted_threads[tid]
             for key in ("childSessionId", "nativeThreadId"):
                 if is_uuid(payload.get(key)):
-                    mark_deleted(payload[key], "@note_del_subagent", title, deleted_at)
+                    if is_agy:
+                        mark_deleted(payload[key], "@note_del_subagent", title, deleted_at)
+                    if is_claude:
+                        mark_claude_deleted(payload[key], "@note_del_subagent", title, deleted_at)
 
     h_ph = ",".join("?" for _ in TERMINAL_HANDOFF_STATUSES)
     for tid, status, pjson in cur.execute(
@@ -1610,6 +1740,7 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
         if tid in live_threads and status not in TERMINAL_HANDOFF_STATUSES:
             for u in extract_uuids(pjson, exclude=[tid]):
                 mark(active_uuids, u, "@note_handoff", live_threads[tid][0])
+                mark(claude_pending_uuids, u, "@note_handoff", live_threads[tid][0])
 
     t_ph = ",".join("?" for _ in TERMINAL_TRANSFER_STATUSES)
     for src_tid, dst_tid, status, pjson in cur.execute(
@@ -1622,6 +1753,7 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
             title = live_threads.get(dst_tid, ("", None))[0] or live_threads.get(src_tid, ("", None))[0]
             for u in extract_uuids(pjson, exclude=[src_tid, dst_tid]):
                 mark(active_uuids, u, "@note_transfer", title)
+                mark(claude_pending_uuids, u, "@note_transfer", title)
 
     o_ph = ",".join("?" for _ in TERMINAL_OUTBOX_STATUSES)
     for tid, status, pjson in cur.execute(
@@ -1633,23 +1765,32 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
             title = live_threads.get(tid, ("", None))[0]
             for u in extract_uuids(pjson, exclude=[tid]):
                 mark(active_uuids, u, "@note_outbox", title)
+                mark(claude_pending_uuids, u, "@note_outbox", title)
 
-    for tid, _provider, pjson in cur.execute(
+    for tid, provider, pjson in cur.execute(
         "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_run_attempts"
     ):
         payload = parse_json_safe(pjson)
         native_tid = payload.get("nativeThreadId")
         if not is_uuid(native_tid):
             continue
+        is_claude = _is_claude_row(provider, payload)
         if tid in live_threads:
             run_id = payload.get("runId")
             if isinstance(run_id, str) and (tid, run_id) in active_native_subagent_runs:
                 mark(active_uuids, native_tid, "@note_subagent", live_threads[tid][0])
             elif native_tid not in active_uuids:
                 mark(superseded_uuids, native_tid, "@note_super", live_threads[tid][0])
+            if is_claude and native_tid not in claude_active_heads:
+                entries = claude_live_attempts.setdefault(native_tid, [])
+                if not any(t0 == tid for t0, _ in entries):
+                    entries.append((tid, live_threads[tid][0]))
         elif tid in deleted_threads:
             title, deleted_at = deleted_threads[tid]
-            mark_deleted(native_tid, f"@note_deleted_on:{format_deleted_date(deleted_at)}", title, deleted_at)
+            detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
+            mark_deleted(native_tid, detail, title, deleted_at)
+            if is_claude:
+                mark_claude_deleted(native_tid, detail, title, deleted_at)
 
     env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     mark(active_uuids, env_conv, "@note_cur_env", "")
@@ -1661,7 +1802,27 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
     for u in deleted_uuids:
         superseded_uuids.pop(u, None)
 
-    return T3State(active_uuids, deleted_uuids, deleted_timestamps, superseded_uuids, has_live_agy)
+    claude_protected = set(claude_active_heads) | set(claude_active_subagents) | set(claude_pending_uuids)
+    for u in claude_protected:
+        claude_deleted_uuids.pop(u, None)
+        claude_deleted_timestamps.pop(u, None)
+        claude_live_attempts.pop(u, None)
+    # If a UUID appears in both a live thread's attempts and a deleted thread, keep it under the live thread
+    # so it stays subject to the fixed 24h floor and keeps its companion directories intact.
+    for u in claude_live_attempts:
+        claude_deleted_uuids.pop(u, None)
+        claude_deleted_timestamps.pop(u, None)
+
+    return T3State(
+        active_uuids, deleted_uuids, deleted_timestamps, superseded_uuids, has_live_agy,
+        claude_active_heads=claude_active_heads,
+        claude_active_subagents=claude_active_subagents,
+        claude_pending_uuids=claude_pending_uuids,
+        claude_live_attempts=claude_live_attempts,
+        claude_deleted_uuids=claude_deleted_uuids,
+        claude_deleted_timestamps=claude_deleted_timestamps,
+        has_live_claude_threads=has_live_claude,
+    )
 
 
 def load_t3_state(db_path: Path) -> T3State:
@@ -1958,17 +2119,24 @@ def _strip_proc_deleted(target: str) -> str:
     return target[:-10] if target.endswith(" (deleted)") else target
 
 
-def inspect_owner_mismatch(state_db: Path, acp_dir: Path) -> Optional[str]:
-    """Fail-closed UID ownership check across T3 state, profile staging parent, managed dirs, and index files."""
+def inspect_owner_mismatch(state_db: Path, acp_dir: Path, *, kind: str = "antigravity") -> Optional[str]:
+    """Fail-closed UID ownership check across T3 state, storage staging parent, and managed dirs."""
     euid = os.geteuid()
-    profile_dir = acp_dir.parent
-    required = (state_db, profile_dir, acp_dir)
-    optional = (
-        profile_dir / ".t3-clean-staging",
-        *(acp_dir / d for d in MANAGED_SESSION_DIRS),
-        *(acp_dir / f"conversation_summaries{suf}" for suf in SQLITE_SIDECAR_SUFFIXES),
-        acp_dir / JETBOX_SUMMARIES_FILENAME,
-    )
+    if kind == "claude":
+        required: Tuple[Path, ...] = (state_db, acp_dir)
+        optional: Tuple[Path, ...] = (
+            acp_dir / ".t3-clean-staging",
+            *(acp_dir / d for d in CLAUDE_MANAGED_DIRS),
+        )
+    else:
+        profile_dir = acp_dir.parent
+        required = (state_db, profile_dir, acp_dir)
+        optional = (
+            profile_dir / ".t3-clean-staging",
+            *(acp_dir / d for d in MANAGED_SESSION_DIRS),
+            *(acp_dir / f"conversation_summaries{suf}" for suf in SQLITE_SIDECAR_SUFFIXES),
+            acp_dir / JETBOX_SUMMARIES_FILENAME,
+        )
 
     def check_path(p: Path, *, allow_missing: bool) -> Optional[str]:
         try:
@@ -2896,7 +3064,7 @@ def _linux_send_to_trash(
 
 
 def ensure_trash_available(
-    acp_dir: Path, *, for_backup: bool = False, tr: Optional[Translator] = None
+    acp_dir: Path, *, for_backup: bool = False, tr: Optional[Translator] = None, kind: str = "antigravity"
 ) -> None:
     """Verify Trash mechanism is ready before mutating any session or index files."""
     override = trash_bin_override()
@@ -2913,8 +3081,9 @@ def ensure_trash_available(
         return
     t = tr or Translator("en")
     suffix = t("backup_refuse_suffix") if for_backup else ""
+    route_base = acp_dir if kind == "claude" else acp_dir.parent
     try:
-        route, _ = _linux_trash_route(acp_dir.parent, t)
+        route, _ = _linux_trash_route(route_base, t)
     except RuntimeError as exc:
         raise RuntimeError(f"{exc}{suffix}") from exc
     if route == "cross" and not shutil.which("gio"):
@@ -2961,8 +3130,12 @@ def curl_bin_path() -> Path:
 # ------------------------- Trash Bundles, Summaries Guard & Backup -------------------------
 
 
-def create_staging_bundle(acp_dir: Path, bundle_name: str) -> Tuple[Path, Path]:
-    staging_parent = acp_dir.parent / ".t3-clean-staging"
+def _staging_parent_for(root_dir: Path, kind: str = "antigravity") -> Path:
+    return (root_dir if kind == "claude" else root_dir.parent) / ".t3-clean-staging"
+
+
+def create_staging_bundle(acp_dir: Path, bundle_name: str, *, kind: str = "antigravity") -> Tuple[Path, Path]:
+    staging_parent = _staging_parent_for(acp_dir, kind)
     try:
         st = staging_parent.lstat()
     except FileNotFoundError:
@@ -3002,8 +3175,8 @@ def cleanup_empty_staging(staging_parent: Path) -> None:
         pass
 
 
-def scan_staging_leftovers(acp_dir: Path) -> Tuple[List[Path], Optional[str]]:
-    staging_dir = acp_dir.parent / ".t3-clean-staging"
+def scan_staging_leftovers(acp_dir: Path, *, kind: str = "antigravity") -> Tuple[List[Path], Optional[str]]:
+    staging_dir = _staging_parent_for(acp_dir, kind)
     try:
         st = staging_dir.lstat()
     except FileNotFoundError:
@@ -3035,16 +3208,22 @@ def format_staging_warnings(leftovers: Sequence[Path], tr: Translator) -> List[s
     return warnings
 
 
-def build_restore_script(entries: List[dict], acp_resolved: Path) -> str:
+def build_restore_script(entries: List[dict], acp_resolved: Path, *, kind: str = "antigravity") -> str:
     """Generate a conflict-safe, UUID-grouped restore.sh with strict mkdir/mv checks."""
     grouped: Dict[str, List[dict]] = {}
     for item in entries:
         grouped.setdefault(item["uuid"], []).append(item)
 
+    header_desc = (
+        "# Generated by t3-session-cleaner: restores bundled Claude Code session files."
+        if kind == "claude"
+        else "# Generated by t3-session-cleaner: restores bundled Antigravity session files."
+    )
     lines = [
         "#!/bin/sh",
-        "# Generated by t3-session-cleaner: restores bundled Antigravity session files.",
+        header_desc,
         "# Existing files at target paths are never overwritten; conflicts skip the whole UUID group.",
+        *(("# Note: Claude Code may expire old sessions after its cleanupPeriodDays (default 30d).",) if kind == "claude" else ()),
         "set -eu",
         'BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"',
         "restored=0",
@@ -3058,8 +3237,10 @@ def build_restore_script(entries: List[dict], acp_resolved: Path) -> str:
 
     for uid, group in grouped.items():
         manifest_dsts = {item["original_path"] for item in group}
-        candidates = (str(acp_resolved / "conversations" / f"{uid}{suf}") for suf in SQLITE_SIDECAR_SUFFIXES)
-        extra_sidecars = [c for c in candidates if c not in manifest_dsts]
+        extra_sidecars: List[str] = []
+        if kind != "claude":
+            candidates = (str(acp_resolved / "conversations" / f"{uid}{suf}") for suf in SQLITE_SIDECAR_SUFFIXES)
+            extra_sidecars = [c for c in candidates if c not in manifest_dsts]
 
         lines.append(f"# Session {uid}")
         lines.append("conflict_reason=''")
@@ -3100,9 +3281,11 @@ def build_restore_script(entries: List[dict], acp_resolved: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _check_managed_session_path(acp_resolved: Path, rel: Path) -> Optional[str]:
+def _check_managed_session_path(
+    acp_resolved: Path, rel: Path, *, allowed_dirs: Sequence[str] = MANAGED_SESSION_DIRS, expected_dev: Optional[int] = None
+) -> Optional[str]:
     """Verify managed parent directories and target under acp_resolved have not been swapped to symlinks."""
-    if not rel.parts or rel.parts[0] not in MANAGED_SESSION_DIRS:
+    if not rel.parts or rel.parts[0] not in allowed_dirs:
         return f"path {escape_display_path(rel.as_posix())} is outside managed session directories"
     cur = acp_resolved
     for part in rel.parts[:-1]:
@@ -3111,14 +3294,27 @@ def _check_managed_session_path(acp_resolved: Path, rel: Path) -> Optional[str]:
             return f"managed directory {escape_display_path(str(cur))} became a symlink"
         if cur.exists() and not cur.is_dir():
             return f"managed directory {escape_display_path(str(cur))} is not a directory"
+        if expected_dev is not None and cur.exists():
+            try:
+                if cur.lstat().st_dev != expected_dev:
+                    return f"managed directory {escape_display_path(str(cur))} crosses filesystem boundary"
+            except OSError as exc:
+                return f"cannot stat {escape_display_path(str(cur))}: {sanitize_display_text(str(exc))}"
     expected_parent = acp_resolved / rel.parent
     if expected_parent.exists() and expected_parent.resolve() != expected_parent:
         return f"managed parent {escape_display_path(str(expected_parent))} resolved outside managed directory"
     target = acp_resolved / rel
     if target.is_symlink():
         return f"session path {escape_display_path(str(target))} became a symlink"
-    if target.exists() and target.resolve() != target:
-        return f"session path {escape_display_path(str(target))} resolved outside managed directory"
+    if target.exists():
+        if target.resolve() != target:
+            return f"session path {escape_display_path(str(target))} resolved outside managed directory"
+        if expected_dev is not None:
+            try:
+                if target.lstat().st_dev != expected_dev:
+                    return f"session path {escape_display_path(str(target))} crosses filesystem boundary"
+            except OSError as exc:
+                return f"cannot stat {escape_display_path(str(target))}: {sanitize_display_text(str(exc))}"
     return None
 
 
@@ -3129,15 +3325,24 @@ def trash_profile_bundle(
     *,
     ts: str,
     multi_profile: bool,
+    kind: str = "antigravity",
+    state_db: Optional[Path] = None,
+    expected_stats: Optional[Dict[Path, Tuple[int, int, int, int]]] = None,
 ) -> str:
-    owner_err = inspect_owner_mismatch(acp_dir.parents[3] / "statev2.sqlite", acp_dir)
+    db_path = state_db if state_db is not None else (acp_dir.parents[3] / "statev2.sqlite")
+    owner_err = inspect_owner_mismatch(db_path, acp_dir, kind=kind)
     if owner_err:
         raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err)))
-    ensure_trash_available(acp_dir, for_backup=False, tr=tr)
+    ensure_trash_available(acp_dir, for_backup=False, tr=tr, kind=kind)
 
-    suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
-    staging_parent, bundle_dir = create_staging_bundle(acp_dir, f"t3-session-cleaner-{ts}{suffix}")
+    if kind == "claude":
+        suffix = "-claude"
+    else:
+        suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
+    staging_parent, bundle_dir = create_staging_bundle(acp_dir, f"t3-session-cleaner-{ts}{suffix}", kind=kind)
     acp_resolved = acp_dir.resolve()
+    allowed_dirs = CLAUDE_MANAGED_DIRS if kind == "claude" else MANAGED_SESSION_DIRS
+    expected_dev: Optional[int] = acp_resolved.lstat().st_dev if kind == "claude" else None
     moved_items: List[Tuple[str, Path, Path, Path]] = []
     manifest_dsts_by_uid: Dict[str, Set[Path]] = {}
     trash_name_sink: List[str] = []
@@ -3157,7 +3362,7 @@ def trash_profile_bundle(
                 except ValueError:
                     rel = src.relative_to(acp_resolved)
                 # Validate managed parent directories before checking file existence so empty-target symlink swaps fail closed.
-                path_err = _check_managed_session_path(acp_resolved, rel)
+                path_err = _check_managed_session_path(acp_resolved, rel, allowed_dirs=allowed_dirs, expected_dev=expected_dev)
                 if path_err is not None:
                     raise RuntimeError(path_err)
                 orig_path = acp_resolved / rel
@@ -3173,6 +3378,7 @@ def trash_profile_bundle(
         # Write manifest.json and restore.sh inside try BEFORE moving any files so failures stay recoverable.
         manifest = {
             "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "kind": kind,
             "acp_dir": str(acp_dir),
             "session_count": len(sessions),
             "sessions": manifest_sessions,
@@ -3180,15 +3386,19 @@ def trash_profile_bundle(
         }
         (bundle_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         restore_path = bundle_dir / "restore.sh"
-        restore_path.write_text(build_restore_script(manifest_files, acp_resolved), encoding="utf-8")
+        restore_path.write_text(build_restore_script(manifest_files, acp_resolved, kind=kind), encoding="utf-8")
         restore_path.chmod(0o755)
 
         for uid, rel, orig_path, dst in planned_moves:
-            path_err = _check_managed_session_path(acp_resolved, rel)
+            path_err = _check_managed_session_path(acp_resolved, rel, allowed_dirs=allowed_dirs, expected_dev=expected_dev)
             if path_err is not None:
                 raise RuntimeError(path_err)
             if not orig_path.exists():
                 continue
+            if expected_stats and orig_path in expected_stats:
+                cur_st = orig_path.lstat()
+                if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != expected_stats[orig_path]:
+                    raise RuntimeError(f"session file {escape_display_path(orig_path.name)} changed right before move")
             dst.parent.mkdir(parents=True, exist_ok=True)
             # Record before rename so an interrupt right after the kernel rename never deletes the sole copy during rollback.
             moved_items.append((uid, rel, orig_path, dst))
@@ -3220,11 +3430,11 @@ def trash_profile_bundle(
 
                 # Never roll back across a swapped symlink or mix old WAL sidecars with recreated DBs.
                 conflict = any(
-                    _check_managed_session_path(acp_resolved, rel) is not None
+                    _check_managed_session_path(acp_resolved, rel, allowed_dirs=allowed_dirs, expected_dev=expected_dev) is not None
                     or ((dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink()))
                     for rel, src, dst in pairs
                 )
-                if not conflict:
+                if not conflict and kind != "claude":
                     known = manifest_dsts_by_uid.get(uid, set())
                     for suf in SQLITE_SIDECAR_SUFFIXES:
                         cand = acp_resolved / "conversations" / f"{uid}{suf}"
@@ -4259,6 +4469,935 @@ def reverify_before_execute(
     return approved, blocked
 
 
+# ------------------------- Claude Code sessions -------------------------
+
+
+def resolve_claude_home(t3_home: Path, cli_claude_home: Optional[Path] = None) -> Tuple[Path, Optional[str]]:
+    """Resolve Claude config root: --claude-home > T3 settings homePath > CLAUDE_CONFIG_DIR > ~/.claude."""
+    if cli_claude_home is not None:
+        return cli_claude_home.expanduser(), None
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    default_home = Path(env_dir).expanduser() if env_dir else (Path.home() / ".claude")
+    found: List[Path] = []
+    settings_path = t3_home / "userdata" / "settings.json"
+    try:
+        raw = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        raw = None
+    if isinstance(raw, dict):
+        instances = raw.get("providerInstances")
+        if isinstance(instances, dict):
+            for inst in instances.values():
+                if not isinstance(inst, dict) or not is_claude_provider(inst.get("driver")):
+                    continue
+                if inst.get("enabled") is False:
+                    continue
+                cfg = inst.get("config")
+                cand: Optional[str] = None
+                if isinstance(cfg, dict) and isinstance(cfg.get("homePath"), str) and cfg["homePath"].strip():
+                    cand = cfg["homePath"].strip()
+                if not cand and isinstance(inst.get("environment"), list):
+                    for item in inst["environment"]:
+                        if (
+                            isinstance(item, dict)
+                            and item.get("name") == "CLAUDE_CONFIG_DIR"
+                            and isinstance(item.get("value"), str)
+                            and item["value"].strip()
+                        ):
+                            cand = item["value"].strip()
+                            break
+                p = Path(cand).expanduser() if cand else default_home
+                if p not in found:
+                    found.append(p)
+    if found:
+        warn = str(found[0]) if len(found) > 1 else None
+        return found[0], warn
+    return default_home, None
+
+
+def _read_claude_jsonl_meta(path: Path) -> Tuple[Set[str], Set[str], str, str, bool, bool]:
+    """Fast head+tail scan of a Claude .jsonl transcript; reads full lines across the 64 KiB head window up to 4 MiB each."""
+    entrypoints: Set[str] = set()
+    fork_parents: Set[str] = set()
+    title = ""
+    cwd = ""
+    head_chunks: List[bytes] = []
+    line_too_long = False
+    read_end = 0
+    tail_start = 0
+    try:
+        sz = path.lstat().st_size
+        with path.open("rb") as fh:
+            while fh.tell() < CLAUDE_JSONL_HEAD_BYTES:
+                raw_ln = fh.readline(CLAUDE_FIRST_LINE_MAX_BYTES + 1)
+                if not raw_ln:
+                    break
+                if len(raw_ln) > CLAUDE_FIRST_LINE_MAX_BYTES and not raw_ln.endswith(b"\n"):
+                    line_too_long = True
+                    break
+                head_chunks.append(raw_ln.rstrip(b"\r\n"))
+            read_end = fh.tell()
+            tail_raw = b""
+            if not line_too_long and sz > read_end:
+                tail_start = max(read_end, sz - CLAUDE_JSONL_TAIL_BYTES)
+                fh.seek(tail_start)
+                tail_raw = fh.read(CLAUDE_JSONL_TAIL_BYTES)
+    except OSError:
+        return entrypoints, fork_parents, title, cwd, True, False
+
+    if line_too_long:
+        return entrypoints, fork_parents, title, cwd, True, False
+
+    parsed_any = False
+    first_parsed = False
+    for idx, raw_ln in enumerate(head_chunks):
+        if not raw_ln.startswith(b"{"):
+            continue
+        try:
+            d = json.loads(raw_ln.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        parsed_any = True
+        if idx == 0:
+            first_parsed = True
+        ep = d.get("entrypoint")
+        if isinstance(ep, str) and ep.strip():
+            entrypoints.add(ep.strip())
+        ff = d.get("forkedFrom")
+        if isinstance(ff, dict):
+            psid = ff.get("sessionId")
+            if is_uuid(psid):
+                fork_parents.add(psid)
+        if not cwd:
+            raw_cwd = d.get("cwd")
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                cwd = raw_cwd.strip()
+        if d.get("type") == "custom-title":
+            ct = d.get("customTitle")
+            if isinstance(ct, str) and ct.strip():
+                title = ct.strip()
+
+    if tail_raw:
+        # Split strictly on b"\n"; only drop the first partial line when seeking past read_end into mid-line.
+        tail_lines = tail_raw.split(b"\n")
+        if tail_start > read_end:
+            tail_lines = tail_lines[1:]
+        for raw_ln in tail_lines:
+            if b'"custom-title"' not in raw_ln and b'"entrypoint"' not in raw_ln and b'"forkedFrom"' not in raw_ln:
+                continue
+            try:
+                d = json.loads(raw_ln.rstrip(b"\r").decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            parsed_any = True
+            ep = d.get("entrypoint")
+            if isinstance(ep, str) and ep.strip():
+                entrypoints.add(ep.strip())
+            ff = d.get("forkedFrom")
+            if isinstance(ff, dict):
+                psid = ff.get("sessionId")
+                if is_uuid(psid):
+                    fork_parents.add(psid)
+            if d.get("type") == "custom-title":
+                ct = d.get("customTitle")
+                if isinstance(ct, str) and ct.strip():
+                    title = ct.strip()
+
+    meta_err = (sz > 0 and (not parsed_any or not first_parsed)) or len(fork_parents) > 1
+    return entrypoints, fork_parents, title, cwd, meta_err, (tail_start > read_end)
+
+
+def _scan_claude_jsonl_fork_parents(path: Path) -> Tuple[Set[str], bool]:
+    """Stream a Claude .jsonl for any mid-file forkedFrom pointers; returns (parents, failed)."""
+    fork_parents: Set[str] = set()
+    try:
+        with path.open("rb") as fh:
+            for raw_line in fh:
+                if b'"forkedFrom"' not in raw_line:
+                    continue
+                try:
+                    d = json.loads(raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"))
+                except ValueError:
+                    return fork_parents, True
+                if not isinstance(d, dict):
+                    continue
+                ff = d.get("forkedFrom")
+                if isinstance(ff, dict):
+                    psid = ff.get("sessionId")
+                    if is_uuid(psid):
+                        fork_parents.add(psid)
+                        if len(fork_parents) > 1:
+                            return fork_parents, True
+    except OSError:
+        return fork_parents, True
+    return fork_parents, False
+
+
+def _verify_claude_jsonl_pure_t3(path: Path) -> Tuple[bool, Set[str]]:
+    """Stream full .jsonl to confirm every entrypoint is t3-code and at most one fork parent exists."""
+    entrypoints: Set[str] = set()
+    fork_parents: Set[str] = set()
+    try:
+        with path.open("rb") as fh:
+            for raw_line in fh:
+                if b'"entrypoint"' not in raw_line and b'"forkedFrom"' not in raw_line:
+                    continue
+                try:
+                    d = json.loads(raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"))
+                except ValueError:
+                    return False, fork_parents
+                if not isinstance(d, dict):
+                    continue
+                ep = d.get("entrypoint")
+                if isinstance(ep, str) and ep.strip():
+                    entrypoints.add(ep.strip())
+                    if ep.strip() != "t3-code":
+                        return False, fork_parents
+                ff = d.get("forkedFrom")
+                if isinstance(ff, dict):
+                    psid = ff.get("sessionId")
+                    if is_uuid(psid):
+                        fork_parents.add(psid)
+                        if len(fork_parents) > 1:
+                            return False, fork_parents
+    except OSError:
+        return False, fork_parents
+    return entrypoints == {"t3-code"}, fork_parents
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):
+        return False
+
+
+def _detect_live_claude_sessions(claude_home: Path) -> Tuple[Set[str], Optional[str]]:
+    """Best-effort additive protection of active Claude session IDs; reports probe errors for 24h fallback."""
+    live: Set[str] = set()
+    probe_errs: List[str] = []
+    sessions_dir = claude_home / "sessions"
+    try:
+        st = sessions_dir.lstat()
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        st = None
+        probe_errs.append(f"sessions: {sanitize_display_text(str(exc))}")
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            probe_errs.append("sessions dir is invalid")
+        else:
+            try:
+                entries = list(sessions_dir.iterdir())
+            except OSError as exc:
+                entries = []
+                probe_errs.append(f"sessions: {sanitize_display_text(str(exc))}")
+            for entry in entries:
+                if entry.suffix != ".json":
+                    continue
+                try:
+                    est = entry.lstat()
+                    if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+                        probe_errs.append(f"sessions/{sanitize_display_text(entry.name)}: invalid entry")
+                        continue
+                    data = json.loads(entry.read_text(encoding="utf-8", errors="replace"))
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    probe_errs.append(f"sessions/{sanitize_display_text(entry.name)}: {sanitize_display_text(str(exc))}")
+                    continue
+                if not isinstance(data, dict):
+                    probe_errs.append(f"sessions/{sanitize_display_text(entry.name)}: invalid json")
+                    continue
+                pid = data.get("pid")
+                sid = data.get("sessionId")
+                if not (isinstance(pid, int) and not isinstance(pid, bool) and is_uuid(sid)):
+                    probe_errs.append(f"sessions/{sanitize_display_text(entry.name)}: invalid fields")
+                    continue
+                if _pid_alive(pid):
+                    live.add(sid)
+
+    my_pid = os.getpid()
+    if platform_family() == "darwin":
+        ps_bin = shutil.which("ps")
+        if not ps_bin:
+            probe_errs.append("ps not found")
+        else:
+            try:
+                res = subprocess.run(
+                    [ps_bin, "-ww", "-e", "-o", "pid=,args="],
+                    capture_output=True, encoding="utf-8", errors="replace",
+                    env={**os.environ, "LC_ALL": "en_US.UTF-8"}, check=False,
+                )
+                if res.returncode != 0:
+                    probe_errs.append(f"ps exit {res.returncode}")
+                else:
+                    for line in res.stdout.splitlines():
+                        parts = line.strip().split(None, 1)
+                        if len(parts) < 2:
+                            continue
+                        try:
+                            pid = int(parts[0])
+                        except ValueError:
+                            continue
+                        if pid == my_pid or "claude" not in parts[1].lower():
+                            continue
+                        for m in CLAUDE_CMDLINE_UUID_RE.finditer(parts[1]):
+                            live.add(m.group(1))
+            except OSError as exc:
+                probe_errs.append(f"ps: {sanitize_display_text(str(exc))}")
+    else:
+        proc_root = _proc_root()
+        my_pid_s = str(my_pid)
+        err = _verify_proc_readable(proc_root)
+        if err is not None:
+            probe_errs.append(err)
+        else:
+            try:
+                for entry in os.scandir(proc_root):
+                    if not entry.name.isdigit() or entry.name == my_pid_s:
+                        continue
+                    try:
+                        raw = Path(entry.path, "cmdline").read_bytes()
+                    except OSError:
+                        continue
+                    if b"claude" not in raw.lower():
+                        continue
+                    cmd = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+                    for m in CLAUDE_CMDLINE_UUID_RE.finditer(cmd):
+                        live.add(m.group(1))
+            except OSError as exc:
+                probe_errs.append(f"/proc: {sanitize_display_text(str(exc))}")
+    return live, ("; ".join(probe_errs) if probe_errs else None)
+
+
+def _claude_companion_dirs(claude_home: Path, proj_dir: Path, uid: str, expected_dev: int) -> List[Path]:
+    """Return existing non-symlink companion directories for a Claude session on the same filesystem."""
+    out: List[Path] = []
+    for parent, cand in (
+        (proj_dir, proj_dir / uid),
+        (claude_home / "session-env", claude_home / "session-env" / uid),
+        (claude_home / "file-history", claude_home / "file-history" / uid),
+    ):
+        try:
+            pst = parent.lstat()
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_dev != expected_dev:
+                continue
+            st = cand.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_dev != expected_dev:
+            continue
+        out.append(cand)
+    return out
+
+
+def _collect_claude_ref_jsonls(claude_home: Path) -> Tuple[List[Path], bool]:
+    """Recursively enumerate every .jsonl under <claude_home>/projects (incl. subagents/); flags incomplete scans."""
+    projects_dir = claude_home / "projects"
+    files: List[Path] = []
+    incomplete = False
+    try:
+        pst = projects_dir.lstat()
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+            return files, True
+        stack: List[Path] = [projects_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                entries = list(cur.iterdir())
+            except OSError:
+                incomplete = True
+                continue
+            for entry in entries:
+                try:
+                    est = entry.lstat()
+                except OSError:
+                    incomplete = True
+                    continue
+                if stat.S_ISLNK(est.st_mode):
+                    incomplete = True
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(entry)
+                elif stat.S_ISREG(est.st_mode) and entry.suffix == ".jsonl":
+                    files.append(entry)
+    except OSError:
+        return files, True
+    return files, incomplete
+
+
+def _find_referenced_claude_companions(
+    claude_home: Path,
+    candidates: Dict[str, Path],
+    skip_jsonls: Set[Path],
+    skip_companion_roots: Set[Path],
+) -> Set[str]:
+    """Scan all retained .jsonl files (incl. nested subagents) for /projects/<cwd>/<uuid>/ references with fixpoint rescue."""
+    if not candidates:
+        return set()
+    ref_files, incomplete = _collect_claude_ref_jsonls(claude_home)
+    if incomplete:
+        return set(candidates)
+
+    target_pairs: Dict[Tuple[bytes, bytes], str] = {
+        (jsonl_path.parent.name.encode("utf-8"), uid.encode("utf-8")): uid
+        for uid, jsonl_path in candidates.items()
+    }
+    comp_root_by_uid: Dict[str, Path] = {uid: jp.parent / uid for uid, jp in candidates.items()}
+    remaining = dict(target_pairs)
+    referenced: Set[str] = set()
+    active_skip_roots = set(skip_companion_roots)
+    chunk_size = 1024 * 1024
+    # Overlap must exceed longest possible /projects/<255-byte-slug>/<36-byte-uuid>/ match (~303 B).
+    overlap = 1024
+
+    def scan_file(p: Path) -> None:
+        try:
+            with p.open("rb") as fh:
+                tail = b""
+                while remaining:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    buf = tail + chunk
+                    for m in CLAUDE_COMPANION_REF_RE.finditer(buf):
+                        key = (m.group(1), m.group(2))
+                        uid = remaining.pop(key, None)
+                        if uid is not None:
+                            referenced.add(uid)
+                    tail = buf[-overlap:] if len(buf) > overlap else buf
+        except OSError:
+            # Fail closed: if any retained transcript cannot be read, preserve all remaining companion dirs.
+            referenced.update(remaining.values())
+            remaining.clear()
+
+    pending_files = [
+        p for p in ref_files
+        if p not in skip_jsonls and not any(root in p.parents for root in active_skip_roots)
+    ]
+    rescued_scanned: Set[str] = set()
+    while pending_files and remaining:
+        for p in pending_files:
+            if not remaining:
+                break
+            scan_file(p)
+        # If any candidate's companion dir was rescued, also scan its own nested subagent .jsonl files for transitive refs.
+        newly_rescued = [u for u in referenced if u not in rescued_scanned and comp_root_by_uid.get(u) in active_skip_roots]
+        if not newly_rescued or not remaining:
+            break
+        rescued_roots: Set[Path] = set()
+        for u in newly_rescued:
+            rescued_scanned.add(u)
+            r = comp_root_by_uid[u]
+            active_skip_roots.discard(r)
+            rescued_roots.add(r)
+        pending_files = [
+            p for p in ref_files
+            if p not in skip_jsonls and any(root in p.parents for root in rescued_roots)
+        ]
+    return referenced
+
+
+def _claude_display_title(cwd: str, t3_title: str, jsonl_title: str) -> str:
+    base = pick_best_title(t3_title, jsonl_title)
+    proj = ""
+    if cwd:
+        proj = sanitize_display_text(Path(cwd.rstrip("/\\")).name)
+    if proj and base:
+        return f"[{proj}] {base}"
+    if proj:
+        return f"[{proj}]"
+    return base
+
+
+def _scan_claude_disk(
+    claude_home: Path,
+) -> Tuple[
+    Optional[Path],
+    Optional[int],
+    Dict[str, dict],
+    Set[str],
+    Optional[str],
+]:
+    """Scan <claude_home>/projects/*/<uuid>.jsonl; resolves root symlink once and rejects symlinks below it."""
+    try:
+        resolved_root = claude_home.resolve(strict=True)
+        hst = resolved_root.lstat()
+    except FileNotFoundError:
+        return None, None, {}, set(), None
+    except OSError as exc:
+        return None, None, {}, set(), f"{escape_display_path(str(claude_home))}: {sanitize_display_text(str(exc))}"
+    if not stat.S_ISDIR(hst.st_mode):
+        return None, None, {}, set(), f"{escape_display_path(str(claude_home))} is not a directory"
+    root_dev = hst.st_dev
+
+    projects_dir = resolved_root / "projects"
+    try:
+        pst = projects_dir.lstat()
+    except FileNotFoundError:
+        return resolved_root, root_dev, {}, set(), None
+    except OSError as exc:
+        return resolved_root, root_dev, {}, set(), f"{escape_display_path(str(projects_dir))}: {sanitize_display_text(str(exc))}"
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        return resolved_root, root_dev, {}, set(), f"{escape_display_path(str(projects_dir))} is not a real directory"
+    if pst.st_dev != root_dev:
+        return resolved_root, root_dev, {}, set(), f"{escape_display_path(str(projects_dir))} crosses filesystem boundary"
+
+    by_uid: Dict[str, dict] = {}
+    dup_uids: Set[str] = set()
+    try:
+        proj_entries = sorted(projects_dir.iterdir())
+    except OSError as exc:
+        return resolved_root, root_dev, {}, set(), f"{escape_display_path(str(projects_dir))}: {sanitize_display_text(str(exc))}"
+
+    for pdir in proj_entries:
+        try:
+            dst = pdir.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode) or dst.st_dev != root_dev:
+            continue
+        try:
+            files = sorted(pdir.iterdir())
+        except OSError:
+            continue
+        for fp in files:
+            if fp.suffix != ".jsonl":
+                continue
+            uid = fp.stem
+            if not is_uuid(uid):
+                continue
+            try:
+                fst = fp.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                continue
+            if uid in by_uid:
+                dup_uids.add(uid)
+                continue
+            eps, parents, title, cwd, meta_err, has_gap = _read_claude_jsonl_meta(fp)
+            by_uid[uid] = {
+                "uid": uid,
+                "path": fp,
+                "proj_dir": pdir,
+                "size": fst.st_size,
+                "mtime": fst.st_mtime,
+                "mtime_ns": fst.st_mtime_ns,
+                "dev": fst.st_dev,
+                "ino": fst.st_ino,
+                "entrypoints": eps,
+                "parents": parents,
+                "title": title,
+                "cwd": cwd,
+                "meta_err": meta_err or (fst.st_dev != root_dev),
+                "has_gap": has_gap,
+            }
+    return resolved_root, root_dev, by_uid, dup_uids, None
+
+
+def build_claude_plan(
+    t3_home: Path,
+    *,
+    state: Optional[T3State] = None,
+    state_db: Optional[Path] = None,
+    claude_home: Optional[Path] = None,
+    claude_enabled: bool = True,
+    include_superseded: bool = False,
+    min_age_hours: float = 24.0,
+    strict_circuit_breaker: bool = True,
+    tr: Optional[Translator] = None,
+) -> Tuple[Optional[ProfileReport], Dict[str, Set[str]]]:
+    """Build a single Claude Code ProfileReport using structured T3 protection, K=1+root DAG, and 24h guard."""
+    userdata_dir = t3_home / "userdata"
+    if state is None or state_db is None:
+        state_db, state = _open_verified_t3_state(userdata_dir)
+
+    raw_home, multi_warn_path = resolve_claude_home(t3_home, claude_home)
+    info_warnings: List[str] = []
+    if multi_warn_path and tr is not None:
+        info_warnings.append(tr("claude_multi_home_warn", path=escape_display_path(multi_warn_path)))
+
+    resolved_home, root_dev, disk_map, dup_uids, scan_err = _scan_claude_disk(raw_home)
+    if scan_err is not None:
+        if strict_circuit_breaker:
+            raise ContractError(f"Claude storage check failed: {scan_err}")
+        return ProfileReport(
+            CLAUDE_PROFILE_LABEL, raw_home, kind="claude",
+            claude_scan_error=scan_err, claude_info_warnings=info_warnings,
+        ), {}
+    if resolved_home is None or root_dev is None:
+        if info_warnings:
+            return ProfileReport(
+                CLAUDE_PROFILE_LABEL, raw_home, kind="claude", claude_info_warnings=info_warnings,
+            ), {}
+        return None, {}
+
+    owner_mismatch_err = inspect_owner_mismatch(state_db, resolved_home, kind="claude")
+    staging_leftovers, staging_err = scan_staging_leftovers(resolved_home, kind="claude")
+    if not disk_map:
+        if staging_leftovers or staging_err or info_warnings or owner_mismatch_err:
+            return ProfileReport(
+                CLAUDE_PROFILE_LABEL, resolved_home, kind="claude",
+                staging_leftovers=staging_leftovers, owner_mismatch_error=owner_mismatch_err,
+                staging_error=staging_err, claude_info_warnings=info_warnings,
+            ), {}
+        return None, {}
+
+    t3_disk_uids = {uid for uid, info in disk_map.items() if "t3-code" in info["entrypoints"]}
+    head_matches = [uid for uid in state.claude_active_heads if uid in disk_map]
+    if state.has_live_claude_threads and t3_disk_uids and not head_matches:
+        msg = (
+            f"Safety circuit breaker triggered for Claude Code: T3 reports live Claude threads and "
+            f"{len(t3_disk_uids)} t3-code session(s) exist under {escape_display_path(str(resolved_home))}, "
+            f"but 0 matched active heads."
+        )
+        if strict_circuit_breaker:
+            raise ContractError(msg)
+        return ProfileReport(
+            CLAUDE_PROFILE_LABEL, resolved_home, kind="claude",
+            claude_scan_error=msg, claude_info_warnings=info_warnings,
+        ), {}
+
+    live_sessions, probe_err = _detect_live_claude_sessions(resolved_home)
+    if probe_err is not None:
+        warn_msg = tr("claude_probe_warn", err=probe_err) if tr is not None else f"Claude probe failed: {probe_err}"
+        info_warnings.append(warn_msg)
+
+    protected_active: Dict[str, Tuple[str, str]] = {}
+    for uid, (tag, title, _tid) in state.claude_active_heads.items():
+        protected_active[uid] = (tag, title)
+    for uid, val in state.claude_active_subagents.items():
+        protected_active.setdefault(uid, val)
+    for uid, val in state.claude_pending_uuids.items():
+        protected_active.setdefault(uid, val)
+    for uid in dup_uids:
+        protected_active.setdefault(uid, ("@note_active", ""))
+    for uid, info in disk_map.items():
+        if info["meta_err"]:
+            protected_active.setdefault(uid, ("@note_active", ""))
+
+    # Walk fork chains upward from every active head: forkedFrom ONLY expands protection, never deletion.
+    rollback_buffers: Set[str] = set()
+    reachable_by_thread: Dict[str, Set[str]] = {}
+    corrupt_head_threads: Set[str] = set()
+    for head_uid, (_tag, _title, head_tid) in state.claude_active_heads.items():
+        if head_uid not in disk_map:
+            continue
+        hinfo = disk_map[head_uid]
+        if not hinfo["meta_err"] and not hinfo["parents"] and hinfo.get("has_gap"):
+            # Active head had an unread middle gap with no head/tail forkedFrom: stream-check for mid-file forkedFrom.
+            mid_parents, mid_err = _scan_claude_jsonl_fork_parents(hinfo["path"])
+            if mid_err:
+                hinfo["meta_err"] = True
+            elif mid_parents:
+                hinfo["parents"] = mid_parents
+        if hinfo["meta_err"]:
+            # If an active head cannot be parsed safely, protect its entire thread's Claude candidates.
+            corrupt_head_threads.add(head_tid)
+            continue
+        visited: List[str] = [head_uid]
+        seen: Set[str] = {head_uid}
+        cur_uid = head_uid
+        depth = 0
+        while True:
+            info = disk_map.get(cur_uid)
+            if info is None or info["meta_err"] or len(info["parents"]) != 1:
+                break
+            parent_uid = next(iter(info["parents"]))
+            if parent_uid in seen:
+                for cyc_uid in visited[visited.index(parent_uid) :]:
+                    protected_active.setdefault(cyc_uid, ("@note_active", ""))
+                break
+            if parent_uid not in disk_map:
+                break
+            depth += 1
+            seen.add(parent_uid)
+            visited.append(parent_uid)
+            reachable_by_thread.setdefault(head_tid, set()).add(parent_uid)
+            p_info = disk_map[parent_uid]
+            if p_info["meta_err"]:
+                protected_active.setdefault(parent_uid, ("@note_active", ""))
+                break
+            if depth == 1 and len(p_info["parents"]) >= 1:
+                # K=1 rollback buffer: keep depth=1 when it has its own parent; root files (no forkedFrom) are exempt.
+                rollback_buffers.add(parent_uid)
+            cur_uid = parent_uid
+
+    if corrupt_head_threads:
+        for att_uid, entries in state.claude_live_attempts.items():
+            if any(tid in corrupt_head_threads for tid, _ in entries):
+                protected_active.setdefault(att_uid, ("@note_active", ""))
+        # An unparseable active head could also have forked from a deleted thread; protect deleted candidates too.
+        for del_uid in state.claude_deleted_uuids:
+            protected_active.setdefault(del_uid, ("@note_active", ""))
+
+    now = time.time()
+    min_age_secs = max(0.0, min_age_hours) * 3600.0
+
+    # Identify DELETED candidates that will be removed in this plan so we can scan retained transcripts for companion refs.
+    deleted_companion_cands: Dict[str, Path] = {}
+    deleted_paths_preview: Dict[str, List[Path]] = {}
+    deleted_comp_roots: Set[Path] = set()
+    deleted_preview_skip_jsonls: Set[Path] = set()
+    for uid, info in disk_map.items():
+        if uid in protected_active or uid in live_sessions or uid not in state.claude_deleted_uuids:
+            continue
+        if info["entrypoints"] != {"t3-code"}:
+            continue
+        is_buf = uid in rollback_buffers
+        d_ts = state.claude_deleted_timestamps.get(uid)
+        probe_ref_ts = info["mtime"] if d_ts is None else max(info["mtime"], d_ts)
+        probe_block = probe_err is not None and (now - probe_ref_ts) < CLAUDE_GUARD_SECS
+        too_rec = False if min_age_secs <= 0 else (True if d_ts is None else ((now - max(info["mtime"], d_ts)) < min_age_secs))
+        if not is_buf and not probe_block and not too_rec:
+            deleted_preview_skip_jsonls.add(info["path"])
+        comps = _claude_companion_dirs(resolved_home, info["proj_dir"], uid, root_dev)
+        if comps and not is_buf:
+            deleted_companion_cands[uid] = info["path"]
+            deleted_paths_preview[uid] = comps
+            if info["path"] in deleted_preview_skip_jsonls:
+                deleted_comp_roots.add(info["proj_dir"] / uid)
+    referenced_companions = _find_referenced_claude_companions(
+        resolved_home, deleted_companion_cands, deleted_preview_skip_jsonls, deleted_comp_roots
+    )
+
+    sessions: List[SessionRecord] = []
+    active_ids: Set[str] = set()
+    parents_by_uid: Dict[str, Set[str]] = {}
+    for uid, info in disk_map.items():
+        fp = info["path"]
+        ep_pure_t3 = info["entrypoints"] == {"t3-code"}
+        is_live_running = uid in live_sessions
+        parents_by_uid[uid] = set(info["parents"])
+
+        if uid in protected_active:
+            if (
+                uid not in state.claude_active_heads
+                and uid not in state.claude_active_subagents
+                and uid not in state.claude_pending_uuids
+                and uid not in state.claude_live_attempts
+                and uid not in state.claude_deleted_uuids
+            ):
+                continue
+            detail, t3_title = protected_active[uid]
+            title = _claude_display_title(info["cwd"], t3_title, info["title"])
+            active_ids.add(uid)
+            sessions.append(SessionRecord(
+                CLAUDE_PROFILE_LABEL, resolved_home, uid, "ACTIVE", detail, title,
+                [fp], info["size"], info["mtime"], locked=is_live_running, kind="claude",
+            ))
+            continue
+
+        if uid in state.claude_deleted_uuids and ep_pure_t3:
+            detail, t3_title = state.claude_deleted_uuids[uid]
+            d_ts = state.claude_deleted_timestamps.get(uid)
+            is_buf = uid in rollback_buffers
+            paths = [fp]
+            if uid not in referenced_companions and not is_buf and not is_live_running:
+                paths.extend(deleted_paths_preview.get(uid, ()))
+            size_bytes, latest_mtime = measure_paths(paths)
+            # Enforce 24h guard floor when live-session probe failed (using max(mtime, deleted_at)) or on rollback buffers.
+            probe_ref_ts = latest_mtime if d_ts is None else max(latest_mtime, d_ts)
+            probe_24h_block = probe_err is not None and (now - probe_ref_ts) < CLAUDE_GUARD_SECS
+            buf_24h_block = is_buf and (now - latest_mtime) < CLAUDE_GUARD_SECS
+            cooldown_block = probe_24h_block or buf_24h_block
+            too_recent = False if min_age_secs <= 0 else (True if d_ts is None else ((now - max(latest_mtime, d_ts)) < min_age_secs))
+            eligible = claude_enabled and not is_buf
+            skip_reason = (
+                "@note_claude_live" if (eligible and is_live_running)
+                else ("@note_claude_24h" if (eligible and cooldown_block)
+                else ("@note_cooldown" if (eligible and too_recent) else None))
+            )
+            selected = eligible and skip_reason is None
+            title = _claude_display_title(info["cwd"], t3_title, info["title"])
+            sessions.append(SessionRecord(
+                CLAUDE_PROFILE_LABEL, resolved_home, uid, "DELETED",
+                "@note_claude_buf" if is_buf else detail, title,
+                sorted(paths), size_bytes, latest_mtime, locked=is_live_running,
+                too_recent=too_recent or cooldown_block, selected=selected, skip_reason=skip_reason,
+                kind="claude", rollback_buffer=is_buf, claude_cooldown_blocked=cooldown_block,
+            ))
+            continue
+
+        attempt_threads = state.claude_live_attempts.get(uid)
+        if attempt_threads and ep_pure_t3:
+            matched_title = None
+            for att_tid, att_title in attempt_threads:
+                if uid in reachable_by_thread.get(att_tid, ()):
+                    matched_title = att_title
+                    break
+            if matched_title is None:
+                continue
+            is_buf = uid in rollback_buffers
+            # Fixed 24h floor on Claude superseded forks (cannot be bypassed by --min-age 0 or ignore_cooldown).
+            cooldown_24h = (now - info["mtime"]) < CLAUDE_GUARD_SECS
+            too_recent = (now - info["mtime"]) < min_age_secs if min_age_secs > 0 else False
+            eligible = claude_enabled and include_superseded and not is_buf
+            skip_reason = (
+                "@note_claude_live" if (eligible and is_live_running)
+                else ("@note_claude_24h" if (eligible and cooldown_24h)
+                else ("@note_cooldown" if (eligible and too_recent) else None))
+            )
+            selected = eligible and skip_reason is None
+            title = _claude_display_title(info["cwd"], matched_title, info["title"])
+            # SUPERSEDED ancestors only move .jsonl; companion dirs stay because active heads cite ancestor tool-results.
+            sessions.append(SessionRecord(
+                CLAUDE_PROFILE_LABEL, resolved_home, uid, "SUPERSEDED",
+                "@note_claude_buf" if is_buf else "@note_super", title,
+                [fp], info["size"], info["mtime"], locked=is_live_running,
+                too_recent=too_recent or cooldown_24h, selected=selected, skip_reason=skip_reason,
+                kind="claude", rollback_buffer=is_buf, claude_cooldown_blocked=cooldown_24h,
+            ))
+
+    if not sessions and not staging_leftovers and not staging_err and not info_warnings and not owner_mismatch_err:
+        return None, parents_by_uid
+
+    order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
+    sessions.sort(key=lambda s: (order[s.category], 1 if s.rollback_buffer else 0, -s.size_bytes))
+    rep = ProfileReport(
+        CLAUDE_PROFILE_LABEL, resolved_home, sessions,
+        staging_leftovers=staging_leftovers, owner_mismatch_error=owner_mismatch_err,
+        active_ids=active_ids, disk_ids={s.uuid for s in sessions},
+        staging_error=staging_err, kind="claude", claude_info_warnings=info_warnings,
+    )
+    return rep, parents_by_uid
+
+
+def reverify_claude_before_execute(
+    t3_home: Path,
+    tr: Translator,
+    chosen: List[SessionRecord],
+    *,
+    claude_home: Optional[Path] = None,
+    min_age_hours: float = 24.0,
+) -> Tuple[List[SessionRecord], List[Tuple[SessionRecord, str]], Dict[Path, Tuple[int, int, int, int]]]:
+    """Re-verify Claude candidates right before moving to Trash; scans companion refs before final purity+stat lock."""
+    if not chosen:
+        return [], [], {}
+    fresh_rep, parents_by_uid = build_claude_plan(
+        t3_home, claude_home=claude_home, claude_enabled=True,
+        include_superseded=True, min_age_hours=min_age_hours, strict_circuit_breaker=True, tr=tr,
+    )
+    if fresh_rep is None:
+        return [], [(s, tr("rev_removed")) for s in chosen], {}
+    if fresh_rep.owner_mismatch_error:
+        raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(fresh_rep.owner_mismatch_error)))
+
+    root_resolved = fresh_rep.acp_dir.resolve()
+    root_dev = root_resolved.lstat().st_dev
+    fresh_by_uid = {s.uuid: s for s in fresh_rep.sessions}
+    preliminary: List[Tuple[SessionRecord, SessionRecord, Path]] = []
+    blocked: List[Tuple[SessionRecord, str]] = []
+
+    for s in chosen:
+        cur = fresh_by_uid.get(s.uuid)
+        if cur is None:
+            blocked.append((s, tr("rev_removed")))
+            continue
+        if cur.category == "ACTIVE":
+            blocked.append((s, tr("rev_active")))
+            continue
+        if cur.locked:
+            blocked.append((s, tr("rev_claude_live")))
+            continue
+        if cur.category != s.category:
+            blocked.append((s, tr("rev_cat_changed", old=s.category, new=cur.category)))
+            continue
+        if cur.rollback_buffer and not s.rollback_buffer:
+            blocked.append((s, tr("rev_claude_buf")))
+            continue
+        if cur.claude_cooldown_blocked:
+            blocked.append((s, tr("rev_claude_24h")))
+            continue
+        if not s.too_recent and cur.too_recent:
+            blocked.append((s, tr("rev_cooldown")))
+            continue
+
+        jsonl_path = next((p for p in cur.paths if p.suffix == ".jsonl"), None)
+        old_jsonl = next((p for p in s.paths if p.suffix == ".jsonl"), None)
+        if jsonl_path is None or old_jsonl is None or jsonl_path != old_jsonl:
+            blocked.append((s, tr("rev_modified")))
+            continue
+        preliminary.append((s, cur, jsonl_path))
+
+    # Step 1: run full-file purity + parent consistency check FIRST and snapshot exact (dev, ino, size, mtime_ns).
+    verified: List[Tuple[SessionRecord, SessionRecord, Path]] = []
+    expected_stats: Dict[Path, Tuple[int, int, int, int]] = {}
+    for s, cur, jsonl_path in preliminary:
+        try:
+            fst_pre = jsonl_path.lstat()
+        except OSError:
+            blocked.append((s, tr("rev_removed")))
+            continue
+        if stat.S_ISLNK(fst_pre.st_mode) or not stat.S_ISREG(fst_pre.st_mode):
+            blocked.append((s, tr("rev_modified")))
+            continue
+        if fst_pre.st_dev != root_dev:
+            blocked.append((s, tr("rev_claude_dev")))
+            continue
+        if fst_pre.st_mtime > s.latest_mtime:
+            blocked.append((s, tr("rev_modified")))
+            continue
+
+        pure_t3, full_parents = _verify_claude_jsonl_pure_t3(jsonl_path)
+        if not pure_t3:
+            blocked.append((s, tr("rev_claude_entrypoint")))
+            continue
+        if full_parents != parents_by_uid.get(s.uuid, set()):
+            blocked.append((s, tr("rev_modified")))
+            continue
+
+        try:
+            fst_post = jsonl_path.lstat()
+        except OSError:
+            blocked.append((s, tr("rev_removed")))
+            continue
+        if (fst_post.st_dev, fst_post.st_ino, fst_post.st_size, fst_post.st_mtime_ns) != (
+            fst_pre.st_dev, fst_pre.st_ino, fst_pre.st_size, fst_pre.st_mtime_ns
+        ):
+            blocked.append((s, tr("rev_modified")))
+            continue
+
+        expected_stats[jsonl_path.resolve()] = (fst_post.st_dev, fst_post.st_ino, fst_post.st_size, fst_post.st_mtime_ns)
+        verified.append((s, cur, jsonl_path))
+
+    # Step 2: scan companion dir references excluding ONLY verified-to-remove JSONLs (rejected sessions stay scanned).
+    verified_jsonls = {jp for _s, _cur, jp in verified}
+    del_comp_cands: Dict[str, Path] = {}
+    del_comp_roots: Set[Path] = set()
+    for s, cur, jp in verified:
+        if cur.category == "DELETED" and any(p.suffix != ".jsonl" for p in cur.paths):
+            del_comp_cands[s.uuid] = jp
+            del_comp_roots.add(jp.parent / s.uuid)
+    ref_uids = _find_referenced_claude_companions(root_resolved, del_comp_cands, verified_jsonls, del_comp_roots)
+
+    approved: List[SessionRecord] = []
+    for s, cur, _jsonl_path in verified:
+        paths = [p for p in cur.paths if p.suffix == ".jsonl"] if s.uuid in ref_uids else list(cur.paths)
+        size_bytes, latest_mtime = measure_paths(paths)
+        s.acp_dir = fresh_rep.acp_dir
+        s.paths = paths
+        s.size_bytes = size_bytes
+        s.latest_mtime = latest_mtime
+        approved.append(s)
+
+    return approved, blocked, expected_stats
+
+
 # ------------------------- Shared Table Helpers -------------------------
 
 
@@ -4276,13 +5415,17 @@ def session_badge(s: SessionRecord, tr: Translator) -> Tuple[str, str]:
 
 def session_note(s: SessionRecord, tr: Translator) -> str:
     if s.locked:
-        return tr("note_locked")
+        return tr("note_claude_live" if s.kind == "claude" else "note_locked")
     if s.skip_reason:
         return resolve_note(s.skip_reason, tr)
     if s.unknown_blocked:
         return tr("note_idx_read_err")
+    if s.claude_cooldown_blocked:
+        return tr("note_claude_24h")
     if s.agy_blocked:
         return tr("note_agy")
+    if s.rollback_buffer:
+        return tr("note_claude_buf")
     if s.too_recent and s.category != "ACTIVE":
         return tr("note_cooldown")
     return resolve_note(s.detail, tr)
@@ -4379,11 +5522,19 @@ def print_report(
         total_bytes = sum(s.size_bytes for s in all_s)
         to_clean = [s for s in all_s if s.selected]
         skipped = [s for s in all_s if s.skip_reason is not None]
-        report_only = [s for s in all_s if s.category in ("SUPERSEDED", "UNKNOWN") and not s.selected and s.skip_reason is None]
+        report_only = [s for s in all_s if s.category in ("DELETED", "SUPERSEDED", "UNKNOWN") and not s.selected and s.skip_reason is None]
         active = [s for s in all_s if s.category == "ACTIVE"]
         sel_bytes = sum(s.size_bytes for s in to_clean)
 
-        print(f"\n  {st.hi('Profile')} {st.accent(sanitize_display_text(rep.profile_name)[:12])}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
+        if rep.kind == "claude":
+            hdr = f"{st.hi(CLAUDE_PROFILE_LABEL)}"
+        else:
+            hdr = f"{st.hi('Profile')} {st.accent(sanitize_display_text(rep.profile_name)[:12])}"
+        print(f"\n  {hdr}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
+        if rep.claude_scan_error:
+            print(f"  {st.yellow('⚠ ' + tr('claude_scan_warn', err=sanitize_message_text(rep.claude_scan_error)))}")
+        for warn in rep.claude_info_warnings:
+            print(f"  {st.yellow('⚠ ' + sanitize_message_text(warn))}")
         if rep.owner_mismatch_error:
             print(f"  {st.yellow('⚠ ' + tr('owner_mismatch_warn', err=sanitize_display_text(rep.owner_mismatch_error)))}")
         if rep.lsof_error:
@@ -4416,6 +5567,32 @@ def print_report(
 
         free_txt = st.green(f"({tr('cli_free_est', sz=format_bytes(sel_bytes))})") if sel_bytes > 0 else st.dim(f"({tr('cli_no_free')})")
         print(f"\n  {st.subtle(tr('cli_space') + tr('colon'))}{format_bytes(total_bytes)}  →  {st.hi(format_bytes(total_bytes - sel_bytes))}  {free_txt}")
+        if rep.kind == "claude":
+            if not getattr(args, "claude", False):
+                cleanable_c = [
+                    s for s in all_s
+                    if s.category in ("DELETED", "SUPERSEDED")
+                    and not s.locked and not s.too_recent and not s.rollback_buffer and not s.claude_cooldown_blocked
+                ]
+                if cleanable_c:
+                    flag_parts = ["--claude"]
+                    if any(s.category == "SUPERSEDED" for s in cleanable_c) and not getattr(args, "include_superseded", False):
+                        flag_parts.append("--include-superseded")
+                    if getattr(args, "min_age", 24.0) != 24.0:
+                        flag_parts.append(f"--min-age {args.min_age:g}")
+                    print(
+                        f"  {st.subtle(tr('cli_claude_hint', n=len(cleanable_c), sz=format_bytes(sum(s.size_bytes for s in cleanable_c)), flags=' '.join(flag_parts)))}"
+                    )
+            elif not getattr(args, "include_superseded", False):
+                cleanable_sup = [
+                    s for s in all_s
+                    if s.category == "SUPERSEDED"
+                    and not s.locked and not s.too_recent and not s.rollback_buffer and not s.claude_cooldown_blocked
+                ]
+                if cleanable_sup:
+                    print(
+                        f"  {st.subtle(tr('cli_claude_hint', n=len(cleanable_sup), sz=format_bytes(sum(s.size_bytes for s in cleanable_sup)), flags='--include-superseded'))}"
+                    )
         if rep.summaries_db_exists:
             if rep.summaries_read_error:
                 print(f"  {st.yellow('⚠ ' + tr('cli_idx_read_err', err=sanitize_display_text(rep.summaries_read_error)))}")
@@ -4625,7 +5802,10 @@ def tui_per_session_selector(
     reports: List[ProfileReport], snap: MenuSnapshot, args: argparse.Namespace, st: Style, tr: Translator,
     state: dict,
 ) -> Optional[Tuple[List[SessionRecord], bool]]:
-    all_sessions = [s for rep in reports for s in rep.sessions]
+    all_sessions = [
+        s for rep in reports for s in rep.sessions
+        if not (rep.kind == "claude" and snap.claude_owner_mismatch_error)
+    ]
     initial_checked: Set[Tuple[Path, str]] = {(s.acp_dir, s.uuid) for s in all_sessions if s.selected}
     can_prune_any = any(
         r.acp_dir in snap.ready_acps and r.summaries_db_exists and not r.staging_blocked and not r.summaries_read_error
@@ -4766,7 +5946,10 @@ def tui_per_session_selector(
             key_id = (rows[cursor].acp_dir, rows[cursor].uuid)
             checked.symmetric_difference_update({key_id})
         elif k == "a":
-            checked.update((s.acp_dir, s.uuid) for s in all_sessions if s.category == "DELETED" and s.selectable_in_tui)
+            checked.update(
+                (s.acp_dir, s.uuid) for s in all_sessions
+                if s.category == "DELETED" and s.selectable_in_tui and not s.rollback_buffer
+            )
         elif k == "n":
             checked.clear()
         elif k == "s":
@@ -4887,6 +6070,12 @@ def tui_confirm_cleanup(
             head.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
             if recent_cnt > 0:
                 head.append(box_row(st, st.yellow("⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)), inner_w))
+            if any(s.kind == "claude" and s.category == "DELETED" for s in chosen):
+                for wl in wrap_display_lines("⚠ " + tr("confirm_claude_del"), body_w):
+                    head.append(box_row(st, st.yellow(wl), inner_w))
+            if any(s.kind == "claude" and (s.category == "SUPERSEDED" or s.rollback_buffer) for s in chosen):
+                for wl in wrap_display_lines("⚠ " + tr("confirm_claude_super"), body_w):
+                    head.append(box_row(st, st.yellow(wl), inner_w))
             head.append(blank)
         elif index_only and orphan_summary_count > 0:
             for wl in wrap_display_lines(tr("v_confirm_body_idx", n=str(orphan_summary_count)), body_w):
@@ -5079,18 +6268,33 @@ class MenuSnapshot:
     ready_acps: Set[Path] = field(default_factory=set)
     busy_acps: Set[Path] = field(default_factory=set)
     unverified_acps: Set[Path] = field(default_factory=set)
+    claude_scan_errors: List[str] = field(default_factory=list)
+    claude_warnings: List[str] = field(default_factory=list)
+    claude_owner_mismatch_error: Optional[str] = None
 
     @property
     def profiles_busy(self) -> bool:
         return not self.ready_acps and (self.profiles_in_use or bool(self.profiles_unverified_reason))
 
+    def _claude_blocked(self, s: SessionRecord) -> bool:
+        return s.kind == "claude" and bool(self.claude_owner_mismatch_error)
+
     @property
     def std_targets(self) -> List[SessionRecord]:
-        return self.del_old
+        return [s for s in self.del_old if not s.rollback_buffer and not self._claude_blocked(s)]
 
     @property
     def deep_targets(self) -> List[SessionRecord]:
-        return self.del_old + self.del_recent + [s for s in self.superseded if not s.agy_blocked]
+        return (
+            [
+                s for s in (self.del_old + self.del_recent)
+                if not s.rollback_buffer and not s.claude_cooldown_blocked and not self._claude_blocked(s)
+            ]
+            + [
+                s for s in self.superseded
+                if not s.agy_blocked and not s.claude_cooldown_blocked and not s.rollback_buffer and not self._claude_blocked(s)
+            ]
+        )
 
 
 def _index_usage(
@@ -5111,8 +6315,9 @@ def _index_usage(
 
 def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     all_s = [s for rep in reports for s in rep.sessions]
+    agy_reports = [rep for rep in reports if rep.kind != "claude"]
     unchecked_pdirs = [
-        rep.acp_dir.parent for rep in reports
+        rep.acp_dir.parent for rep in agy_reports
         if not (rep.summaries_open or rep.proc_checked)
     ]
     batched_procs = inspect_profiles_in_use_by_process(unchecked_pdirs) if unchecked_pdirs else {}
@@ -5125,7 +6330,17 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
     prunable_orphan_cnt = 0
     busy_orphan_cnt = 0
     unverified_orphan_cnt = 0
+    claude_scan_errors: List[str] = []
+    claude_warnings: List[str] = []
+    claude_owner_mismatch_error: Optional[str] = None
     for rep in reports:
+        if rep.kind == "claude":
+            if rep.owner_mismatch_error and claude_owner_mismatch_error is None:
+                claude_owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
+            if rep.claude_scan_error:
+                claude_scan_errors.append(sanitize_message_text(rep.claude_scan_error))
+            claude_warnings.extend(sanitize_message_text(w) for w in rep.claude_info_warnings)
+            continue
         if owner_mismatch_error is None and rep.owner_mismatch_error:
             owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
         busy, raw_reason = _index_usage(rep, proc_override=batched_procs.get(rep.acp_dir.parent))
@@ -5153,20 +6368,23 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
         del_locked=[s for s in all_s if s.category != "ACTIVE" and s.locked],
         superseded=[s for s in all_s if s.category == "SUPERSEDED" and not s.locked],
         unknown=[s for s in all_s if s.category == "UNKNOWN" and not s.locked],
-        orphan_summary_cnt=sum(len(r.orphan_summary_ids) for r in reports),
+        orphan_summary_cnt=sum(len(r.orphan_summary_ids) for r in agy_reports),
         prunable_orphan_cnt=prunable_orphan_cnt,
-        any_summaries_db=any(r.summaries_db_exists for r in reports),
+        any_summaries_db=any(r.summaries_db_exists for r in agy_reports),
         staging_leftovers=[p for r in reports for p in r.staging_leftovers],
         profiles_in_use=in_use,
         profiles_unverified_reason=unverified_reason,
         owner_mismatch_error=owner_mismatch_error,
         staging_errors=[sanitize_message_text(r.staging_error) for r in reports if r.staging_error],
-        summaries_read_errors=[sanitize_display_text(r.summaries_read_error) for r in reports if r.summaries_read_error],
+        summaries_read_errors=[sanitize_display_text(r.summaries_read_error) for r in agy_reports if r.summaries_read_error],
         busy_orphan_cnt=busy_orphan_cnt,
         unverified_orphan_cnt=unverified_orphan_cnt,
         ready_acps=ready_acps,
         busy_acps=busy_acps,
         unverified_acps=unverified_acps,
+        claude_scan_errors=claude_scan_errors,
+        claude_warnings=claude_warnings,
+        claude_owner_mismatch_error=claude_owner_mismatch_error,
     )
 
 
@@ -5257,11 +6475,15 @@ def _render_home_card(
     warn_texts: List[str] = []
     if snap.owner_mismatch_error:
         warn_texts.append(tr("owner_mismatch_warn", err=snap.owner_mismatch_error))
+    if snap.claude_owner_mismatch_error:
+        warn_texts.append(tr("claude_scan_warn", err=tr("owner_mismatch_warn", err=snap.claude_owner_mismatch_error)))
     if snap.del_locked:
         warn_texts.append(tr("locked_warn", n=len(snap.del_locked)))
     warn_texts.extend(tr("staging_warn_err", err=e) for e in snap.staging_errors)
     warn_texts.extend(format_staging_warnings(snap.staging_leftovers, tr))
     warn_texts.extend(tr("cli_idx_read_err", err=e) for e in snap.summaries_read_errors)
+    warn_texts.extend(tr("claude_scan_warn", err=e) for e in snap.claude_scan_errors)
+    warn_texts.extend(snap.claude_warnings)
     groups = [wrap_display_lines("⚠ " + t, body_w) for t in warn_texts]
     warn_lines = [wl for g in groups for wl in g]
     if room is not None:
@@ -5394,6 +6616,11 @@ def run_interactive_menu(
             auto_stat = _auto_when(auto_cfg, tr) if auto_cfg else tr("auto_bad")
         # Remote runs never write settings on the host.
         auto_items = [] if is_remote_ssh_session() else [("auto", tr("act_auto"), tr("act_auto_desc"), ("", auto_stat), True)]
+        idx_items = (
+            [("summaries", tr("act_idx"), tr("act_idx_desc"), idx_stat, can_act and n_ready > 0)]
+            if snap.any_summaries_db or any(r.kind != "claude" for r in reports)
+            else []
+        )
         return [
             (
                 "std", tr("act_std"),
@@ -5407,7 +6634,7 @@ def run_interactive_menu(
                 _items_stat(snap.deep_targets, tr) if snap.deep_targets else none,
                 can_act and bool(snap.deep_targets),
             ),
-            ("summaries", tr("act_idx"), tr("act_idx_desc"), idx_stat, can_act and n_ready > 0),
+            *idx_items,
             ("custom", tr("act_custom"), tr("act_custom_desc"), ("", ""), can_act),
             ("details", tr("act_details"), tr("act_details_desc"), (tr("items_cnt", n=len(snap.all_sessions)), ""), True),
             *auto_items,
@@ -5449,10 +6676,23 @@ def run_interactive_menu(
 
     def reload_plan() -> None:
         nonlocal reports, snap
-        _, reports = build_plan(
+        state, agy_reports = build_plan(
             t3_home, include_superseded=args.include_superseded,
             include_unknown=args.include_unknown, min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
         )
+        claude_rep: Optional[ProfileReport] = None
+        try:
+            claude_rep, _ = build_claude_plan(
+                t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
+                claude_home=getattr(args, "claude_home", None), claude_enabled=True,
+                include_superseded=args.include_superseded, min_age_hours=args.min_age,
+                strict_circuit_breaker=False, tr=tr,
+            )
+        except Exception as exc:
+            c_root, _ = resolve_claude_home(t3_home, getattr(args, "claude_home", None))
+            claude_rep = ProfileReport(CLAUDE_PROFILE_LABEL, c_root, kind="claude", claude_scan_error=str(exc))
+            add_diag(format_diag(exc))
+        reports = agy_reports + ([claude_rep] if claude_rep is not None else [])
         snap = build_menu_snapshot(reports)
         note_report_diags(reports)
 
@@ -5462,7 +6702,8 @@ def run_interactive_menu(
         nonlocal cursor, status_notice, executed_any, last_rc
         outcome = _run_cleanup(
             t3_home, chosen, prune_summaries=do_prune, prune_only_cleaned=only_cleaned,
-            skip_lsof=args.skip_lsof, min_age_hours=args.min_age, st=st, tr=tr,
+            skip_lsof=args.skip_lsof, min_age_hours=args.min_age,
+            claude_home=getattr(args, "claude_home", None), st=st, tr=tr,
             on_progress=paint_stage,
         )
         executed_any = True
@@ -5588,7 +6829,7 @@ def run_interactive_menu(
                 tui_view_all_sessions(reports, st, tr)
                 continue
             if action_key == "auto":
-                status_notice = tui_auto_clean(t3_home, st, tr, on_diag=add_diag)
+                status_notice = tui_auto_clean(t3_home, st, tr, claude_home=getattr(args, "claude_home", None), on_diag=add_diag)
                 auto_job = read_auto_job()
                 continue
             if snap.owner_mismatch_error and action_key in ("std", "deep", "summaries", "custom"):
@@ -5740,6 +6981,10 @@ def confirm_execution(
     if chosen:
         total_bytes = sum(s.size_bytes for s in chosen)
         print("  " + tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))))
+        if any(s.kind == "claude" and s.category == "DELETED" for s in chosen):
+            print(f"  {st.yellow('⚠ ' + tr('confirm_claude_del'))}")
+        if any(s.kind == "claude" and s.category == "SUPERSEDED" for s in chosen):
+            print(f"  {st.yellow('⚠ ' + tr('confirm_claude_super'))}")
         for s in chosen:
             print(f"    • {st.dim(s.uuid[:8])}  {pad_left(format_bytes(s.size_bytes), 9)}  {truncate_width(session_title(s, tr), 42)}  {st.dim('[' + s.category + ']')}")
     if prune_summaries and orphan_summary_count > 0:
@@ -5854,6 +7099,7 @@ def _run_cleanup_locked(
     t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
     min_age_hours: float = 24.0, prune_only_cleaned: bool = False, prune_min_rows: int = 0,
+    claude_home: Optional[Path] = None,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> CleanupOutcome:
     out = CleanupOutcome()
@@ -5894,37 +7140,106 @@ def _run_cleanup_locked(
         if d:
             out.error_diag = d
 
+    agy_chosen = [s for s in chosen if s.kind != "claude"]
+    claude_chosen = [s for s in chosen if s.kind == "claude"]
+
     probe_diags: List[str] = []
-    try:
-        if chosen:
-            notify("stage_trash")
-        approved, blocked = reverify_before_execute(
-            t3_home, tr, chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours, diag_out=probe_diags
-        )
-    except KeyboardInterrupt:
-        add_err(tr("err_interrupted"), code=130)
-        return out
-    except ContractError as exc:
-        add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-        return out
-    except Exception as exc:
-        add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
-        return out
+    approved: List[SessionRecord] = []
+    blocked: List[Tuple[SessionRecord, str]] = []
+    if agy_chosen or not claude_chosen:
+        try:
+            if agy_chosen:
+                notify("stage_trash")
+            approved, blocked = reverify_before_execute(
+                t3_home, tr, agy_chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours, diag_out=probe_diags
+            )
+        except KeyboardInterrupt:
+            add_err(tr("err_interrupted"), code=130)
+            return out
+        except ContractError as exc:
+            add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+            return out
+        except Exception as exc:
+            add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
+            return out
     if probe_diags:
         out.probe_diag = record_diag(line=probe_diags[0])
 
     for s, reason in blocked:
         add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
 
-    any_file_error = False
+    any_agy_file_error = False
+    any_claude_file_error = False
     interrupted = False
     cleaned_uuids_by_acp: Dict[Path, Set[str]] = {}
+    ts = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+
+    def _trash_one_group(
+        root_dir: Path,
+        group_sessions: List[SessionRecord],
+        *,
+        multi_profile: bool,
+        kind: str,
+        prof_tag: str,
+        expected_stats: Optional[Dict[Path, Tuple[int, int, int, int]]] = None,
+    ) -> bool:
+        nonlocal interrupted
+        try:
+            bname = trash_profile_bundle(
+                root_dir, group_sessions, tr, ts=ts, multi_profile=multi_profile,
+                kind=kind, state_db=t3_home / "userdata" / "statev2.sqlite",
+                expected_stats=expected_stats,
+            )
+            clean_bname = escape_display_path(bname)
+            out.cleaned_count += len(group_sessions)
+            out.cleaned_bytes += sum(s.size_bytes for s in group_sessions)
+            if kind != "claude":
+                cleaned_uuids_by_acp.setdefault(root_dir, set()).update(s.uuid for s in group_sessions)
+            add_ok(tr("trashed_bundle", name=clean_bname), tr("trashed_bundle", name=st.hi(clean_bname)))
+            return False
+        except UncertainTrashError as exc:
+            code = 130 if exc.interrupted else 1
+            if exc.bundle_name:
+                msg = tr("trash_uncertain", p=prof_tag, name=escape_display_path(exc.bundle_name), err=exc.reason)
+            else:
+                msg = tr("trash_uncertain_unknown", p=prof_tag, err=exc.reason)
+            add_err(msg, code=code)
+            if exc.bundle_dir is not None:
+                safe_bdir = escape_display_path(str(exc.bundle_dir))
+                out.stderr_lines.append(f"    {st.subtle(safe_bdir)}")
+                out.display_items.append(("info", safe_bdir))
+            if exc.interrupted:
+                interrupted = True
+            return True
+        except PartialRollbackError as exc:
+            code = 130 if exc.interrupted else 1
+            unrolled = ", ".join(escape_display_path(p.name) for p in exc.failed_paths)
+            add_err(
+                tr("trash_partial_rollback", p=prof_tag, path=escape_display_path(str(exc.bundle_dir)), files=unrolled),
+                code=code,
+            )
+            if exc.interrupted:
+                interrupted = True
+            return True
+        except InterruptedRollback:
+            add_err(tr("trash_profile_interrupted", p=prof_tag), code=130)
+            interrupted = True
+            return True
+        except KeyboardInterrupt:
+            add_err(tr("trash_profile_interrupted_unknown", p=prof_tag), code=130)
+            interrupted = True
+            return True
+        except ContractError as exc:
+            add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+            return True
+        except Exception as exc:
+            add_err(tr("trash_profile_failed", p=prof_tag, err=str(exc)))
+            return True
 
     if approved:
         by_profile: Dict[Path, List[SessionRecord]] = {}
         for s in approved:
             by_profile.setdefault(s.acp_dir, []).append(s)
-        ts = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
         multi_profile = len(by_profile) > 1
         for prof_idx, (acp_dir, prof_sessions) in enumerate(by_profile.items()):
             prof_tag = sanitize_display_text(acp_dir.parent.name)[:12]
@@ -5938,74 +7253,29 @@ def _run_cleanup_locked(
                         out.probe_diag = record_diag(line=probe_diags[0])
                 except KeyboardInterrupt:
                     add_err(tr("err_interrupted"), code=130)
-                    any_file_error = True
+                    any_agy_file_error = True
                     interrupted = True
                     break
                 except ContractError as exc:
                     add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-                    any_file_error = True
+                    any_agy_file_error = True
                     break
                 except Exception as exc:
                     add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
-                    any_file_error = True
+                    any_agy_file_error = True
                     break
                 for s, reason in prof_blocked:
                     add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
                 if not prof_sessions:
                     continue
-            try:
-                bname = trash_profile_bundle(acp_dir, prof_sessions, tr, ts=ts, multi_profile=multi_profile)
-                clean_bname = escape_display_path(bname)
-                out.cleaned_count += len(prof_sessions)
-                out.cleaned_bytes += sum(s.size_bytes for s in prof_sessions)
-                cleaned_uuids_by_acp.setdefault(acp_dir, set()).update(s.uuid for s in prof_sessions)
-                add_ok(tr("trashed_bundle", name=clean_bname), tr("trashed_bundle", name=st.hi(clean_bname)))
-            except UncertainTrashError as exc:
-                code = 130 if exc.interrupted else 1
-                if exc.bundle_name:
-                    msg = tr("trash_uncertain", p=prof_tag, name=escape_display_path(exc.bundle_name), err=exc.reason)
-                else:
-                    msg = tr("trash_uncertain_unknown", p=prof_tag, err=exc.reason)
-                add_err(msg, code=code)
-                if exc.bundle_dir is not None:
-                    safe_bdir = escape_display_path(str(exc.bundle_dir))
-                    out.stderr_lines.append(f"    {st.subtle(safe_bdir)}")
-                    out.display_items.append(("info", safe_bdir))
-                any_file_error = True
-                if exc.interrupted:
-                    interrupted = True
+            if _trash_one_group(acp_dir, prof_sessions, multi_profile=multi_profile, kind="antigravity", prof_tag=prof_tag):
+                any_agy_file_error = True
+                if interrupted or out.exit_code == 2:
                     break
-            except PartialRollbackError as exc:
-                code = 130 if exc.interrupted else 1
-                unrolled = ", ".join(escape_display_path(p.name) for p in exc.failed_paths)
-                add_err(
-                    tr("trash_partial_rollback", p=prof_tag, path=escape_display_path(str(exc.bundle_dir)), files=unrolled),
-                    code=code,
-                )
-                any_file_error = True
-                if exc.interrupted:
-                    interrupted = True
-                    break
-            except InterruptedRollback:
-                add_err(tr("trash_profile_interrupted", p=prof_tag), code=130)
-                any_file_error = True
-                interrupted = True
-                break
-            except KeyboardInterrupt:
-                add_err(tr("trash_profile_interrupted_unknown", p=prof_tag), code=130)
-                any_file_error = True
-                interrupted = True
-                break
-            except ContractError as exc:
-                add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-                any_file_error = True
-                break
-            except Exception as exc:
-                add_err(tr("trash_profile_failed", p=prof_tag, err=str(exc)))
-                any_file_error = True
 
+    # Finish Antigravity index pruning BEFORE Claude cleanup so Claude errors never block Antigravity indexes.
     if not interrupted and prune_summaries and (not prune_only_cleaned or any(cleaned_uuids_by_acp.values())):
-        if any_file_error:
+        if any_agy_file_error:
             add_warn(tr("skip_idx_after_err"))
         else:
             try:
@@ -6069,6 +7339,33 @@ def _run_cleanup_locked(
             except Exception as exc:
                 add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
 
+    if not interrupted and out.exit_code != 2 and claude_chosen:
+        try:
+            notify("stage_trash")
+            claude_approved, claude_blocked, expected_stats = reverify_claude_before_execute(
+                t3_home, tr, claude_chosen, claude_home=claude_home, min_age_hours=min_age_hours
+            )
+            for s, reason in claude_blocked:
+                add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
+            if claude_approved:
+                c_root = claude_approved[0].acp_dir
+                if _trash_one_group(
+                    c_root, claude_approved, multi_profile=False, kind="claude", prof_tag="claude",
+                    expected_stats=expected_stats,
+                ):
+                    any_claude_file_error = True
+        except KeyboardInterrupt:
+            add_err(tr("err_interrupted"), code=130)
+            any_claude_file_error = True
+            interrupted = True
+        except ContractError as exc:
+            add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+            any_claude_file_error = True
+        except Exception as exc:
+            add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
+            any_claude_file_error = True
+
+    any_file_error = any_agy_file_error or any_claude_file_error
     out.failed_stage = "trash" if any_file_error else "index" if out.has_errors else ""
     if (chosen or not prune_summaries) and not interrupted:
         out.stdout_lines.append("\n" + tr("done_trash", n=st.hi(str(out.cleaned_count)), sz=st.green(format_bytes(out.cleaned_bytes))))
@@ -6079,11 +7376,11 @@ def _run_cleanup_locked(
 def execute_cleanup(
     t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
-    min_age_hours: float = 24.0,
+    min_age_hours: float = 24.0, claude_home: Optional[Path] = None,
 ) -> int:
     outcome = _run_cleanup(
         t3_home, chosen, prune_summaries=prune_summaries,
-        skip_lsof=skip_lsof, st=st, tr=tr, min_age_hours=min_age_hours,
+        skip_lsof=skip_lsof, st=st, tr=tr, min_age_hours=min_age_hours, claude_home=claude_home,
     )
     for line in outcome.stdout_lines:
         print(line)
@@ -6116,6 +7413,7 @@ class AutoSettings:
     superseded: bool = False
     unknown: bool = False
     index: bool = True
+    claude: bool = False
 
     def run_times(self) -> List[Tuple[int, int]]:
         # Fixed clock times in both modes: launchd drops elapsed-time intervals that pass during sleep.
@@ -6154,16 +7452,21 @@ def _write_auto_json(name: str, data: dict) -> None:
 
 
 def load_auto_settings(config_dir: Path) -> AutoSettings:
-    """Load the saved settings; raises ValueError unless every field is present and valid."""
+    """Load the saved settings; tolerates missing newer optional fields (claude=False) while rejecting unknown ones."""
     raw = json.loads((config_dir / "schedule.json").read_text(encoding="utf-8"))
     default = AutoSettings()
-    if not isinstance(raw, dict) or set(raw) != set(vars(default)):
+    if not isinstance(raw, dict):
         raise ValueError("unexpected fields")
-    if any(type(raw[k]) is not type(v) for k, v in vars(default).items()):
+    normalized = dict(raw)
+    if "claude" not in normalized:
+        normalized["claude"] = False
+    if set(normalized) != set(vars(default)):
+        raise ValueError("unexpected fields")
+    if any(type(normalized[k]) is not type(v) for k, v in vars(default).items()):
         raise ValueError("unexpected value type")
-    if raw["mode"] not in ("daily", "interval") or raw["every"] not in AUTO_INTERVALS or not AUTO_TIME_RE.fullmatch(raw["time"]):
+    if normalized["mode"] not in ("daily", "interval") or normalized["every"] not in AUTO_INTERVALS or not AUTO_TIME_RE.fullmatch(normalized["time"]):
         raise ValueError("unexpected value")
-    return AutoSettings(**raw)
+    return AutoSettings(**normalized)
 
 
 def _auto_settings_or_none(config_dir: Path) -> Optional[AutoSettings]:
@@ -6195,13 +7498,23 @@ def _auto_job_files() -> List[Path]:
     return [base / f"{AUTO_UNIT}.service", base / f"{AUTO_UNIT}.timer"]
 
 
-def _auto_command(t3_home: Path) -> List[str]:
+def _auto_cmd_opt(command: Sequence[str], flag: str) -> Optional[str]:
+    for idx, tok in enumerate(command):
+        if tok == flag and idx + 1 < len(command):
+            return command[idx + 1]
+    return None
+
+
+def _auto_command(t3_home: Path, *, claude_home: Optional[Path] = None) -> List[str]:
     # A virtualenv may be deleted later; its base interpreter stays. Before 3.11 _base_executable can still point into it.
     python = getattr(sys, "_base_executable", None) or sys.executable
     base_python = os.path.join(sys.base_prefix, "bin", "python3")
     if sys.prefix != sys.base_prefix and Path(sys.prefix) in Path(python).parents and os.path.exists(base_python):
         python = base_python
-    return [python, os.path.abspath(__file__), "--schedule", "run", "--t3-home", str(t3_home.resolve())]
+    cmd = [python, os.path.abspath(__file__), "--schedule", "run", "--t3-home", str(t3_home.resolve())]
+    if claude_home is not None:
+        cmd.extend(["--claude-home", str(claude_home.resolve())])
+    return cmd
 
 
 def _systemd_quote(raw: str) -> str:
@@ -6316,12 +7629,17 @@ def _stop_auto_job() -> None:
     raise RuntimeError("the job is still loaded")
 
 
-def enable_auto_clean(settings: AutoSettings, t3_home: Path, tr: Translator) -> None:
+def enable_auto_clean(
+    settings: AutoSettings, t3_home: Path, tr: Translator, *, claude_home: Optional[Path] = None
+) -> None:
     """Save the settings and (re)register the job; a failure restores the previous job and settings."""
     if (Path(__file__).resolve().parent / ".git").exists():
         raise RuntimeError(tr("auto_err_git"))
     verify_t3_contract(t3_home / "userdata")
-    command = _auto_command(t3_home)
+    pinned_claude: Optional[Path] = None
+    if settings.claude or claude_home is not None:
+        pinned_claude, _ = resolve_claude_home(t3_home, claude_home)
+    command = _auto_command(t3_home, claude_home=pinned_claude)
     if any(CTRL_CHAR_RE.search(a) for a in command + list(_auto_env().values())):
         raise RuntimeError(tr("auto_err_path"))
     was_active, detail = _auto_job_active()
@@ -6388,7 +7706,9 @@ def _auto_last_error_line(config_dir: Path, tr: Translator) -> Optional[str]:
     return tr("auto_last_err", t=dt.datetime.fromtimestamp(err[0]).strftime("%m-%d %H:%M"), diag=err[1]) if err else None
 
 
-def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
+def run_auto_clean(
+    t3_home: Path, st: Style, tr: Translator, *, claude_home: Optional[Path] = None
+) -> int:
     """Entry point of the scheduled job (--schedule run); only the saved settings decide what it cleans."""
 
     def on_term(_sig: int, _frame: object) -> None:
@@ -6408,18 +7728,41 @@ def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
             last["state"], code, new_diag = "settings", 2, format_diag(code="settings")
             return code
         min_age = 0.0 if cfg.ignore_cooldown else 24.0
-        _, reports = build_plan(
+        state, reports = build_plan(
             t3_home, include_superseded=cfg.superseded, include_unknown=cfg.unknown,
             min_age_hours=min_age, skip_lsof=False,
         )
-        if any(rep.owner_mismatch_error or rep.lsof_error for rep in reports):
+        agy_reports = list(reports)
+        claude_issue_diag = ""
+        if cfg.claude:
+            try:
+                c_rep, _ = build_claude_plan(
+                    t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
+                    claude_home=claude_home, claude_enabled=True, include_superseded=cfg.superseded,
+                    min_age_hours=min_age, strict_circuit_breaker=True, tr=tr,
+                )
+                if c_rep is not None:
+                    if c_rep.owner_mismatch_error:
+                        claude_issue_diag = format_diag(code="owner")
+                        if not agy_reports:
+                            last["state"], code, new_diag = "refused", 2, claude_issue_diag
+                            return code
+                    else:
+                        reports.append(c_rep)
+            except Exception as exc:
+                claude_issue_diag = format_diag(exc)
+                if not agy_reports:
+                    last["state"] = "refused" if isinstance(exc, ContractError) else "error"
+                    code, new_diag = (2 if isinstance(exc, ContractError) else 1), claude_issue_diag
+                    return code
+        if any(rep.owner_mismatch_error or rep.lsof_error for rep in agy_reports):
             last["state"], code = "refused", 2
-            new_diag = format_diag(code="owner" if any(rep.owner_mismatch_error for rep in reports) else "probe")
+            new_diag = format_diag(code="owner" if any(rep.owner_mismatch_error for rep in agy_reports) else "probe")
             return code
         out = _run_cleanup(
             t3_home, [s for rep in reports for s in rep.sessions if s.selected],
             prune_summaries=cfg.index, prune_min_rows=AUTO_INDEX_MIN_ROWS, skip_lsof=False,
-            min_age_hours=min_age, st=st, tr=tr,
+            min_age_hours=min_age, claude_home=claude_home, st=st, tr=tr,
         )
         code = out.exit_code
         last.update(sessions=out.cleaned_count, bytes=out.cleaned_bytes, rows=out.pruned_rows)
@@ -6428,9 +7771,9 @@ def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
             last["state"] = "busy"
         elif code == 0 and (out.contract_diag or schema_diag):
             last["state"], new_diag = "contract", out.contract_diag or schema_diag
-        elif code == 0 and any(rep.staging_blocked or rep.summaries_read_error for rep in reports):
-            last["state"] = "attention"  # it blocks index pruning until the user deals with it
-            new_diag = next((r.summaries_read_diag for r in reports if r.summaries_read_diag), "") or format_diag(
+        elif code == 0 and (claude_issue_diag or any(rep.staging_blocked or rep.summaries_read_error for rep in reports)):
+            last["state"] = "attention"  # blocks index pruning or Claude until the user inspects it
+            new_diag = claude_issue_diag or next((r.summaries_read_diag for r in reports if r.summaries_read_diag), "") or format_diag(
                 code="staging" if any(r.staging_blocked for r in reports) else "idx_read"
             )
         elif code == 0:
@@ -6507,7 +7850,9 @@ def _linger_enabled() -> bool:
         return True
 
 
-def _auto_warnings(job: AutoJob, t3_home: Path, tr: Translator) -> List[str]:
+def _auto_warnings(
+    job: AutoJob, t3_home: Path, tr: Translator, *, claude_home: Optional[Path] = None
+) -> List[str]:
     out = [tr("auto_warn_unknown", err=sanitize_message_text(job.detail))] if job.state == "unknown" else []
     if job.state == "off":
         return out
@@ -6516,23 +7861,32 @@ def _auto_warnings(job: AutoJob, t3_home: Path, tr: Translator) -> List[str]:
     if not job.command:
         return out + [tr("auto_warn_file")]
     out += [tr("auto_warn_missing", path=escape_display_path(p)) for p in job.command[:2] if not os.path.exists(p)]
-    if _auto_settings_or_none(job.config_dir) is None:
+    cfg = _auto_settings_or_none(job.config_dir)
+    if cfg is None:
         out.append(tr("auto_r_settings"))
-    if job.command[5] != str(t3_home.resolve()):
-        out.append(tr("auto_warn_home", path=escape_display_path(job.command[5])))
+    job_t3_home = _auto_cmd_opt(job.command, "--t3-home") or (job.command[5] if len(job.command) > 5 else "")
+    if job_t3_home and job_t3_home != str(t3_home.resolve()):
+        out.append(tr("auto_warn_home", path=escape_display_path(job_t3_home)))
+    job_claude_home = _auto_cmd_opt(job.command, "--claude-home")
+    if job_claude_home and (cfg is not None and cfg.claude or claude_home is not None):
+        expected_claude, _ = resolve_claude_home(t3_home, claude_home)
+        if job_claude_home != str(expected_claude.resolve()):
+            out.append(tr("auto_warn_claude_home", path=escape_display_path(job_claude_home)))
     if platform_family() == "linux" and not _linger_enabled():
         out.append(tr("auto_warn_linger"))
     return out
 
 
-def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) -> int:
+def run_schedule_command(
+    action: str, t3_home: Path, st: Style, tr: Translator, *, claude_home: Optional[Path] = None
+) -> int:
     if action == "run":
-        return run_auto_clean(t3_home, st, tr)
+        return run_auto_clean(t3_home, st, tr, claude_home=claude_home)
     settings = _auto_settings_or_none(read_auto_job().config_dir)
     try:
         if action == "on":
             settings = settings or AutoSettings()
-            enable_auto_clean(settings, t3_home, tr)
+            enable_auto_clean(settings, t3_home, tr, claude_home=claude_home)
             print(f"{st.green('✓')} {tr('auto_saved', when=_auto_when(settings, tr))}")
             for key in ("auto_note_trash", "auto_note_usage"):
                 print(f"  {st.subtle(tr(key))}")
@@ -6548,24 +7902,39 @@ def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) 
         print(tr("act_auto").rstrip("…") + tr("colon") + _auto_state_text(job, tr) + when)
     if job.command and settings:
         scope = [tr("m_del_old")]
-        scope += [tr(k) for k, on in (("m_super", settings.superseded), ("m_unknown", settings.unknown), ("m_index", settings.index)) if on]
+        scope += [
+            tr(k) for k, on in (
+                ("m_super", settings.superseded),
+                ("m_unknown", settings.unknown),
+                ("m_index", settings.index),
+                ("auto_claude", settings.claude),
+            ) if on
+        ]
         cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_24")
         print("  " + tr("auto_scope", what=" · ".join(scope) + f" ({cooldown})"))
-    if job.command:
-        print("  " + tr("auto_home", path=escape_display_path(job.command[5])))
+    job_t3_home = _auto_cmd_opt(job.command, "--t3-home") or (job.command[5] if len(job.command) > 5 else "")
+    job_claude_home = _auto_cmd_opt(job.command, "--claude-home")
+    if job_t3_home:
+        print("  " + tr("auto_home", path=escape_display_path(job_t3_home)))
+    if job_claude_home:
+        print("  " + tr("auto_claude_home", path=escape_display_path(job_claude_home)))
     if job.command and settings and job.state == "on":
         print("  " + tr("auto_next", t=_auto_next_run(settings)))
     print("  " + _auto_last_line(job.config_dir, tr))
     err_line = _auto_last_error_line(job.config_dir, tr)
     if err_line:
         print("  " + st.yellow(err_line))
-    for warn in _auto_warnings(job, t3_home if action == "on" or not job.command else Path(job.command[5]), tr):
+    warn_t3 = t3_home if action == "on" or not job_t3_home else Path(job_t3_home)
+    warn_claude = claude_home if (action == "on" or claude_home is not None or not job_claude_home) else Path(job_claude_home)
+    for warn in _auto_warnings(job, warn_t3, tr, claude_home=warn_claude):
         print(f"  {st.yellow('⚠ ' + warn)}")
     return 0
 
 
 def tui_auto_clean(
-    t3_home: Path, st: Style, tr: Translator, *, on_diag: Optional[Callable[[str], None]] = None
+    t3_home: Path, st: Style, tr: Translator, *,
+    claude_home: Optional[Path] = None,
+    on_diag: Optional[Callable[[str], None]] = None,
 ) -> Optional[Tuple[str, str]]:
     """Settings page; returns a notice for the home page after a change, else None."""
     job = read_auto_job()
@@ -6598,6 +7967,7 @@ def tui_auto_clean(
             ("superseded", tr("m_super"), tr("on" if draft.superseded else "off"), tr("auto_super_desc")),
             ("unknown", tr("m_unknown"), tr("on" if draft.unknown else "off"), tr("auto_unknown_desc")),
             ("index", tr("m_index"), tr("on" if draft.index else "off"), tr("auto_index_desc")),
+            ("claude", tr("auto_claude"), tr("on" if draft.claude else "off"), tr("auto_claude_desc")),
         ]
         buttons = [("save", tr("auto_save_on" if job.state in ("off", "idle") else "auto_save"))]
         if job.state != "off":
@@ -6619,7 +7989,7 @@ def tui_auto_clean(
             info += [tr("auto_note_trash"), tr("auto_note_usage")]
         elif job.state == "on" and job.command and loaded:
             info.insert(0, tr("auto_next", t=_auto_next_run(saved)))
-        warns = [error] if error else _auto_warnings(job, t3_home, tr)
+        warns = [error] if error else _auto_warnings(job, t3_home, tr, claude_home=claude_home)
         head = ["", box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("act_auto").rstrip("…")), state)]
         head += [box_row(st, st.subtle(wl), inner_w) for ln in info for wl in wrap_display_lines(ln, body_w)]
         warn_lines = [wl for w in warns for wl in wrap_display_lines("⚠ " + w, body_w)]
@@ -6663,7 +8033,7 @@ def tui_auto_clean(
                     if key == "stop":
                         disable_auto_clean()
                         return "info", tr("auto_stopped")
-                    enable_auto_clean(draft, t3_home, tr)
+                    enable_auto_clean(draft, t3_home, tr, claude_home=claude_home)
                     return "info", tr("auto_saved", when=_auto_when(draft, tr))
                 except (OSError, RuntimeError) as exc:
                     error = tr("auto_err", err=sanitize_message_text(str(exc)))
@@ -6988,6 +8358,10 @@ def _build_remote_ssh_command(
     script_source: Optional[str] = None,
 ) -> str:
     """Pack script + argv into a single-line cross-shell command under the 120 KiB safety limit."""
+    try:
+        import bz2
+    except Exception as exc:
+        raise LocalBz2UnavailableError("local_no_bz2") from exc
     source = script_source if script_source is not None else Path(os.path.abspath(__file__)).read_text(encoding="utf-8")
     payload = {
         "boot": _REMOTE_SSH_BOOTSTRAP_BODY,
@@ -6996,12 +8370,13 @@ def _build_remote_ssh_command(
         "expect_pty": bool(expect_pty),
     }
     raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n" + source).encode("utf-8")
-    b64 = base64.b64encode(zlib.compress(raw, level=9)).decode("ascii")
+    b64 = base64.b64encode(bz2.compress(raw, compresslevel=9)).decode("ascii")
     # Single-line ASCII without single quotes, $, !, \, or backticks; Python <3.8 parses and exits 84.
     outer = (
-        "import base64,json,sys,zlib;"
+        "import base64,json,sys;"
         f"sys.version_info<(3,8) and sys.exit({SSH_EXIT_PY_TOO_OLD});"
-        f'_t3_boot_h,_,_t3_boot_s=zlib.decompress(base64.b64decode("{b64}")).decode("utf-8").partition(chr(10));'
+        f'exec("try:"+chr(10)+" import bz2"+chr(10)+"except Exception:"+chr(10)+" sys.exit({SSH_EXIT_NO_BZ2})");'
+        f'_t3_boot_h,_,_t3_boot_s=bz2.decompress(base64.b64decode("{b64}")).decode("utf-8").partition(chr(10));'
         '_t3_boot_d=json.loads(_t3_boot_h);'
         'exec(_t3_boot_d["boot"],globals())'
     )
@@ -7036,6 +8411,13 @@ def run_remote_ssh(
         print(
             f"{st.bold_red('ERROR (fail-closed): ')}"
             f"{tr('ssh_err_cmd_too_large', size=sanitize_display_text(str(exc)), limit=str(SSH_REMOTE_CMD_MAX_BYTES))}",
+            file=sys.stderr,
+        )
+        return 2
+    except LocalBz2UnavailableError:
+        print(
+            f"{st.bold_red('ERROR (fail-closed): ')}"
+            f"{tr('ssh_err_no_bz2', py=sanitize_display_text(sys.executable))}",
             file=sys.stderr,
         )
         return 2
@@ -7075,6 +8457,12 @@ def run_remote_ssh(
             file=sys.stderr,
         )
         return 2
+    if rc == SSH_EXIT_NO_BZ2:
+        print(
+            f"{st.bold_red('ERROR (fail-closed): ')}{tr('ssh_err_no_bz2', py=sanitize_display_text(remote_python))}",
+            file=sys.stderr,
+        )
+        return 2
     if rc == SSH_EXIT_NO_PTY:
         print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_no_pty')}", file=sys.stderr)
         return 1
@@ -7107,7 +8495,7 @@ def parse_min_age(raw: str) -> float:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="t3-session-cleaner",
-        description="Safely preview, select, and clean orphaned Antigravity sessions left by T3 Code (macOS & Linux).",
+        description="Safely preview, select, and clean orphaned Antigravity and Claude Code sessions left by T3 Code (macOS & Linux).",
         epilog="Exit codes: 0 = success, 1 = runtime error, 2 = fail-closed schema/safety check refused.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -7118,13 +8506,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("-n", "--dry-run", action="store_true", help="Print a static read-only report without opening the TUI or changing files.")
     parser.add_argument("--apply", action="store_true", help="Execute cleanup directly from the CLI (prompts unless -y is set).")
     parser.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt in --apply CLI mode.")
-    parser.add_argument("--include-superseded", action="store_true", help="In CLI mode, also include superseded segments of live threads.")
-    parser.add_argument("--include-unknown", action="store_true", help="In CLI mode, also include unreferenced UNKNOWN sessions (use with caution).")
+    parser.add_argument("--claude", action="store_true", help="In CLI mode, also include T3-created Claude Code session leftovers.")
+    parser.add_argument("--include-superseded", action="store_true", help="In CLI mode, also include superseded segments of live threads (and Claude compaction forks when --claude is set).")
+    parser.add_argument("--include-unknown", action="store_true", help="In CLI mode, also include unreferenced UNKNOWN Antigravity sessions (use with caution).")
     parser.add_argument("--min-age", type=parse_min_age, default=24.0, metavar="HOURS", help="Cooldown window in hours (default: 24).")
     parser.add_argument("--prune-summaries", action="store_true", help="Also prune stale rows in conversation_summaries.db (requires no active Antigravity agy process; backs up to Trash first).")
     parser.add_argument("--schedule", choices=("on", "off", "status", "run"), metavar="{on,off,status}", default=None, help="Turn scheduled background cleanup on or off, or show its status (change its options in the TUI).")
     parser.add_argument("--lang", choices=("zh", "en"), default=None, help="Override display language for this run (zh or en); defaults to saved preference or system locale.")
     parser.add_argument("--t3-home", type=Path, default=None, help="Override T3 data root directory (default: $T3CODE_HOME or ~/.t3).")
+    parser.add_argument("--claude-home", type=Path, default=None, help="Override Claude Code data directory (default: T3 settings, $CLAUDE_CONFIG_DIR, or ~/.claude).")
     parser.add_argument("--skip-lsof", action="store_true", help="Bypass open-file check for session files (lsof on macOS, /proc on Linux; index safety checks still run).")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all active protected sessions.")
@@ -7148,9 +8538,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--update cannot be combined with -n/--dry-run, --apply, or -i/--interactive.")
     if args.schedule is not None and (
         args.update or args.ssh is not None or args.dry_run or args.apply or args.interactive or args.yes
-        or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
+        or args.claude or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
     ):
-        parser.error("--schedule can only be combined with --t3-home, --lang and --no-color.")
+        parser.error("--schedule can only be combined with --t3-home, --claude-home, --lang and --no-color.")
     if args.ssh is not None and args.update:
         parser.error("--ssh cannot be combined with --update.")
     if args.ssh is None and args.remote_python is not None:
@@ -7170,19 +8560,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.update:
         return run_self_update(st, tr)
     t3_home = (args.t3_home if args.t3_home is not None else default_t3_home()).expanduser()
+    claude_home = args.claude_home.expanduser() if args.claude_home is not None else None
 
     if args.schedule is not None:
-        return run_schedule_command(args.schedule, t3_home, st, tr)
+        return run_schedule_command(args.schedule, t3_home, st, tr, claude_home=claude_home)
 
     is_tui = args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty())
     probe_index = is_tui or args.prune_summaries or (not args.skip_lsof) or args.include_superseded or args.include_unknown
 
     try:
-        _, reports = build_plan(
+        state, reports = build_plan(
             t3_home, include_superseded=args.include_superseded,
             include_unknown=args.include_unknown, min_age_hours=args.min_age,
             skip_lsof=args.skip_lsof, probe_index=probe_index,
         )
+        scan_claude = is_tui or args.dry_run or (not args.apply) or args.claude
+        if scan_claude:
+            try:
+                c_rep, _ = build_claude_plan(
+                    t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
+                    claude_home=claude_home,
+                    claude_enabled=(is_tui or args.claude),
+                    include_superseded=args.include_superseded,
+                    min_age_hours=args.min_age,
+                    strict_circuit_breaker=(args.apply and args.claude),
+                    tr=tr,
+                )
+            except Exception as exc:
+                if args.apply and args.claude:
+                    raise
+                c_root, _ = resolve_claude_home(t3_home, claude_home)
+                c_rep = ProfileReport(CLAUDE_PROFILE_LABEL, c_root, kind="claude", claude_scan_error=str(exc))
+            if c_rep is not None:
+                reports.append(c_rep)
     except Exception as exc:
         return _print_cli_err(exc, st, tr)
 
@@ -7217,8 +8627,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         est_orphans = estimate_pruned_summaries(reports, chosen, allowed_acps=snap_cli.ready_acps)
         chosen_by_acp: Dict[Path, Set[str]] = {}
         for s in chosen:
-            chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
+            if s.kind != "claude":
+                chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
         for rep in reports:
+            if rep.kind == "claude":
+                continue
             has_chosen_row = any(uid in rep.summary_ids for uid in chosen_by_acp.get(rep.acp_dir, ()))
             if not rep.orphan_summary_ids and not rep.summaries_read_error and not has_chosen_row:
                 continue
@@ -7245,7 +8658,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     return execute_cleanup(
         t3_home, chosen, prune_summaries=args.prune_summaries,
-        skip_lsof=args.skip_lsof, min_age_hours=args.min_age, st=st, tr=tr,
+        skip_lsof=args.skip_lsof, min_age_hours=args.min_age, claude_home=claude_home, st=st, tr=tr,
     )
 
 

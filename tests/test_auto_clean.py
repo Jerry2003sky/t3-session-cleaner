@@ -988,7 +988,7 @@ class TestSchedule(AutoCleanCase):
                         (b"\r", tr("auto_note_trash")),
                         (b"\x1b[C", tr("auto_dirty")),  # daily -> interval
                         (b"jjjjj ", tr("off")),  # stale index off
-                        (b"j\r", tr("auto_saved", when=tr("auto_every", h=6))),
+                        (b"jj\r", tr("auto_saved", when=tr("auto_every", h=6))),
                         (b"\r", tr("auto_turn_off")),
                         (b"k\r", tr("auto_stopped")),
                         b"\x1b",

@@ -5262,7 +5262,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         rc_tui, caps_tui = run_pty(
             [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "--lang", "en", "-i"],
             env=pty_env, cols=96, rows=24,
-            steps=[(b"l", "Antigravity 残留清理"), (b"q", None)],
+            steps=[(b"l", "T3 会话残留清理"), (b"q", None)],
         )
         self.assertEqual(rc_tui, 0, "".join(strip_ansi(c) for c in caps_tui))
         self.assertIn("[SSH: gpu-box · ", strip_ansi(caps_tui[0]))
@@ -5298,7 +5298,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue(target_db.exists())
 
         # (5) Command exceeding 120 KiB fails closed with exit 2 without launching ssh.
-        huge_source = "".join(f"x_{i} = {i * 7919}\n" for i in range(25000))
+        huge_source = "".join(f"x_{i} = '{hashlib.sha256(str(i).encode()).hexdigest()}'\n" for i in range(4000))
         with self.assertRaises(mod.ContractError):
             mod._build_remote_ssh_command("gpu-box", "python3", ["-n"], expect_pty=False, script_source=huge_source)
         ssh_unused, log_unused = self._make_mock_ssh("ssh_unused", mode="fixed", fixed_rc=80)
@@ -5319,6 +5319,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             (83, 130, None),
             (84, 2, "older than 3.8"),
             (85, 1, "refused pty"),
+            (86, 2, "bz2"),
             (127, 1, "may be unavailable"),
             (255, 255, "unknown"),
             (0, 1, "unknown"),
@@ -5349,6 +5350,14 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         res_old = subprocess.run([sys.executable, "-c", legacy_probe], capture_output=True, text=True, check=False)
         self.assertEqual(res_old.returncode, 84, res_old.stderr)
+
+        # Execute the exact outer bootstrap with bz2 blocked and confirm exit 86.
+        no_bz2_probe = (
+            "import sys; sys.modules['bz2'] = None; "
+            f"exec({outer!r}, {{'__name__': '__main__'}})"
+        )
+        res_nobz2 = subprocess.run([sys.executable, "-c", no_bz2_probe], capture_output=True, text=True, check=False)
+        self.assertEqual(res_nobz2.returncode, 86, res_nobz2.stderr)
 
     def test_ssh_confirm_identity_two_deployments_and_posix_restore_fallback(self):
         # (1) Remote identity uses actual EUID (ignoring LOGNAME/USER) and falls back to numeric UID when passwd lookup fails.

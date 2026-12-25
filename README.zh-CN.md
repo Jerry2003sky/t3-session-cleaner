@@ -2,7 +2,7 @@
 
 # T3 Session Cleaner
 
-**安全预览、交互筛选并清理 T3 Code 删除对话后残留的 Antigravity 会话数据，支持本机与远程 SSH**（macOS & Linux）。
+**安全预览、交互筛选并清理 T3 Code 残留的 Antigravity 与 Claude Code 会话数据，支持本机与远程 SSH**（macOS & Linux）。
 
 [![Release](https://img.shields.io/badge/release-v0.7.1-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
 [![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#快速开始)
@@ -43,8 +43,8 @@ chmod +x ~/.local/bin/t3-session-cleaner
   <img src="./assets/tui-select-zh.png" alt="t3-session-cleaner 自定义会话勾选视图" width="760" />
 </p>
 
-- **标准清理** — 清理超过 24 小时冷静期的已删对话。
-- **彻底清理** — 清理全部已删对话（忽略冷静期）以及撤回、`/clear` 或恢复失败后留下的**旧版会话**及其子代理（子代理自身产物会一并移入废纸篓）。
+- **标准清理** — 清理超过 24 小时冷静期的已删对话（Antigravity 含其子代理产物，TUI 中亦涵盖 T3 产生的已删 Claude Code 线程及其历史 attempt）。
+- **彻底清理** — 清理全部已删对话（忽略冷静期；若 Claude 存活探测失败，24 小时内已删 Claude 会话仍受保护）以及撤回、`/clear`、恢复失败或 Claude 后台预压缩留下的**旧版会话**（Claude 压缩链默认保留最近 1 代作为回滚缓冲，2 代链根文件除外，且旧版 Claude 固定遵守 24 小时保护下限）。
 - **清理索引** — 在目标 Profile 无活跃 Antigravity（`agy`）会话时移除 `conversation_summaries.db` 失效记录（并同步清理 `jetbox_summaries_proto.pb` 对应缓存），无需退出 T3 Code。
 - **未关联会话** — 磁盘上无对应 T3 线程记录的会话，默认绝不自动清理（可在「自定义勾选…」或 CLI `--include-unknown` 中手动挑选，也可在「自动清理…」中主动开启；若对应 Profile 的 `conversation_summaries.db` 读取失败则会暂禁清理）。
 
@@ -55,7 +55,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 | `a` / `n` / `s` | 全选已删（含冷静期内）/ 清空 / 显示或隐藏活跃（自定义勾选页） |
 | `p` | 开关 `conversation_summaries.db` 索引同步（需无活跃 `agy`） |
 | `Enter` | 确认 / 打开视图（确认页可按 `y` 快捷确认） |
-| `r` | 原地重新扫描磁盘与 Antigravity 运行状态 |
+| `r` | 原地重新扫描磁盘与运行状态 |
 | `l` | 实时切换中 / 英文界面 |
 | `Esc` / `q` / `Ctrl-C` | 返回 / 退出（从自定义勾选的确认页返回时保留勾选） |
 
@@ -64,7 +64,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 在主面板打开「自动清理…」，选好时间并开启，之后会在后台按时清理，无需再打开本工具：
 
 - **运行时间** — 每天固定时间（默认 12:00），或从 0 点起每 1 / 3 / 6 / 12 小时一次。
-- **清理范围** — 始终清理已删对话，默认保留 24 小时冷静期，也可选择无视；旧版会话和未关联会话默认不清理，可分别开启。失效索引默认一并清理，对应 Profile 的 `agy` 正在运行时跳过，留到下次。
+- **清理范围** — 始终清理已删对话，默认保留 24 小时冷静期，也可选择无视；旧版会话、未关联会话与 **Claude Code** 默认不开启，可分别开启（开启 Claude Code 时会固化当前 Claude 数据目录；压缩旧代仍须同时开启旧版会话且固定受 24 小时下限保护）。失效索引默认一并清理，对应 Profile 的 `agy` 正在运行时跳过，留到下次。
 - **安全检查不变** — 与手动清理使用同一套保护；整体检查未通过时完全不清理，个别项目未通过时只跳过该项。`--schedule status` 会显示上次结果及原因类别。没有可清理的内容时，不会往废纸篓放空包。
 - **仍需自行清空废纸篓** — 文件只是移入废纸篓，清空后才释放空间。
 
@@ -79,11 +79,13 @@ t3-session-cleaner --schedule off      # 关闭并保留设置
 ### 命令行模式
 
 ```bash
-t3-session-cleaner -n                                        # 只读预览
+t3-session-cleaner -n                                        # 只读预览（含 Claude 残留提示）
 t3-session-cleaner -n -v                                     # 预览并展开全部活跃保护会话
-t3-session-cleaner --apply                                   # 清理超过 24h 冷静期的已删会话（移入废纸篓）
+t3-session-cleaner --apply                                   # 清理超过 24h 冷静期的已删 Antigravity 会话（移入废纸篓）
+t3-session-cleaner --apply --claude --include-superseded     # 同时清理 T3 产生的 Claude 已删会话与压缩旧代
 t3-session-cleaner --apply --min-age 0 --include-superseded  # CLI 彻底清理（含冷静期内与旧版会话）
 t3-session-cleaner --apply --prune-summaries                 # 同步清理失效索引（需无活跃 agy 会话）
+t3-session-cleaner --claude-home ~/.claude -n                # 显式指定 Claude Code 数据目录
 t3-session-cleaner --update                                  # 拉取最新 GitHub Release 并校验 SHA-256
 t3-session-cleaner --lang zh -n                              # 单次指定显示语言
 ```
@@ -99,6 +101,7 @@ t3-session-cleaner --ssh gpu-box                                 # ~/.ssh/config
 t3-session-cleaner --ssh user@192.168.1.10 -n                    # 远端只读预览（TTY 下保留颜色与列宽）
 t3-session-cleaner --ssh ssh://user@192.168.1.10:2222 --apply    # 通过 URI 指定端口
 t3-session-cleaner --ssh gpu-box --t3-home '~/custom-t3' -n      # 远端 '~' 请加单引号，避免被本机提前展开
+t3-session-cleaner --ssh gpu-box --claude-home '~/custom-claude' -n
 t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ```
 
@@ -108,12 +111,13 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 
 ## 安全机制与还原
 
-- **最小管理范围** — 仅检查和管理 T3 Antigravity 目录下的 `conversations/`、`brain/`、`annotations/` 及（无活跃 `agy` 时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录。
+- **最小管理范围** — Antigravity 侧仅管理 `conversations/`、`brain/`、`annotations/` 及（无活跃 `agy` 时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录；Claude Code 侧仅处理同时具备 T3 数据库证据与纯 `t3-code` 入口标记的会话（`projects/`、`session-env/`、`file-history/`），**完全忽略原生 Claude Code / Desktop 会话**，不做 Claude 未关联清理。
+- **Claude 压缩旧链保护** — 仅当旧会话同时被同一活跃线程的 `run_attempts` 记录且沿当前活跃 head 的 `forkedFrom` 连续可达时才视作压缩旧代；`forkedFrom` 只扩大保护集绝不扩大删除集。默认保留最近 1 代作为回滚缓冲（无父代的 2 代链根文件除外，TUI 自定义勾选可手动挑选缓冲），旧代仅移走 `.jsonl` 而完整保留伴生目录（防破坏活跃会话引用的 `tool-results`；已移走 `.jsonl` 的旧代伴生目录后续不会自动回收），固定保留 24 小时冷却下限（存活探测失败时，24 小时内的已删 Claude 会话同样受此下限保护，即使传 `--min-age 0`）；已删 Claude 线程及其历史 attempt 在移走前会递归扫描全部保留 `.jsonl`（含嵌套 `subagents/*.jsonl`），若伴生目录仍被引用或扫描不完整则自动保留；落盘前全文件校验防止误删被原生 Claude Code 手动恢复接管过的会话。若 T3 配置了多个不同的 Claude 实例目录，当前仅扫描首个目录并给出提示。
 - **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理与 `/swarm` worker、进行中的上下文交接/传输与待执行任务、正在占用的文件，外加默认 **24 小时冷静期**。`agy` 运行时（或无法确认时），24 小时内动过的旧版会话与未关联会话一律保留，即使已选择无视冷静期。
 - **保留可读原标题** — 当 T3 将已删对话标题清洗为 `"Deleted thread"` 时，自动回退读取 `nativeMetadata.title` 或 `conversation_summaries.db` 中的原标题，方便清理前核对。
 - **单包进废纸篓，一键还原** — 每次清理打包为单个时间戳目录移入系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash`），内置 `manifest.json` 与防冲突 `restore.sh`。
 - **支持不退出 T3 安全清索引** — 只要目标 Profile 没有活跃的 `agy` 进程或索引文件占用句柄（并通过 `server-owner.sqlite` 验证同 PID namespace 进程可见性），即使 T3 Code 保持运行（如 Linux 无头常驻服务或正运行其他 agent）也可安全清理 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`；改库前必先将完整 WAL 合并快照（同步改写时含原 `.pb`）与 `restore.sh` 备份进废纸篓。
-- **同账号执行保护** — 须使用实际运行 T3/agy 的系统账号执行（**切勿使用 `sudo`**）；检测到状态库、暂存父目录、受管理目录或索引文件属主与当前账号不一致时直接拒绝写入（退出码 `2`，`--skip-lsof` 无法绕过）。
+- **同账号执行保护** — 须使用实际运行 T3/agy/Claude 的系统账号执行（**切勿使用 `sudo`**）；检测到状态库、暂存父目录、受管理目录或索引文件属主与当前账号不一致时直接拒绝写入（退出码 `2`，`--skip-lsof` 无法绕过；TUI 中仅 Claude 属主异常时只禁用 Claude 清理）。
 - **用量统计说明** — T3 Code 的 Antigravity 用量页面从本地会话 `.db` 文件扫描汇总；清理旧会话后，下次扫描可能会减少历史 token 与费用统计。
 
 ### 还原已清理会话
@@ -161,7 +165,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 **相关路径**
 
-- 管理数据目录：`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）
+- 管理数据目录：`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）与解析后的 Claude Code 目录（优先级 `--claude-home` > T3 `settings.json` `homePath` > `CLAUDE_CONFIG_DIR` > `~/.claude`；仅限 `projects/`、`session-env/`、`file-history/` 中 T3 产生的会话）
 - 语言偏好配置：`~/.config/t3-session-cleaner/config.json`（首次运行按系统 locale 自动判断）
 - 自动清理：同目录下的 `schedule.json`（设置）与 `schedule-last.json`（上次结果：时间、状态、数量与大小，以及最近一次故障的白名单诊断行：版本、异常类型、代码位置与表列提示，不含路径、标题与 UUID；出错时也会打印一行「报障请复制」，可直接复制反馈）；任务文件为 `~/Library/LaunchAgents/t3-session-cleaner.auto.plist`（macOS）或 `~/.config/systemd/user/t3-session-cleaner-auto.{service,timer}`（Linux）
 - Linux 废纸篓目录：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区校验属主与私有 `0700` 权限后原子移动；跨分区仅用 `gio trash`，或将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）

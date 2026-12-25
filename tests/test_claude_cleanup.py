@@ -1,0 +1,1199 @@
+"""Isolated unit and PTY integration tests for T3 Claude Code session cleanup."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+
+import test_t3_session_cleaner as base
+
+SCRIPT = base.SCRIPT
+mod = base.mod
+
+
+def _write_jsonl(
+    path: Path,
+    *,
+    sid: str,
+    entrypoint: str = "t3-code",
+    forked_from: Optional[str] = None,
+    title: str = "Test Thread",
+    cwd: str = "/tmp/demo-repo",
+    extra_lines: Iterable[dict] = (),
+    mtime: Optional[float] = None,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows: List[dict] = []
+    first: dict = {
+        "type": "user",
+        "sessionId": sid,
+        "uuid": f"10000000-0000-4000-8000-{sid[-12:]}",
+        "cwd": cwd,
+        "entrypoint": entrypoint,
+        "message": {"role": "user", "content": "hello"},
+    }
+    if forked_from is not None:
+        first["forkedFrom"] = {"sessionId": forked_from, "messageUuid": f"20000000-0000-4000-8000-{forked_from[-12:]}"}
+    rows.append(first)
+    rows.extend(extra_lines)
+    if title:
+        rows.append({"type": "custom-title", "sessionId": sid, "customTitle": title})
+    path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def _make_empty_t3_db(t3_home: Path) -> Path:
+    ud = t3_home / "userdata"
+    ud.mkdir(parents=True, exist_ok=True)
+    db = ud / "statev2.sqlite"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT, title TEXT, default_provider TEXT,
+            provider_instance_id TEXT, archived_at TEXT, deleted_at TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_threads (
+            thread_id TEXT, provider TEXT, provider_thread_id TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_run_attempts (
+            thread_id TEXT, provider TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_subagents (
+            thread_id TEXT, provider TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_context_handoffs (
+            thread_id TEXT, status TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_context_transfers (
+            source_thread_id TEXT, target_thread_id TEXT, status TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_effect_outbox (
+            thread_id TEXT, status TEXT, payload_json TEXT
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+    return db
+
+
+def _add_claude_thread(
+    db: Path,
+    *,
+    tid: str,
+    title: str,
+    head_uid: str,
+    attempts: Iterable[str] = (),
+    deleted_at: Optional[str] = None,
+    archived_at: Optional[str] = None,
+    native_title: Optional[str] = None,
+) -> None:
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+        (tid, title, "claudeAgent", "claudeAgent", archived_at, deleted_at),
+    )
+    pt_payload: dict = {
+        "driver": "claudeAgent",
+        "nativeThreadRef": {"driver": "claudeAgent", "nativeId": head_uid, "strength": "strong"},
+    }
+    if native_title is not None:
+        pt_payload["nativeMetadata"] = {"title": native_title}
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+        (tid, "claudeAgent", f"provider-thread:{tid}", json.dumps(pt_payload)),
+    )
+    for idx, att_uid in enumerate(attempts):
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            (tid, "claudeAgent", json.dumps({"driver": "claudeAgent", "runId": f"run:{tid}:{idx}", "nativeThreadId": att_uid})),
+        )
+    conn.commit()
+    conn.close()
+
+
+class TestClaudeCleanup(unittest.TestCase):
+    def setUp(self) -> None:
+        from unittest import mock
+
+        self.tmp = Path(tempfile.mkdtemp(prefix="t3_claude_test_")).resolve()
+        self.home = self.tmp / "home"
+        self.t3_home = self.tmp / "t3"
+        self.claude_home = self.tmp / "claude"
+        self.trash_dir = self.tmp / "trash"
+        self.cfg_home = self.tmp / "xdg_config"
+        self.data_home = self.tmp / "xdg_data"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.trash_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg_home.mkdir(parents=True, exist_ok=True)
+        self.data_home.mkdir(parents=True, exist_ok=True)
+        self.mock_trash = self.tmp / "mock_trash.sh"
+        self.mock_trash.write_text(
+            "#!/bin/sh\nset -eu\n"
+            'for arg in "$@"; do\n'
+            '  case "$arg" in --*) continue ;; esac\n'
+            f'  mv "$arg" "{self.trash_dir}/"\n'
+            "done\n",
+            encoding="utf-8",
+        )
+        self.mock_trash.chmod(0o755)
+        self._env_overrides = {
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.cfg_home),
+            "XDG_DATA_HOME": str(self.data_home),
+            "T3_CLEAN_TRASH_BIN": str(self.mock_trash),
+            "T3_CLEAN_SCHEDULER_BIN": str(self.tmp / "no-scheduler"),
+            "CLAUDE_CONFIG_DIR": str(self.claude_home),
+        }
+        self._env_patch = mock.patch.dict(os.environ, self._env_overrides, clear=False)
+        self._env_patch.start()
+        for k in ("ANTIGRAVITY_CONVERSATION_ID", "T3CODE_HOME", "T3_CLEAN_PROC_ROOT"):
+            os.environ.pop(k, None)
+        self.addCleanup(self._env_patch.stop)
+        self.env = dict(os.environ)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_claude_dag_k1_root_exemption_and_shared_ancestors(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        old = time.time() - 72 * 3600
+        proj = self.claude_home / "projects" / "-tmp-demo-repo"
+
+        # 4-gen active chain: s0(root) -> s1 -> s2(depth=1 buf) -> s3(head)
+        s0 = "aaaaaaaa-0000-4000-8000-000000000000"
+        s1 = "aaaaaaaa-0000-4000-8000-000000000001"
+        s2 = "aaaaaaaa-0000-4000-8000-000000000002"
+        s3 = "aaaaaaaa-0000-4000-8000-000000000003"
+        _add_claude_thread(db, tid="thread-main", title="Long Chain", head_uid=s3, attempts=[s0, s1, s2, s3])
+        _write_jsonl(proj / f"{s0}.jsonl", sid=s0, forked_from=None, title="Long Chain", mtime=old)
+        _write_jsonl(proj / f"{s1}.jsonl", sid=s1, forked_from=s0, title="Long Chain", mtime=old)
+        _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Long Chain", mtime=old)
+        _write_jsonl(proj / f"{s3}.jsonl", sid=s3, forked_from=s2, title="Long Chain", mtime=old)
+
+        # Deleted branch forked from s2: MUST NOT pull s2/s1/s0 into DELETED!
+        d_branch = "bbbbbbbb-0000-4000-8000-000000000001"
+        _add_claude_thread(
+            db, tid="thread-del-branch", title="Deleted thread", head_uid=d_branch,
+            attempts=[d_branch], deleted_at="2026-12-20T00:00:00.000Z", native_title="Deleted Branch",
+        )
+        _write_jsonl(proj / f"{d_branch}.jsonl", sid=d_branch, forked_from=s2, title="Deleted Branch", mtime=old)
+
+        # 2-gen chain: r0(root, no forkedFrom) -> r1(head): r0 is exempt from K=1 buffer!
+        r0 = "cccccccc-0000-4000-8000-000000000000"
+        r1 = "cccccccc-0000-4000-8000-000000000001"
+        _add_claude_thread(db, tid="thread-2gen", title="Two Gen", head_uid=r1, attempts=[r0, r1])
+        _write_jsonl(proj / f"{r0}.jsonl", sid=r0, forked_from=None, title="Two Gen", mtime=old)
+        _write_jsonl(proj / f"{r1}.jsonl", sid=r1, forked_from=r0, title="Two Gen", mtime=old)
+
+        # Active branch depending on a DELETED thread's session (d_mid has parent d_root -> d_mid must stay K=1 buffer!)
+        d_root = "dddddddd-0000-4000-8000-000000000000"
+        d_mid = "dddddddd-0000-4000-8000-000000000001"
+        a_leaf = "dddddddd-0000-4000-8000-000000000002"
+        _add_claude_thread(
+            db, tid="thread-del-parent", title="Old Parent", head_uid=d_mid,
+            attempts=[d_root, d_mid], deleted_at="2026-12-20T00:00:00.000Z",
+        )
+        _add_claude_thread(db, tid="thread-live-child", title="Live Child", head_uid=a_leaf, attempts=[a_leaf])
+        _write_jsonl(proj / f"{d_root}.jsonl", sid=d_root, forked_from=None, title="Old Parent", mtime=old)
+        _write_jsonl(proj / f"{d_mid}.jsonl", sid=d_mid, forked_from=d_root, title="Old Parent", mtime=old)
+        _write_jsonl(proj / f"{a_leaf}.jsonl", sid=a_leaf, forked_from=d_mid, title="Live Child", mtime=old)
+
+        # Cycle protection: cyc_a <-> cyc_b should not hang and both become ACTIVE protected
+        cyc_a = "eeeeeeee-0000-4000-8000-000000000001"
+        cyc_b = "eeeeeeee-0000-4000-8000-000000000002"
+        _add_claude_thread(db, tid="thread-cyc", title="Cycle", head_uid=cyc_a, attempts=[cyc_b, cyc_a])
+        _write_jsonl(proj / f"{cyc_a}.jsonl", sid=cyc_a, forked_from=cyc_b, title="Cycle", mtime=old)
+        _write_jsonl(proj / f"{cyc_b}.jsonl", sid=cyc_b, forked_from=cyc_a, title="Cycle", mtime=old)
+
+        rep, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=24.0,
+        )
+        assert rep is not None
+        by_uid = {s.uuid: s for s in rep.sessions}
+
+        self.assertEqual(by_uid[s3].category, "ACTIVE")
+        self.assertEqual(by_uid[s2].category, "SUPERSEDED")
+        self.assertTrue(by_uid[s2].rollback_buffer)
+        self.assertFalse(by_uid[s2].selected)
+        self.assertTrue(by_uid[s2].selectable_in_tui)
+
+        for uid in (s0, s1, r0):
+            self.assertEqual(by_uid[uid].category, "SUPERSEDED", uid)
+            self.assertFalse(by_uid[uid].rollback_buffer, uid)
+            self.assertTrue(by_uid[uid].selected, uid)
+
+        # Deleted branch: only d_branch is DELETED & selected; s2 stays SUPERSEDED buffer!
+        self.assertEqual(by_uid[d_branch].category, "DELETED")
+        self.assertTrue(by_uid[d_branch].selected)
+        self.assertEqual(by_uid[d_branch].display_title, "[demo-repo] Deleted Branch")
+
+        # Deleted thread whose session is depth=1 of a live child: protected as K=1 buffer, not selected!
+        self.assertEqual(by_uid[d_mid].category, "DELETED")
+        self.assertTrue(by_uid[d_mid].rollback_buffer)
+        self.assertFalse(by_uid[d_mid].selected)
+        self.assertEqual(by_uid[d_root].category, "DELETED")
+        self.assertTrue(by_uid[d_root].selected)
+
+        # Cycle nodes must both be ACTIVE
+        self.assertEqual(by_uid[cyc_a].category, "ACTIVE")
+        self.assertEqual(by_uid[cyc_b].category, "ACTIVE")
+
+        # MenuSnapshot deep_targets must exclude K=1 rollback buffers (s2, d_mid)
+        snap = mod.build_menu_snapshot([rep])
+        deep_uids = {s.uuid for s in snap.deep_targets}
+        self.assertNotIn(s2, deep_uids)
+        self.assertNotIn(d_mid, deep_uids)
+        self.assertIn(s0, deep_uids)
+        self.assertIn(r0, deep_uids)
+
+        # Regression: after s0 and s1 are deleted from disk, s2 STILL has forkedFrom=s1 in its file,
+        # so s2 must STILL be kept as K=1 rollback buffer (NOT misclassified as a root file!).
+        (proj / f"{s0}.jsonl").unlink()
+        (proj / f"{s1}.jsonl").unlink()
+        rep2, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=24.0,
+        )
+        assert rep2 is not None
+        by_uid2 = {s.uuid: s for s in rep2.sessions}
+        self.assertTrue(by_uid2[s2].rollback_buffer)
+        self.assertFalse(by_uid2[s2].selected)
+
+    def test_claude_structured_protection_and_native_isolation(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        old = time.time() - 72 * 3600
+        proj = self.claude_home / "projects" / "-tmp-demo-repo"
+
+        s0 = "11111111-0000-4000-8000-000000000000"
+        s1 = "11111111-0000-4000-8000-000000000001"
+        s2 = "11111111-0000-4000-8000-000000000002"
+        non_fork_old = "11111111-0000-4000-8000-000000000009"
+        sub_child = "11111111-0000-4000-8000-00000000000a"
+        native_cli = "11111111-0000-4000-8000-00000000000b"
+        inflight_bg = "11111111-0000-4000-8000-00000000000c"
+        running_del = "11111111-0000-4000-8000-00000000000d"
+
+        _add_claude_thread(db, tid="t-live", title="Live", head_uid=s2, attempts=[s0, s1, s2, non_fork_old])
+        _add_claude_thread(
+            db, tid="t-del-run", title="Deleted Running", head_uid=running_del,
+            attempts=[running_del], deleted_at="2026-12-20T00:00:00.000Z",
+        )
+        # Subagent row mentions s0 inside prompt prose, and has real childSessionId=sub_child
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            (
+                "t-live",
+                "claudeAgent",
+                json.dumps({"driver": "claudeAgent", "childSessionId": sub_child, "prompt": f"Inspect {s0} please"}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        _write_jsonl(proj / f"{s0}.jsonl", sid=s0, forked_from=None, title="Live", mtime=old)
+        _write_jsonl(proj / f"{s1}.jsonl", sid=s1, forked_from=s0, title="Live", mtime=old)
+        _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Live", mtime=old)
+        # Non-fork attempt (e.g. from provider switch): NOT reachable via s2.forkedFrom -> must NOT be SUPERSEDED
+        _write_jsonl(proj / f"{non_fork_old}.jsonl", sid=non_fork_old, forked_from=None, title="Old Prov", mtime=old)
+        _write_jsonl(proj / f"{sub_child}.jsonl", sid=sub_child, forked_from=None, title="Sub", mtime=old)
+        _write_jsonl(proj / f"{native_cli}.jsonl", sid=native_cli, entrypoint="claude-desktop", title="Native", mtime=old)
+        _write_jsonl(proj / f"{inflight_bg}.jsonl", sid=inflight_bg, forked_from=s2, title="T3 Code (background compaction)", mtime=time.time())
+        _write_jsonl(proj / f"{running_del}.jsonl", sid=running_del, forked_from=None, title="DelRun", mtime=old)
+
+        # Mark running_del active in <claude_home>/sessions/<my_pid>.json
+        sdir = self.claude_home / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": running_del}), encoding="utf-8")
+
+        rep, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=24.0,
+        )
+        assert rep is not None
+        by_uid = {s.uuid: s for s in rep.sessions}
+
+        # s0 must NOT be blocked by subagent prose regex!
+        self.assertEqual(by_uid[s0].category, "SUPERSEDED")
+        self.assertTrue(by_uid[s0].selected)
+        # Real structured subagent childSessionId IS protected
+        self.assertEqual(by_uid[sub_child].category, "ACTIVE")
+        # Non-fork old attempt, native CLI session, and in-flight bg copy do NOT appear as cleanable
+        self.assertNotIn(non_fork_old, by_uid)
+        self.assertNotIn(native_cli, by_uid)
+        self.assertNotIn(inflight_bg, by_uid)
+        # Running session from sessions/<pid>.json is locked in DELETED (not selectable, blocked as live)
+        self.assertEqual(by_uid[running_del].category, "DELETED")
+        self.assertTrue(by_uid[running_del].locked)
+        self.assertFalse(by_uid[running_del].selected)
+        self.assertFalse(by_uid[running_del].selectable_in_tui)
+        self.assertEqual(by_uid[running_del].skip_reason, "@note_claude_live")
+        approved_live, blocked_live, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_uid[running_del]], claude_home=self.claude_home, min_age_hours=0.0,
+        )
+        self.assertEqual(approved_live, [])
+        self.assertEqual(len(blocked_live), 1)
+        self.assertIn("running", blocked_live[0][1].lower())
+
+    def test_claude_24h_floor_manual_resume_and_circuit_breaker(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        old = time.time() - 72 * 3600
+        recent = time.time() - 2 * 3600
+        proj = self.claude_home / "projects" / "-tmp-demo-repo"
+
+        s0 = "22222222-0000-4000-8000-000000000000"
+        s1 = "22222222-0000-4000-8000-000000000001"
+        s2 = "22222222-0000-4000-8000-000000000002"
+        s3 = "22222222-0000-4000-8000-000000000003"
+        _add_claude_thread(db, tid="t-24h", title="Guard", head_uid=s3, attempts=[s0, s1, s2, s3])
+
+        # s0 is old (>24h), but has a mid-file manual resume record (entrypoint="cli") hidden beyond 64KB head!
+        pad = {"type": "assistant", "sessionId": s0, "message": {"role": "assistant", "content": "x" * 70000}}
+        resumed = {"type": "user", "sessionId": s0, "entrypoint": "cli", "message": {"role": "user", "content": "manual"}}
+        pad2 = {"type": "assistant", "sessionId": s0, "message": {"role": "assistant", "content": "y" * 140000}}
+        _write_jsonl(proj / f"{s0}.jsonl", sid=s0, title="Guard", extra_lines=[pad, resumed, pad2], mtime=old)
+        # s1 is depth=2 but modified only 2h ago -> must be blocked even with --min-age 0!
+        _write_jsonl(proj / f"{s1}.jsonl", sid=s1, forked_from=s0, title="Guard", mtime=recent)
+        _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Guard", mtime=old)
+        _write_jsonl(proj / f"{s3}.jsonl", sid=s3, forked_from=s2, title="Guard", mtime=old)
+
+        rep, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=0.0,
+        )
+        assert rep is not None
+        by_uid = {s.uuid: s for s in rep.sessions}
+        self.assertTrue(by_uid[s1].claude_cooldown_blocked)
+        self.assertFalse(by_uid[s1].selected)
+        self.assertFalse(by_uid[s1].selectable_in_tui)
+        self.assertNotIn(s1, {s.uuid for s in mod.build_menu_snapshot([rep]).deep_targets})
+
+        # s0 passed head+tail scan, but reverify full-file scan MUST catch mid-file entrypoint="cli" and block it!
+        self.assertTrue(by_uid[s0].selected)
+        approved, blocked, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_uid[s0]], claude_home=self.claude_home, min_age_hours=0.0,
+        )
+        self.assertEqual(approved, [])
+        self.assertEqual(len(blocked), 1)
+        self.assertIn("non-T3 entrypoint", blocked[0][1])
+
+        # Independent circuit breaker: remove s3 head so 0 active heads match while t3-code files exist on disk
+        (proj / f"{s3}.jsonl").unlink()
+        with self.assertRaises(mod.ContractError):
+            mod.build_claude_plan(
+                self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+                include_superseded=True, strict_circuit_breaker=True,
+            )
+        # Non-strict preview mode surfaces scan error without crashing
+        warn_rep, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=False,
+            include_superseded=False, strict_circuit_breaker=False,
+        )
+        assert warn_rep is not None
+        self.assertIsNotNone(warn_rep.claude_scan_error)
+
+    def test_claude_companions_trash_bundle_symlink_and_restore(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        old = time.time() - 72 * 3600
+        proj = self.claude_home / "projects" / "-tmp-my-proj"
+
+        s0 = "33333333-0000-4000-8000-000000000000"
+        s1 = "33333333-0000-4000-8000-000000000001"
+        s2 = "33333333-0000-4000-8000-000000000002"
+        del_ref = "33333333-0000-4000-8000-00000000000a"
+        del_free = "33333333-0000-4000-8000-00000000000b"
+        native = "33333333-0000-4000-8000-00000000000c"
+
+        _add_claude_thread(db, tid="t-s", title="Chain", head_uid=s2, attempts=[s0, s1, s2])
+        _add_claude_thread(db, tid="t-d1", title="DelRef", head_uid=del_ref, attempts=[del_ref], deleted_at="2026-12-20T00:00:00.000Z")
+        _add_claude_thread(db, tid="t-d2", title="DelFree", head_uid=del_free, attempts=[del_free], deleted_at="2026-12-20T00:00:00.000Z")
+
+        _write_jsonl(proj / f"{s0}.jsonl", sid=s0, title="Chain", cwd="/tmp/my-proj", mtime=old)
+        _write_jsonl(proj / f"{s1}.jsonl", sid=s1, forked_from=s0, title="Chain", cwd="/tmp/my-proj", mtime=old)
+        _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Chain", cwd="/tmp/my-proj", mtime=old)
+        _write_jsonl(proj / f"{del_ref}.jsonl", sid=del_ref, title="DelRef", cwd="/tmp/my-proj", mtime=old)
+        _write_jsonl(proj / f"{del_free}.jsonl", sid=del_free, title="DelFree", cwd="/tmp/my-proj", mtime=old)
+        # Retained native transcript cites /projects/-tmp-my-proj/<del_ref>/ AND mentions unrelated scratchpad/<del_free>/
+        _write_jsonl(
+            proj / f"{native}.jsonl",
+            sid=native,
+            entrypoint="claude-desktop",
+            title="Native",
+            extra_lines=[
+                {"type": "assistant", "content": f"Read /tmp/x/.claude/projects/-tmp-my-proj/{del_ref}/tool-results/a.txt"},
+                {"type": "assistant", "content": f"Temp /tmp/scratchpad/{del_free}/notes.txt"},
+            ],
+            mtime=old,
+        )
+
+        # Create companion dirs for s0, del_ref, del_free (aged past 24h cooldown)
+        for uid in (s0, del_ref, del_free):
+            tr_dir = proj / uid / "tool-results"
+            tr_dir.mkdir(parents=True, exist_ok=True)
+            tr_file = tr_dir / "out.txt"
+            tr_file.write_text("tool output", encoding="utf-8")
+            se_dir = self.claude_home / "session-env" / uid
+            se_dir.mkdir(parents=True, exist_ok=True)
+            se_file = se_dir / "env"
+            se_file.write_text("k=v", encoding="utf-8")
+            fh_dir = self.claude_home / "file-history" / uid
+            fh_dir.mkdir(parents=True, exist_ok=True)
+            fh_file = fh_dir / "v1"
+            fh_file.write_text("bak", encoding="utf-8")
+            for p_age in (tr_file, tr_dir, proj / uid, se_file, se_dir, fh_file, fh_dir):
+                os.utime(p_age, (old, old))
+
+        # Execute CLI --apply --claude --include-superseded -y
+        res = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home),
+                "--apply", "--claude", "--include-superseded", "-y", "--lang", "en",
+            ],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        # All 3 .jsonl files moved to Trash
+        self.assertFalse((proj / f"{s0}.jsonl").exists())
+        self.assertFalse((proj / f"{del_ref}.jsonl").exists())
+        self.assertFalse((proj / f"{del_free}.jsonl").exists())
+        # SUPERSEDED s0 companion dirs MUST remain untouched!
+        self.assertTrue((proj / s0 / "tool-results" / "out.txt").exists())
+        self.assertTrue((self.claude_home / "session-env" / s0 / "env").exists())
+        # DELETED del_ref companion dirs MUST remain because native .jsonl cited /projects/-tmp-my-proj/<del_ref>/!
+        self.assertTrue((proj / del_ref / "tool-results" / "out.txt").exists())
+        # DELETED del_free companion dirs ARE moved (scratchpad path does not count as a companion ref)
+        self.assertFalse((proj / del_free).exists())
+        self.assertFalse((self.claude_home / "session-env" / del_free).exists())
+        self.assertFalse((self.claude_home / "file-history" / del_free).exists())
+
+        # Staging directory must NEVER be created under claude_home.parent!
+        self.assertFalse((self.claude_home.parent / ".t3-clean-staging").exists())
+        self.assertFalse((self.claude_home / ".t3-clean-staging").exists())
+
+        # Trash bundle must have -claude suffix and working POSIX restore.sh
+        bundles = sorted(self.trash_dir.iterdir())
+        self.assertEqual(len(bundles), 1)
+        self.assertTrue(bundles[0].name.endswith("-claude"))
+        restore_sh = bundles[0] / "restore.sh"
+        self.assertIn("cleanupPeriodDays", restore_sh.read_text(encoding="utf-8"))
+        rr = subprocess.run(["/bin/sh", str(restore_sh)], capture_output=True, text=True, check=False)
+        self.assertEqual(rr.returncode, 0, rr.stderr + rr.stdout)
+        self.assertTrue((proj / f"{s0}.jsonl").exists())
+        self.assertTrue((proj / f"{del_ref}.jsonl").exists())
+        self.assertTrue((proj / f"{del_free}.jsonl").exists())
+        self.assertTrue((proj / del_free / "tool-results" / "out.txt").exists())
+        self.assertTrue((self.claude_home / "file-history" / del_free / "v1").exists())
+
+        # Symlink attack: replace projects with symlink -> fail-closed exit 2
+        real_proj = self.tmp / "outside_proj"
+        shutil.move(str(self.claude_home / "projects"), str(real_proj))
+        (self.claude_home / "projects").symlink_to(real_proj)
+        res_sym = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home),
+                "--apply", "--claude", "--include-superseded", "-y", "--lang", "en",
+            ],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res_sym.returncode, 2, res_sym.stderr + res_sym.stdout)
+
+    def test_claude_cli_auth_tui_pure_claude_and_auto_compat(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        old = time.time() - 72 * 3600
+        proj = self.claude_home / "projects" / "-tmp-app"
+
+        s0 = "44444444-0000-4000-8000-000000000000"
+        s1 = "44444444-0000-4000-8000-000000000001"
+        s2 = "44444444-0000-4000-8000-000000000002"
+        d0 = "44444444-0000-4000-8000-00000000000a"
+        _add_claude_thread(db, tid="t-1", title="Forked", head_uid=s2, attempts=[s0, s1, s2])
+        _add_claude_thread(db, tid="t-2", title="Gone", head_uid=d0, attempts=[d0], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj / f"{s0}.jsonl", sid=s0, title="Forked", cwd="/tmp/app", mtime=old)
+        _write_jsonl(proj / f"{s1}.jsonl", sid=s1, forked_from=s0, title="Forked", cwd="/tmp/app", mtime=old)
+        _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Forked", cwd="/tmp/app", mtime=old)
+        _write_jsonl(proj / f"{d0}.jsonl", sid=d0, title="Gone", cwd="/tmp/app", mtime=old)
+
+        # (1) -n without --claude shows Claude report + hint, cleans nothing
+        r_dry = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "-n", "--no-color", "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertIn("Claude Code", r_dry.stdout)
+        self.assertIn("--claude --include-superseded", r_dry.stdout)
+
+        # (2) --apply WITHOUT --claude does not touch ~/.claude at all
+        r_no_claude = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--apply", "-y", "--no-color", "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_no_claude.returncode, 0, r_no_claude.stderr)
+        self.assertTrue((proj / f"{d0}.jsonl").exists())
+        self.assertTrue((proj / f"{s0}.jsonl").exists())
+
+        # (3) TUI on pure-Claude machine: hides "Prune index", shows risk notices on Deep clean confirm screen
+        rc_tui, caps = base.run_pty(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "-i", "--lang", "en"],
+            env=self.env, cols=100, rows=28,
+            steps=[(b"\x1b[B\r", "Confirm Cleanup"), (b"n", None), (b"q", None)],
+        )
+        self.assertEqual(rc_tui, 0)
+        home_txt = base.strip_ansi(caps[0])
+        self.assertNotIn("Prune index", home_txt)
+        confirm_joined = "".join(
+            line.strip().strip("│").strip() for line in base.strip_ansi(caps[1]).splitlines() if "│" in line
+        )
+        self.assertIn("no longer resumable in Claude Code", confirm_joined)
+        self.assertIn("restore.sh before rolling back", confirm_joined)
+
+        # (3b) TUI custom selector MUST NOT pre-select Claude superseded forks by default
+        rc_sel, caps_sel = base.run_pty(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "-i", "--lang", "en"],
+            env=self.env, cols=100, rows=28,
+            steps=[(b"jj\r", "Select Sessions"), (b"q", None), (b"q", None)],
+        )
+        self.assertEqual(rc_sel, 0)
+        sel_txt = base.strip_ansi(caps_sel[1])
+        # Only the 1 deleted session (d0) is pre-selected, NOT superseded s0
+        self.assertIn("Pre-selected 1", sel_txt)
+
+        # (4) AutoSettings backwards compatibility: legacy 7-field schedule.json loads with claude=False
+        sched_dir = self.cfg_home / "t3-session-cleaner"
+        sched_dir.mkdir(parents=True, exist_ok=True)
+        legacy = {
+            "mode": "daily", "time": "12:00", "every": 6,
+            "ignore_cooldown": True, "superseded": True, "unknown": False, "index": True,
+        }
+        (sched_dir / "schedule.json").write_text(json.dumps(legacy), encoding="utf-8")
+        loaded = mod.load_auto_settings(sched_dir)
+        self.assertFalse(loaded.claude)
+
+        # Running scheduled cleanup with legacy config (claude=False) MUST NOT touch Claude files!
+        r_auto_off = subprocess.run(
+            [sys.executable, str(SCRIPT), "--schedule", "run", "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_auto_off.returncode, 0, r_auto_off.stderr)
+        self.assertTrue((proj / f"{d0}.jsonl").exists())
+        self.assertTrue((proj / f"{s0}.jsonl").exists())
+
+        # Enabling claude=True cleans d0 and s0, while keeping s1 (K=1 buffer) and s2 (ACTIVE)
+        (sched_dir / "schedule.json").write_text(json.dumps({**legacy, "claude": True}), encoding="utf-8")
+        r_auto_on = subprocess.run(
+            [sys.executable, str(SCRIPT), "--schedule", "run", "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_auto_on.returncode, 0, r_auto_on.stderr + r_auto_on.stdout)
+        self.assertFalse((proj / f"{d0}.jsonl").exists())
+        self.assertFalse((proj / f"{s0}.jsonl").exists())
+        self.assertTrue((proj / f"{s1}.jsonl").exists())
+        self.assertTrue((proj / f"{s2}.jsonl").exists())
+
+    def test_claude_long_first_line_unicode_and_nested_subagent_companion_refs(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        old = time.time() - 72 * 3600
+        proj = self.claude_home / "projects" / "-tmp-long"
+
+        # (1) First line > 64 KiB (70 KiB) with U+2028 inside JSON string must still parse forkedFrom & protect K=1!
+        big_prompt = "A" * 70000 + "\u2028" + "B" * 100
+        s0 = "55555555-0000-4000-8000-000000000000"
+        s1 = "55555555-0000-4000-8000-000000000001"
+        s2 = "55555555-0000-4000-8000-000000000002"
+        _add_claude_thread(db, tid="t-big", title="BigLine", head_uid=s2, attempts=[s0, s1, s2])
+        for sid, parent in ((s0, None), (s1, s0), (s2, s1)):
+            p = proj / f"{sid}.jsonl"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            rec = {
+                "type": "user", "sessionId": sid, "uuid": f"10000000-0000-4000-8000-{sid[-12:]}",
+                "cwd": "/tmp/long", "entrypoint": "t3-code",
+                "message": {"role": "user", "content": big_prompt},
+            }
+            if parent:
+                rec["forkedFrom"] = {"sessionId": parent, "messageUuid": f"20000000-0000-4000-8000-{parent[-12:]}"}
+            p.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.utime(p, (old, old))
+
+        rep, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=24.0,
+        )
+        assert rep is not None
+        by_uid = {s.uuid: s for s in rep.sessions}
+        self.assertTrue(by_uid[s1].rollback_buffer)
+        self.assertFalse(by_uid[s1].selected)
+        self.assertTrue(by_uid[s0].selected)
+
+        # (2) Active head whose first line exceeds 4 MiB limit -> corrupt_head_threads protects the whole thread!
+        c0 = "55555555-0000-4000-8000-000000000010"
+        c1 = "55555555-0000-4000-8000-000000000011"
+        _add_claude_thread(db, tid="t-huge", title="HugeHead", head_uid=c1, attempts=[c0, c1])
+        _write_jsonl(proj / f"{c0}.jsonl", sid=c0, title="HugeHead", mtime=old)
+        huge_p = proj / f"{c1}.jsonl"
+        huge_p.write_bytes(b'{"type":"user","entrypoint":"t3-code","x":"' + b"z" * (4 * 1024 * 1024 + 128) + b'"}\n')
+        os.utime(huge_p, (old, old))
+        rep_h, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=24.0,
+        )
+        assert rep_h is not None
+        by_h = {s.uuid: s for s in rep_h.sessions}
+        self.assertEqual(by_h[c0].category, "ACTIVE")
+        self.assertFalse(by_h[c0].selected)
+
+        # (3) Nested subagents/agent-1.jsonl referencing a deleted session's companion dir MUST preserve it!
+        d_sub = "55555555-0000-4000-8000-000000000020"
+        _add_claude_thread(db, tid="t-dsub", title="DelSub", head_uid=d_sub, attempts=[d_sub], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj / f"{d_sub}.jsonl", sid=d_sub, title="DelSub", cwd="/tmp/long", mtime=old)
+        comp_f = proj / d_sub / "tool-results" / "r.txt"
+        comp_f.parent.mkdir(parents=True, exist_ok=True)
+        comp_f.write_text("important", encoding="utf-8")
+        for pp in (comp_f, comp_f.parent, proj / d_sub):
+            os.utime(pp, (old, old))
+        sub_agent_jsonl = proj / s2 / "subagents" / "agent-1.jsonl"
+        sub_agent_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        sub_agent_jsonl.write_text(
+            json.dumps({"type": "assistant", "content": f"Read /x/.claude/projects/-tmp-long/{d_sub}/tool-results/r.txt"}) + "\n",
+            encoding="utf-8",
+        )
+        rep_sub, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=24.0,
+        )
+        assert rep_sub is not None
+        rec_dsub = next(s for s in rep_sub.sessions if s.uuid == d_sub)
+        self.assertEqual(rec_dsub.paths, [proj / f"{d_sub}.jsonl"])
+
+        # (4) Symlink project dir causes incomplete reference scan -> conservatively keeps ALL deleted companion dirs!
+        sub_agent_jsonl.unlink()
+        ext_dir = self.tmp / "ext_proj"
+        ext_dir.mkdir()
+        (self.claude_home / "projects" / "sym-proj").symlink_to(ext_dir)
+        rep_sym, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=24.0,
+        )
+        assert rep_sym is not None
+        rec_dsub2 = next(s for s in rep_sym.sessions if s.uuid == d_sub)
+        self.assertEqual(rec_dsub2.paths, [proj / f"{d_sub}.jsonl"])
+
+    def test_claude_probe_failure_overflow_pid_isolation_and_multi_home(self) -> None:
+        from unittest import mock
+
+        # (1) Root symlink for ~/.claude works consistently; multi-home detects default + custom homePath!
+        real_claude = self.tmp / "real_claude"
+        real_claude.mkdir()
+        sym_claude = self.tmp / "sym_claude"
+        sym_claude.symlink_to(real_claude)
+
+        acps, agy_dels = base.make_fixture(self.t3_home, del_sizes=(2048,))
+        db = self.t3_home / "userdata" / "statev2.sqlite"
+        old = time.time() - 72 * 3600
+        recent = time.time() - 2 * 3600
+        proj = real_claude / "projects" / "-tmp-app"
+
+        # Configure default Claude instance + custom homePath instance in settings.json -> triggers multi-home warning
+        (self.t3_home / "userdata" / "settings.json").write_text(
+            json.dumps({
+                "providerInstances": {
+                    "claudeDefault": {"driver": "claudeAgent", "enabled": True},
+                    "claudeCustom": {"driver": "claudeAgent", "enabled": True, "config": {"homePath": str(self.tmp / "other_claude")}},
+                }
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(sym_claude)}):
+            rh, mwarn = mod.resolve_claude_home(self.t3_home)
+        self.assertEqual(rh, sym_claude)
+        self.assertIsNotNone(mwarn)
+
+        # (2) Huge PID in sessions/*.json does not raise OverflowError; failed probe blocks <24h deleted sessions!
+        d_recent = "66666666-0000-4000-8000-000000000001"
+        _add_claude_thread(db, tid="t-drec", title="RecentDel", head_uid=d_recent, attempts=[d_recent], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj / f"{d_recent}.jsonl", sid=d_recent, title="RecentDel", mtime=recent)
+        sdir = real_claude / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "huge.json").write_text(json.dumps({"pid": 1 << 100, "sessionId": d_recent}), encoding="utf-8")
+
+        self.assertFalse(mod._pid_alive(1 << 100))
+        with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), "ps exit 1")):
+            rep, _ = mod.build_claude_plan(
+                self.t3_home, claude_home=sym_claude, claude_enabled=True,
+                include_superseded=True, min_age_hours=0.0, tr=mod.Translator("en"),
+            )
+        assert rep is not None
+        rec = next(s for s in rep.sessions if s.uuid == d_recent)
+        self.assertTrue(rec.claude_cooldown_blocked)
+        self.assertFalse(rec.selected)
+        self.assertTrue(any("probe failed" in w for w in rep.claude_info_warnings))
+
+        # (3) Claude exception during scheduled run does NOT break Antigravity cleanup (reports attention)
+        sched_dir = self.cfg_home / "t3-session-cleaner"
+        sched_dir.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            "mode": "daily", "time": "12:00", "every": 6,
+            "ignore_cooldown": True, "superseded": False, "unknown": False, "index": False, "claude": True,
+        }
+        (sched_dir / "schedule.json").write_text(json.dumps(cfg), encoding="utf-8")
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(mod, "build_claude_plan", side_effect=RuntimeError("claude boom")):
+            rc = mod.run_auto_clean(self.t3_home, mod.Style(False), mod.Translator("en"), claude_home=sym_claude)
+        self.assertEqual(rc, 0)
+        # Antigravity deleted session WAS cleaned despite Claude error!
+        self.assertFalse((acps[0] / "conversations" / f"{agy_dels[0]}.db").exists())
+        last = json.loads((sched_dir / "schedule-last.json").read_text(encoding="utf-8"))
+        self.assertEqual(last["state"], "attention")
+        self.assertEqual(last["sessions"], 1)
+
+        # (4) Pre-move stat guard catches file modified between reverify and os.rename!
+        d_old = "66666666-0000-4000-8000-000000000002"
+        _add_claude_thread(db, tid="t-dold", title="OldDel", head_uid=d_old, attempts=[d_old], deleted_at="2026-12-20T00:00:00.000Z")
+        jp = _write_jsonl(proj / f"{d_old}.jsonl", sid=d_old, title="OldDel", mtime=old)
+        rep2, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=sym_claude, claude_enabled=True,
+            include_superseded=True, min_age_hours=24.0,
+        )
+        assert rep2 is not None
+        s_old = next(s for s in rep2.sessions if s.uuid == d_old)
+        approved, blocked, exp_stats = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [s_old], claude_home=sym_claude, min_age_hours=24.0,
+        )
+        self.assertEqual(len(approved), 1)
+        self.assertEqual(blocked, [])
+        # Mutate the file right before trash_profile_bundle moves it!
+        with jp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "user", "entrypoint": "cli"}) + "\n")
+        with self.assertRaises(RuntimeError) as ctx:
+            mod.trash_profile_bundle(
+                approved[0].acp_dir, approved, mod.Translator("en"),
+                ts="2026-12-26_000000", multi_profile=False, kind="claude",
+                state_db=db, expected_stats=exp_stats,
+            )
+        self.assertIn("changed right before move", str(ctx.exception))
+        self.assertTrue(jp.exists())
+
+        # (5) -n --min-age 0 hint includes --min-age 0
+        r_hint = subprocess.run(
+            [
+                sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
+                "--claude-home", str(sym_claude), "-n", "--min-age", "0", "--no-color", "--lang", "en",
+            ],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_hint.returncode, 0, r_hint.stderr)
+        self.assertIn("--min-age 0", r_hint.stdout)
+
+    def test_claude_edge_guards_dup_chunk_live_priority_linux_proc_and_index_order(self) -> None:
+        from unittest import mock
+
+        acps, agy_dels = base.make_fixture(
+            self.t3_home, del_sizes=(2048,),
+            orphan_ids=("44444444-4444-4444-4444-000000000001", "44444444-4444-4444-4444-000000000002"),
+        )
+        db = self.t3_home / "userdata" / "statev2.sqlite"
+        old = time.time() - 72 * 3600
+        recent = time.time() - 2 * 3600
+        proj_a = self.claude_home / "projects" / "-tmp-alpha"
+        proj_b = self.claude_home / "projects" / "-tmp-beta"
+
+        # (1) Duplicate UUID across two project dirs -> both protected (never deleted)
+        dup_uid = "77777777-0000-4000-8000-000000000001"
+        _add_claude_thread(db, tid="t-dup", title="Dup", head_uid=dup_uid, attempts=[dup_uid], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj_a / f"{dup_uid}.jsonl", sid=dup_uid, title="Dup", mtime=old)
+        _write_jsonl(proj_b / f"{dup_uid}.jsonl", sid=dup_uid, title="Dup", mtime=old)
+
+        # (2) Same UUID in both live attempt and deleted thread -> live thread wins (24h floor + companion kept)
+        shared_u = "77777777-0000-4000-8000-000000000010"
+        live_mid = "77777777-0000-4000-8000-000000000011"
+        live_hd = "77777777-0000-4000-8000-000000000012"
+        _add_claude_thread(db, tid="t-live-pri", title="LivePri", head_uid=live_hd, attempts=[shared_u, live_mid, live_hd])
+        _add_claude_thread(db, tid="t-del-pri", title="DelPri", head_uid=shared_u, attempts=[shared_u], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj_a / f"{shared_u}.jsonl", sid=shared_u, title="LivePri", mtime=recent)
+        _write_jsonl(proj_a / f"{live_mid}.jsonl", sid=live_mid, forked_from=shared_u, title="LivePri", mtime=old)
+        _write_jsonl(proj_a / f"{live_hd}.jsonl", sid=live_hd, forked_from=live_mid, title="LivePri", mtime=old)
+        shared_comp = proj_a / shared_u / "tool-results" / "keep.txt"
+        shared_comp.parent.mkdir(parents=True, exist_ok=True)
+        shared_comp.write_text("keep", encoding="utf-8")
+
+        # (3) Companion ref crossing 1 MiB chunk boundary preserves companion dir
+        del_chunk = "77777777-0000-4000-8000-000000000020"
+        _add_claude_thread(db, tid="t-dchk", title="DelChunk", head_uid=del_chunk, attempts=[del_chunk], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj_a / f"{del_chunk}.jsonl", sid=del_chunk, title="DelChunk", mtime=old)
+        dc_file = proj_a / del_chunk / "tool-results" / "boundary.txt"
+        dc_file.parent.mkdir(parents=True, exist_ok=True)
+        dc_file.write_text("cross-chunk", encoding="utf-8")
+        for pp in (dc_file, dc_file.parent, proj_a / del_chunk):
+            os.utime(pp, (old, old))
+        ref_str = f"/projects/-tmp-alpha/{del_chunk}/tool-results/boundary.txt"
+        # Place ref_str right across the 1 MiB (1048576) byte boundary in live_hd
+        with (proj_a / f"{live_hd}.jsonl").open("ab") as fh:
+            cur_sz = fh.tell()
+            pad_len = max(1, (1024 * 1024) - cur_sz - 12)
+            fh.write(b'{"type":"assistant","content":"' + (b"x" * pad_len) + ref_str.encode("utf-8") + b'"}\n')
+        os.utime(proj_a / f"{live_hd}.jsonl", (old, old))
+
+        # (4) Linux /proc --session-id live detection
+        del_linux = "77777777-0000-4000-8000-000000000030"
+        _add_claude_thread(db, tid="t-dlin", title="DelLin", head_uid=del_linux, attempts=[del_linux], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj_a / f"{del_linux}.jsonl", sid=del_linux, title="DelLin", mtime=old)
+        fake_proc = self.tmp / "fake_proc"
+        (fake_proc / str(os.getpid()) / "fd").mkdir(parents=True)
+        (fake_proc / str(os.getpid()) / "cmdline").write_bytes(b"python3\x00")
+        (fake_proc / "4242").mkdir(parents=True)
+        (fake_proc / "4242" / "cmdline").write_bytes(
+            b"/usr/local/bin/claude\x00--session-id\x00" + del_linux.encode("ascii") + b"\x00"
+        )
+        with mock.patch.object(mod, "platform_family", return_value="linux"), \
+                mock.patch.object(mod, "_proc_root", return_value=fake_proc):
+            live_ids, probe_err = mod._detect_live_claude_sessions(self.claude_home)
+        self.assertIsNone(probe_err)
+        self.assertIn(del_linux, live_ids)
+
+        rep, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=0.0,
+        )
+        assert rep is not None
+        by_uid = {s.uuid: s for s in rep.sessions}
+        self.assertEqual(by_uid[dup_uid].category, "ACTIVE")
+        self.assertFalse(by_uid[dup_uid].selected)
+        self.assertEqual(by_uid[shared_u].category, "SUPERSEDED")
+        self.assertTrue(by_uid[shared_u].claude_cooldown_blocked)
+        self.assertEqual(by_uid[shared_u].paths, [proj_a / f"{shared_u}.jsonl"])
+        self.assertEqual(by_uid[del_chunk].paths, [proj_a / f"{del_chunk}.jsonl"])
+
+        # (5) Cross-filesystem (st_dev mismatch): protected during plan AND caught as rev_claude_dev on late mount swap
+        real_lstat = Path.lstat
+        fake_dev_path = proj_a / f"{del_linux}.jsonl"
+        calls = {"n": 0}
+
+        def _fake_lstat_late(p: Path):
+            st = real_lstat(p)
+            if p == fake_dev_path:
+                calls["n"] += 1
+                if calls["n"] >= 3:
+                    lst = list(st)
+                    lst[2] = st.st_dev + 999
+                    return os.stat_result(lst)
+            return st
+
+        with mock.patch.object(Path, "lstat", _fake_lstat_late):
+            appr_dev, blk_dev, _ = mod.reverify_claude_before_execute(
+                self.t3_home, mod.Translator("en"), [by_uid[del_linux]],
+                claude_home=self.claude_home, min_age_hours=0.0,
+            )
+        self.assertEqual(appr_dev, [])
+        self.assertEqual(len(blk_dev), 1)
+        self.assertIn("filesystem", blk_dev[0][1].lower())
+
+        # (6) --apply --claude --prune-summaries runs Antigravity + index BEFORE Claude; Claude error does not block index!
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(mod, "reverify_claude_before_execute", side_effect=RuntimeError("claude trash fail")):
+            _, agy_reps = mod.build_plan(self.t3_home, include_superseded=False, include_unknown=False, min_age_hours=0.0, skip_lsof=True)
+            chosen_all = [s for r in agy_reps for s in r.sessions if s.selected] + [by_uid[del_linux]]
+            out = mod._run_cleanup(
+                self.t3_home, chosen_all, prune_summaries=True, skip_lsof=True,
+                st=mod.Style(False), tr=mod.Translator("en"), min_age_hours=0.0, claude_home=self.claude_home,
+            )
+        # Antigravity session & stale summaries WERE cleaned before Claude failed!
+        self.assertFalse((acps[0] / "conversations" / f"{agy_dels[0]}.db").exists())
+        self.assertEqual(out.pruned_rows, 3)
+        self.assertEqual(out.exit_code, 1)
+        self.assertTrue((proj_a / f"{del_linux}.jsonl").exists())
+
+    def test_claude_schedule_pin_status_mismatch_and_tui_custom_preselect(self) -> None:
+        import io
+        import contextlib
+        from unittest import mock
+
+        acps, _ = base.make_fixture(self.t3_home, del_sizes=(1024,))
+        db = self.t3_home / "userdata" / "statev2.sqlite"
+        old = time.time() - 72 * 3600
+        proj = self.claude_home / "projects" / "-tmp-sched"
+        s0 = "88888888-0000-4000-8000-000000000000"
+        s1 = "88888888-0000-4000-8000-000000000001"
+        s2 = "88888888-0000-4000-8000-000000000002"
+        _add_claude_thread(db, tid="t-sc", title="Sched", head_uid=s2, attempts=[s0, s1, s2])
+        _write_jsonl(proj / f"{s0}.jsonl", sid=s0, title="Sched", mtime=old)
+        _write_jsonl(proj / f"{s1}.jsonl", sid=s1, forked_from=s0, title="Sched", mtime=old)
+        _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Sched", mtime=old)
+
+        # (1) TUI custom selector default must NOT pre-select Claude SUPERSEDED (regression for I4)
+        rep_tui, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=False, min_age_hours=24.0,
+        )
+        assert rep_tui is not None
+        by_tui = {s.uuid: s for s in rep_tui.sessions}
+        self.assertFalse(by_tui[s0].selected)
+        self.assertTrue(by_tui[s0].selectable_in_tui)
+        # Deep targets still include s0 (depth>=2), excluding s1 (K=1 rollback buffer)
+        snap = mod.build_menu_snapshot([rep_tui])
+        self.assertEqual([s.uuid for s in snap.deep_targets], [s0])
+
+        # (2) Scheduled job pins --claude-home and warns when status is checked against another claude_home
+        sched_stub_dir = self.tmp / "sched_stub"
+        sched_stub_dir.mkdir()
+        stub = sched_stub_dir / "stub"
+        stub.write_text(
+            f"#!/bin/sh\ndir={sched_stub_dir}\n"
+            'case "$*" in print*) [ -e "$dir/active" ] || exit 113 ;; '
+            '*is-active*) [ -e "$dir/active" ] || { echo inactive; exit 3; } ;; '
+            'bootout*|*" stop "*) rm -f "$dir/active" ;; '
+            'bootstrap*|*" start "*) touch "$dir/active" ;; esac\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        fake_home = self.tmp / "fake_home"
+        fake_home.mkdir()
+        fake_bin = fake_home / "bin" / "t3-session-cleaner"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(SCRIPT, fake_bin)
+        env2 = {**self.env, "HOME": str(fake_home), "T3_CLEAN_SCHEDULER_BIN": str(stub)}
+        tr = mod.Translator("en")
+        with mock.patch.dict(os.environ, env2), mock.patch.object(mod, "__file__", str(fake_bin)):
+            for family in ("darwin", "linux"):
+                with self.subTest(family=family), mock.patch.object(mod, "platform_family", return_value=family):
+                    mod.enable_auto_clean(
+                        mod.AutoSettings(claude=True, superseded=True), self.t3_home, tr,
+                        claude_home=self.claude_home,
+                    )
+                    job = mod.read_auto_job()
+                    self.assertIn("--claude-home", job.command)
+                    self.assertIn(str(self.claude_home.resolve()), job.command)
+                    other_ch = self.tmp / "other_claude_home"
+                    other_ch.mkdir(exist_ok=True)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        mod.run_schedule_command("status", self.t3_home, mod.Style(False), tr, claude_home=other_ch)
+                    out_txt = buf.getvalue()
+                    self.assertIn("Claude", out_txt)
+                    self.assertIn("another Claude dir", out_txt)
+                    mod.disable_auto_clean()
+
+        # (3) 74x20 PTY check: custom selector (strip ANSI, verify no pre-selected Claude SUPERSEDED),
+        #     View all sessions (no NameError regression), AND Auto Clean page!
+        rc, caps = base.run_pty(
+            [
+                sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
+                "--claude-home", str(self.claude_home), "--lang", "zh",
+            ],
+            self.env, cols=74, rows=20,
+            steps=[
+                (b"jjj", "自定义"),
+                (b"\r", "Space 勾选"),
+                (b"\x1b", "自动清理"),
+                (b"j", "❯ 查看全部会话"),
+                (b"\r", "本地会话"),
+                (b"\x1b", "自动清理"),
+                (b"j", "❯ 自动清理"),
+                (b"\r", "Claude Code"),
+                b"\x1b",
+                b"\x1b",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        plain_custom = base.strip_ansi(caps[2])
+        self.assertIn("○ 旧版", plain_custom)
+        self.assertNotIn("◉ 旧版", plain_custom)
+        plain_details = base.strip_ansi(caps[5])
+        self.assertIn("旧版", plain_details)
+        plain_auto = base.strip_ansi(caps[8].split("\x1b[H")[-1])
+        self.assertIn("Claude Code", plain_auto)
+        self.assertLessEqual(len(plain_auto.split("\n")), 20)
+
+    def test_claude_round2_regressions_n2_n3_n4_n5_overlap_and_empty_home(self) -> None:
+        from unittest import mock
+
+        acps, _ = base.make_fixture(self.t3_home, del_sizes=(2048,))
+        db = self.t3_home / "userdata" / "statev2.sqlite"
+        old = time.time() - 72 * 3600
+
+        # (1) N2: A & B both deleted & selected; A cites B's companion dir, A has mid-file entrypoint="cli" ->
+        #     reverify MUST reject A AND preserve B's companion dir!
+        long_slug = "-tmp-" + ("p" * 215)  # 220-byte slug to also verify >256-byte overlap across 1 MiB chunk!
+        proj = self.claude_home / "projects" / long_slug
+        del_a = "99999999-0000-4000-8000-000000000001"
+        del_b = "99999999-0000-4000-8000-000000000002"
+        _add_claude_thread(db, tid="t-da", title="DelA", head_uid=del_a, attempts=[del_a], deleted_at="2026-12-20T00:00:00.000Z")
+        _add_claude_thread(db, tid="t-db", title="DelB", head_uid=del_b, attempts=[del_b], deleted_at="2026-12-20T00:00:00.000Z")
+        b_ref = f"/projects/{long_slug}/{del_b}/tool-results/out.txt"
+        _write_jsonl(proj / f"{del_b}.jsonl", sid=del_b, title="DelB", mtime=old)
+        b_comp = proj / del_b / "tool-results" / "out.txt"
+        b_comp.parent.mkdir(parents=True, exist_ok=True)
+        b_comp.write_text("from-b", encoding="utf-8")
+        for pp in (b_comp, b_comp.parent, proj / del_b):
+            os.utime(pp, (old, old))
+        # A has mid-file entrypoint="cli" (hidden from fast head+tail) AND cites b_ref crossing the 1 MiB chunk boundary!
+        ap = _write_jsonl(proj / f"{del_a}.jsonl", sid=del_a, title="DelA", mtime=old)
+        with ap.open("ab") as fh:
+            fh.write(json.dumps({"type": "assistant", "content": "a" * 70000}).encode("utf-8") + b"\n")
+            fh.write(json.dumps({"type": "user", "entrypoint": "cli", "content": "manual"}).encode("utf-8") + b"\n")
+            cur_sz = fh.tell()
+            # Put /projects/<220-byte-slug>/<uuid>/ (268 B total) 262 bytes before 1 MiB so it straddles the boundary
+            # (fails overlap=256, passes overlap=1024)!
+            pfx = b'{"type":"assistant","content":"'
+            pad_len = max(1, (1024 * 1024) - cur_sz - len(pfx) - 262)
+            fh.write(pfx + (b"x" * pad_len) + b_ref.encode("utf-8") + b'"}\n')
+            fh.write(json.dumps({"type": "assistant", "content": "z" * 140000}).encode("utf-8") + b"\n")
+        os.utime(ap, (old, old))
+
+        rep, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=0.0,
+        )
+        assert rep is not None
+        by_u = {s.uuid: s for s in rep.sessions}
+        approved, blocked, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_u[del_a], by_u[del_b]],
+            claude_home=self.claude_home, min_age_hours=0.0,
+        )
+        self.assertEqual([s.uuid for s, _ in blocked], [del_a])
+        self.assertEqual([s.uuid for s in approved], [del_b])
+        # B's companion dir MUST be kept because retained A cites it (crossing 1 MiB with a 220-byte slug)!
+        self.assertEqual(approved[0].paths, [proj / f"{del_b}.jsonl"])
+
+        # (2) N3(a): Active head with small line 1 (no forkedFrom) + >64 KiB line 2 WITH forkedFrom
+        #     pointing to a deleted thread's K=1 buffer MUST protect that buffer!
+        d_root = "99999999-0000-4000-8000-000000000010"
+        d_mid = "99999999-0000-4000-8000-000000000011"
+        a_hd = "99999999-0000-4000-8000-000000000012"
+        _add_claude_thread(db, tid="t-dline2", title="DelMid", head_uid=d_mid, attempts=[d_root, d_mid], deleted_at="2026-12-20T00:00:00.000Z")
+        _add_claude_thread(db, tid="t-aline2", title="ActLine2", head_uid=a_hd, attempts=[a_hd])
+        _write_jsonl(proj / f"{d_root}.jsonl", sid=d_root, title="DelMid", mtime=old)
+        _write_jsonl(proj / f"{d_mid}.jsonl", sid=d_mid, forked_from=d_root, title="DelMid", mtime=old)
+        ahp = proj / f"{a_hd}.jsonl"
+        ahp.write_text(
+            json.dumps({"type": "file-history-snapshot", "entrypoint": "t3-code", "sessionId": a_hd}) + "\n"
+            + json.dumps({
+                "type": "user", "entrypoint": "t3-code", "sessionId": a_hd,
+                "forkedFrom": {"sessionId": d_mid, "messageUuid": "11111111-1111-4111-8111-111111111111"},
+                "message": {"role": "user", "content": "Q" * 70000},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(ahp, (old, old))
+        rep_n3, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=0.0,
+        )
+        assert rep_n3 is not None
+        by_n3 = {s.uuid: s for s in rep_n3.sessions}
+        self.assertTrue(by_n3[d_mid].rollback_buffer)
+        self.assertFalse(by_n3[d_mid].selected)
+
+        # (3) R1: Active head with >64 KiB line 1 (no forkedFrom) + line 2 WITH forkedFrom + >200 KiB tail
+        #     MUST still find mid-file forkedFrom and protect deleted thread's K=1 buffer d_mid!
+        ahp.write_text(
+            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": a_hd, "content": "H" * 70000}) + "\n"
+            + json.dumps({
+                "type": "user", "entrypoint": "t3-code", "sessionId": a_hd,
+                "forkedFrom": {"sessionId": d_mid, "messageUuid": "11111111-1111-4111-8111-111111111111"},
+            }) + "\n"
+            + json.dumps({"type": "assistant", "entrypoint": "t3-code", "sessionId": a_hd, "content": "T" * 200000}) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(ahp, (old, old))
+        rep_r1, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=0.0,
+        )
+        assert rep_r1 is not None
+        by_r1 = {s.uuid: s for s in rep_r1.sessions}
+        self.assertTrue(by_r1[d_mid].rollback_buffer)
+        self.assertFalse(by_r1[d_mid].selected)
+
+        # (4) N3(b): Corrupt >4 MiB active head ALSO protects deleted candidates (not just same-thread attempts)
+        ahp.write_bytes(b'{"type":"user","entrypoint":"t3-code","x":"' + b"z" * (4 * 1024 * 1024 + 64) + b'"}\n')
+        os.utime(ahp, (old, old))
+        rep_n3b, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+            include_superseded=True, min_age_hours=0.0,
+        )
+        assert rep_n3b is not None
+        by_n3b = {s.uuid: s for s in rep_n3b.sessions}
+        self.assertEqual(by_n3b[del_b].category, "ACTIVE")
+        self.assertFalse(by_n3b[del_b].selected)
+        # Restore ahp for subsequent sub-checks
+        _write_jsonl(ahp, sid=a_hd, title="ActLine2", mtime=old)
+
+        # (5) N4 + R2 + Flash #5: Corrupt or invalid-typed sessions/<pid>.json triggers probe_err, enforces 24h floor
+        #     using max(mtime, deleted_at), and MenuSnapshot.deep_targets MUST exclude that blocked deleted session!
+        self.assertIsNotNone(mod.CLAUDE_CMDLINE_UUID_RE.search(f"claude -r {del_b}"))
+        d_just_del = "99999999-0000-4000-8000-000000000020"
+        recent_iso = mod.dt.datetime.now(mod.dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        _add_claude_thread(db, tid="t-justdel", title="JustDel", head_uid=d_just_del, attempts=[d_just_del], deleted_at=recent_iso)
+        _write_jsonl(proj / f"{d_just_del}.jsonl", sid=d_just_del, title="JustDel", mtime=old)
+        sdir = self.claude_home / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+        for bad_name, bad_body in (
+            ("broken.json", "{truncated"),
+            ("str_pid.json", json.dumps({"pid": "123", "sessionId": del_b})),
+            ("no_sid.json", json.dumps({"pid": 123})),
+            ("int_sid.json", json.dumps({"pid": 123, "sessionId": 456})),
+        ):
+            bf = sdir / bad_name
+            bf.write_text(bad_body, encoding="utf-8")
+            _, perr = mod._detect_live_claude_sessions(self.claude_home)
+            self.assertIsNotNone(perr, f"expected probe_err for {bad_name}")
+            if bad_name == "broken.json":
+                rep_n4, _ = mod.build_claude_plan(
+                    self.t3_home, claude_home=self.claude_home, claude_enabled=True,
+                    include_superseded=True, min_age_hours=0.0, tr=mod.Translator("en"),
+                )
+                assert rep_n4 is not None
+                by_n4 = {s.uuid: s for s in rep_n4.sessions}
+                self.assertTrue(by_n4[d_just_del].claude_cooldown_blocked)
+                self.assertFalse(by_n4[d_just_del].selected)
+                self.assertNotIn(d_just_del, {s.uuid for s in mod.build_menu_snapshot([rep_n4]).deep_targets})
+            bf.unlink()
+
+        # (5) N5: Claude-only owner_mismatch_error must NOT disable Antigravity in MenuSnapshot!
+        _, agy_reps = mod.build_plan(self.t3_home, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True)
+        rep_n4.owner_mismatch_error = "owned by root"
+        snap_mixed = mod.build_menu_snapshot(agy_reps + [rep_n4])
+        self.assertIsNone(snap_mixed.owner_mismatch_error)
+        self.assertEqual(snap_mixed.claude_owner_mismatch_error, "owned by root")
+        self.assertTrue(any(s.kind != "claude" for s in snap_mixed.std_targets))
+        self.assertFalse(any(s.kind == "claude" for s in snap_mixed.std_targets))
+        self.assertFalse(any(s.kind == "claude" for s in snap_mixed.deep_targets))
+
+        # (6) Flash #6: Empty default Claude home with multi-home config still surfaces multi-home warning!
+        empty_claude = self.tmp / "empty_claude"
+        empty_claude.mkdir()
+        (self.t3_home / "userdata" / "settings.json").write_text(
+            json.dumps({
+                "providerInstances": {
+                    "c1": {"driver": "claudeAgent", "enabled": True},
+                    "c2": {"driver": "claudeAgent", "enabled": True, "config": {"homePath": str(self.claude_home)}},
+                }
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(empty_claude)}):
+            rep_empty, _ = mod.build_claude_plan(
+                self.t3_home, claude_enabled=False, include_superseded=False,
+                strict_circuit_breaker=False, tr=mod.Translator("en"),
+            )
+        self.assertIsNotNone(rep_empty)
+        self.assertTrue(any("Multiple Claude" in w for w in rep_empty.claude_info_warnings))
+
+
+if __name__ == "__main__":
+    unittest.main()
