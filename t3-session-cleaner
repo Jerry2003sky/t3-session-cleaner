@@ -178,6 +178,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_off": "未开启",
         "auto_idle": "未在运行",
         "auto_unknown": "无法确认",
+        "auto_bad": "设置有误",
         "auto_daily": "每天 {t}",
         "auto_every": "每 {h} 小时",
         "auto_mode": "运行方式",
@@ -493,6 +494,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_off": "Off",
         "auto_idle": "Not running",
         "auto_unknown": "Unknown",
+        "auto_bad": "Invalid settings",
         "auto_daily": "daily {t}",
         "auto_every": "every {h}h",
         "auto_mode": "Run",
@@ -5291,7 +5293,8 @@ def run_interactive_menu(
         )
         auto_stat = _auto_state_text(auto_job, tr)
         if auto_job.state == "on" and auto_job.command:
-            auto_stat = _auto_when(_auto_settings_or_default(auto_job.config_dir), tr)
+            auto_cfg = _auto_settings_or_none(auto_job.config_dir)
+            auto_stat = _auto_when(auto_cfg, tr) if auto_cfg else tr("auto_bad")
         # Remote runs never write settings on the host.
         auto_items = [] if is_remote_ssh_session() else [("auto", tr("act_auto"), tr("act_auto_desc"), ("", auto_stat), True)]
         return [
@@ -6023,11 +6026,11 @@ def load_auto_settings(config_dir: Path) -> AutoSettings:
     return AutoSettings(**raw)
 
 
-def _auto_settings_or_default(config_dir: Path) -> AutoSettings:
+def _auto_settings_or_none(config_dir: Path) -> Optional[AutoSettings]:
     try:
         return load_auto_settings(config_dir)
     except (OSError, ValueError):
-        return AutoSettings()
+        return None
 
 
 def _scheduler_run(name: str, *args: str) -> "subprocess.CompletedProcess[str]":
@@ -6336,9 +6339,7 @@ def _auto_warnings(job: AutoJob, t3_home: Path, tr: Translator) -> List[str]:
     if not job.command:
         return out + [tr("auto_warn_file")]
     out += [tr("auto_warn_missing", path=escape_display_path(p)) for p in job.command[:2] if not os.path.exists(p)]
-    try:
-        load_auto_settings(job.config_dir)
-    except (OSError, ValueError):
+    if _auto_settings_or_none(job.config_dir) is None:
         out.append(tr("auto_r_settings"))
     if job.command[5] != str(t3_home.resolve()):
         out.append(tr("auto_warn_home", path=escape_display_path(job.command[5])))
@@ -6350,9 +6351,10 @@ def _auto_warnings(job: AutoJob, t3_home: Path, tr: Translator) -> List[str]:
 def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) -> int:
     if action == "run":
         return run_auto_clean(t3_home, st, tr)
-    settings = _auto_settings_or_default(read_auto_job().config_dir)
+    settings = _auto_settings_or_none(read_auto_job().config_dir)
     try:
         if action == "on":
+            settings = settings or AutoSettings()
             enable_auto_clean(settings, t3_home, tr)
             print(f"{st.green('✓')} {tr('auto_saved', when=_auto_when(settings, tr))}")
             for key in ("auto_note_trash", "auto_note_usage"):
@@ -6369,16 +6371,17 @@ def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) 
         return 1
     job = read_auto_job()
     if action == "status":
-        when = f" · {_auto_when(settings, tr)}" if job.command else ""
+        when = f" · {_auto_when(settings, tr)}" if job.command and settings else ""
         print(tr("act_auto").rstrip("…") + tr("colon") + _auto_state_text(job, tr) + when)
-    if job.command:
+    if job.command and settings:
         scope = [tr("m_del_old")]
         scope += [tr(k) for k, on in (("m_super", settings.superseded), ("m_unknown", settings.unknown), ("m_index", settings.index)) if on]
         cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_24")
         print("  " + tr("auto_scope", what=" · ".join(scope) + f" ({cooldown})"))
+    if job.command:
         print("  " + tr("auto_home", path=escape_display_path(job.command[5])))
-        if job.state == "on":
-            print("  " + tr("auto_next", t=_auto_next_run(settings)))
+    if job.command and settings and job.state == "on":
+        print("  " + tr("auto_next", t=_auto_next_run(settings)))
     print("  " + _auto_last_line(job.config_dir, tr))
     for warn in _auto_warnings(job, t3_home if action == "on" or not job.command else Path(job.command[5]), tr):
         print(f"  {st.yellow('⚠ ' + warn)}")
@@ -6388,7 +6391,8 @@ def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) 
 def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[str, str]]:
     """Settings page; returns a notice for the home page after a change, else None."""
     job = read_auto_job()
-    saved = _auto_settings_or_default(job.config_dir)
+    loaded = _auto_settings_or_none(job.config_dir)
+    saved = loaded or AutoSettings()
     draft = AutoSettings(**vars(saved))
     cursor, error = 0, ""
 
@@ -6432,7 +6436,7 @@ def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[s
         info = [_auto_last_line(job.config_dir, tr)]
         if job.state == "off":
             info += [tr("auto_note_trash"), tr("auto_note_usage")]
-        elif job.state == "on" and job.command:
+        elif job.state == "on" and job.command and loaded:
             info.insert(0, tr("auto_next", t=_auto_next_run(saved)))
         warns = [error] if error else _auto_warnings(job, t3_home, tr)
         head = ["", box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("act_auto").rstrip("…")), state)]

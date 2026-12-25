@@ -252,7 +252,7 @@ class TestSchedule(AutoCleanCase):
     def _shell_ids(count: int):
         return tuple(f"33333333-3333-3333-3333-{i:012d}" for i in range(count))
 
-    # ---- what a scheduled run cleans
+    # What a scheduled run cleans
 
     def test_run_follows_the_saved_settings_only(self):
         for i, (flags, expected) in enumerate((
@@ -461,7 +461,7 @@ class TestSchedule(AutoCleanCase):
         self.assertTrue(all((acps[0] / "conversations" / f"{u}.db").exists() for u in deleted))
         self.assertFalse((acps[0].parent / ".t3-clean-staging").exists())
 
-    # ---- registering the job
+    # Registering the job
 
     def test_cli_on_status_off_roundtrip(self):
         t = self.root / "t cli"
@@ -777,7 +777,7 @@ class TestSchedule(AutoCleanCase):
                 mock.patch.object(mod.sys, "_base_executable", str(venv / "bin" / "python3"), create=True):
             self.assertEqual(mod._auto_command(self.root)[0], str(real / "bin" / "python3"))
 
-    # ---- settings page
+    # Settings page
 
     def test_tui_page_saves_reports_and_turns_off(self):
         t = self.root / "t_tui"
@@ -843,6 +843,36 @@ class TestSchedule(AutoCleanCase):
                     self.assertBoxAligned(cap, 74, lang)
                     self.assertLessEqual(len(cap.split("\x1b[H")[-1].split("\n")), 20)
                 self.assertFalse(any(p.exists() for p in mod._auto_job_files()))
+
+    def test_unusable_settings_are_not_shown_as_the_default_plan(self):
+        t = self.root / "t_bad"
+        base.make_fixture(t)
+        mod.enable_auto_clean(mod.AutoSettings(mode="interval", every=3), t, self.tr)
+        for data in ("{", None):
+            if data is None:
+                (self.cfg / "schedule.json").unlink()
+            else:
+                (self.cfg / "schedule.json").write_text(data, encoding="utf-8")
+            for lang in ("zh", "en"):
+                with self.subTest(data=data, lang=lang):
+                    tr = mod.Translator(lang)
+                    plan = (tr("auto_daily", t="12:00"), tr("auto_next", t=""), tr("auto_scope", what=""))
+                    res = self._cli("--schedule", "status", "--lang", lang)
+                    self.assertEqual(res.returncode, 0)
+                    self.assertIn(tr("auto_r_settings"), res.stdout)
+                    self.assertIn(str(t.resolve()), res.stdout)
+                    for text in plan:
+                        self.assertNotIn(text, res.stdout)
+                    rc, caps = base.run_pty(
+                        [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=74, rows=20,
+                        steps=[(b"jjjjj", tr("auto_bad")), (b"\r", tr("auto_turn_off")), b"\x1b", b"\x1b"],
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertNotIn(plan[0], caps[1])
+                    self.assertNotIn(plan[1], caps[2])
+                    for cap in caps[1:3]:
+                        self.assertBoxAligned(cap, 74, lang)
+                        self.assertLessEqual(len(cap.split("\x1b[H")[-1].split("\n")), 20)
 
     def test_tui_page_reports_a_failed_registration(self):
         t = self.root / "t_tui_fail"
