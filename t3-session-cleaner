@@ -61,7 +61,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from xml.parsers.expat import ExpatError
 
-__version__ = "0.6.2"
+__version__ = "0.6.3"
 
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 STRICT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -3196,17 +3196,22 @@ def trash_profile_bundle(
 
 def verify_summaries_contract(conn: sqlite3.Connection) -> None:
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
-    if tables != ["conversation_summaries"]:
+    if "conversation_summaries" not in tables or set(tables) - {"conversation_summaries", "summarystore_meta"}:
         clean_tables = ", ".join(sanitize_display_text(t) for t in tables) or "none"
         raise ContractError(
             f"conversation_summaries.db has unexpected tables ({clean_tables}); "
             "skipped index prune to protect data integrity."
         )
+    # agy keeps its summary schema version in this key/value table; extra columns could tie it to sessions.
+    if "summarystore_meta" in tables:
+        meta_cols = [(r[1], r[2].upper(), r[5]) for r in conn.execute("PRAGMA table_info(summarystore_meta)").fetchall()]
+        if meta_cols != [("key", "TEXT", 1), ("value", "TEXT", 0)]:
+            raise ContractError("conversation_summaries.db has unexpected summarystore_meta columns; skipped index prune.")
     triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()]
     if triggers:
         clean_triggers = ", ".join(sanitize_display_text(t) for t in triggers)
         raise ContractError(f"conversation_summaries.db contains trigger(s) ({clean_triggers}); skipped index prune.")
-    if conn.execute("PRAGMA foreign_key_list(conversation_summaries)").fetchall():
+    if any(conn.execute(f"PRAGMA foreign_key_list({t})").fetchall() for t in tables):
         raise ContractError("conversation_summaries.db has foreign key constraints; skipped index prune.")
 
 

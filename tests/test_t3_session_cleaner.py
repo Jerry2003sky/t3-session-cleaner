@@ -215,6 +215,43 @@ def make_fixture(
     return acp_dirs, [u for u, _ in del_uuids]
 
 
+# conversation_summaries.db as created by agy before summary schema v4, and the v4 upgrade that agy 1.6.4 applies.
+AGY_SUMMARIES_DDL = """
+CREATE TABLE conversation_summaries (
+    conversation_id text, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+    step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+    status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '', project_id text NOT NULL DEFAULT '',
+    agent_name text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '',
+    nesting_depth integer NOT NULL DEFAULT 0, battle_id text NOT NULL DEFAULT '',
+    winning_conversation_id text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT 0,
+    killed numeric NOT NULL DEFAULT 0, last_user_input_time datetime NOT NULL,
+    last_user_input_step_index integer NOT NULL DEFAULT -1, app_data_dir text NOT NULL DEFAULT '',
+    raw_summary blob, group_id text NOT NULL DEFAULT '', PRIMARY KEY (conversation_id)
+);
+CREATE INDEX idx_conversation_summaries_last_user_input_time ON conversation_summaries (last_user_input_time);
+"""
+AGY_SUMMARIES_V4_UPGRADE = """
+ALTER TABLE conversation_summaries ADD COLUMN non_top_level NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE conversation_summaries ADD COLUMN pinned NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE conversation_summaries ADD COLUMN coordinator NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE conversation_summaries ADD COLUMN has_waiting_steps NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE conversation_summaries ADD COLUMN spawner_conversation_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_conversation_summaries_recency
+    ON conversation_summaries (last_modified_time DESC, conversation_id ASC);
+CREATE INDEX idx_conversation_summaries_top_level_recency
+    ON conversation_summaries (last_modified_time DESC, conversation_id ASC) WHERE non_top_level = 0;
+CREATE INDEX idx_conversation_summaries_spawner_recency
+    ON conversation_summaries (spawner_conversation_id, last_modified_time DESC, conversation_id ASC)
+    WHERE spawner_conversation_id != '';
+CREATE INDEX idx_conversation_summaries_exempt_recency
+    ON conversation_summaries (last_modified_time DESC, conversation_id ASC, non_top_level)
+    WHERE (pinned = 1 OR coordinator = 1 OR (has_waiting_steps = 1 OR (killed = 0 AND (not_fully_idle = 1
+    OR status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_BUSY', 'CASCADE_RUN_STATUS_CANCELING')))));
+CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO summarystore_meta VALUES ('v4_backfill_pending', '1'), ('schema_version', '4');
+"""
+
+
 def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -519,6 +556,89 @@ class TestT3SessionCleaner(unittest.TestCase):
         c0 = sqlite3.connect(acps[0] / "conversation_summaries.db")
         self.assertEqual(c0.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
         c0.close()
+
+    def test_agy_v4_summaries_prune_backup_and_restore(self):
+        active, orphan = "11111111-1111-1111-1111-111111111111", "33333333-3333-3333-3333-000000000001"
+        meta = {"v4_backfill_pending": "1", "schema_version": "4"}
+
+        def query(db, sql):
+            with closing(sqlite3.connect(db)) as conn:
+                return conn.execute(sql).fetchall()
+
+        for backed_up_before_upgrade in (False, True):
+            with self.subTest(backed_up_before_upgrade=backed_up_before_upgrade):
+                shutil.rmtree(self.trash_dir, ignore_errors=True)
+                self.trash_dir.mkdir()
+                t = self.root / f"t_v4_{backed_up_before_upgrade}"
+                acps, _ = make_fixture(t, del_sizes=())
+                sdb = acps[0] / "conversation_summaries.db"
+                with closing(sqlite3.connect(sdb)) as conn:
+                    conn.executescript("DROP TABLE conversation_summaries;" + AGY_SUMMARIES_DDL)
+                    conn.executemany(
+                        "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, "
+                        "workspace_uris, last_user_input_time) VALUES (?, ?, ?, '2026-11-25', '[]', '2026-11-25')",
+                        [(active, "Active", 5), (orphan, "", 0)],
+                    )
+                    conn.commit()
+                    if not backed_up_before_upgrade:
+                        conn.executescript(AGY_SUMMARIES_V4_UPGRADE)
+                        conn.execute("UPDATE conversation_summaries SET non_top_level = 1 WHERE conversation_id = ?", (orphan,))
+                        conn.commit()
+
+                r = subprocess.run(
+                    [str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries", "--skip-lsof"],
+                    env=self.env, capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(query(sdb, "SELECT conversation_id FROM conversation_summaries"), [(active,)], r.stdout)
+                (backup,) = self.trash_dir.glob("t3-session-cleaner-summaries-backup-*")
+                self.assertEqual(len(query(backup / "conversation_summaries.db", "SELECT 1 FROM conversation_summaries")), 2)
+                if backed_up_before_upgrade:
+                    with closing(sqlite3.connect(sdb)) as conn:
+                        conn.executescript(AGY_SUMMARIES_V4_UPGRADE)
+                else:
+                    for db in (sdb, backup / "conversation_summaries.db"):
+                        self.assertEqual(dict(query(db, "SELECT key, value FROM summarystore_meta")), meta)
+
+                r = subprocess.run(["/bin/sh", str(backup / "restore.sh")], env=self.env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(
+                    dict(query(sdb, "SELECT conversation_id, non_top_level FROM conversation_summaries")),
+                    {active: 0, orphan: 0 if backed_up_before_upgrade else 1},
+                )
+                self.assertEqual(dict(query(sdb, "SELECT key, value FROM summarystore_meta")), meta)
+                self.assertEqual(query(sdb, "PRAGMA integrity_check"), [("ok",)])
+
+    def test_summaries_contract_accepts_only_known_meta_table(self):
+        main = "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY);"
+        meta = "CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        cases = (
+            (main, None),
+            (main + meta, None),
+            (main + "CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT);", None),
+            (meta, "unexpected tables"),
+            (main + meta + "CREATE TABLE conversation_parents (conversation_id TEXT);", "unexpected tables"),
+            (main + "CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY, value TEXT, conversation_id TEXT);", "summarystore_meta columns"),
+            (main + "CREATE TABLE summarystore_meta (key TEXT, value TEXT);", "summarystore_meta columns"),
+            (main + "CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY, value BLOB);", "summarystore_meta columns"),
+            (
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent TEXT REFERENCES conversation_summaries);" + meta,
+                "foreign key",
+            ),
+            (
+                main + "CREATE TABLE summarystore_meta (key TEXT PRIMARY KEY REFERENCES conversation_summaries ON DELETE CASCADE, value TEXT);",
+                "foreign key",
+            ),
+            (main + meta + "CREATE TRIGGER trg AFTER DELETE ON summarystore_meta BEGIN SELECT 1; END;", "trigger"),
+        )
+        for ddl, error in cases:
+            with self.subTest(ddl=ddl), closing(sqlite3.connect(":memory:")) as conn:
+                conn.executescript(ddl)
+                if error is None:
+                    mod.verify_summaries_contract(conn)
+                else:
+                    with self.assertRaisesRegex(mod.ContractError, error):
+                        mod.verify_summaries_contract(conn)
 
     def test_tui_csi_immunity_sigwinch_refresh_and_alignment(self):
         t = self.root / "t_tui"
