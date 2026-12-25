@@ -412,9 +412,205 @@ class TestSchedule(AutoCleanCase):
         with mock.patch.object(mod, "trash_profile_bundle", side_effect=OSError("disk full")):
             self.assertEqual(self._run(t), 1)
         self.assertEqual(self._last()["state"], "trash")
+        self.assertIn("OSError", self._last()["err_diag"])
+        self.assertNotIn("disk full", self._last()["err_diag"])
         with mock.patch.object(mod, "prune_summaries_db", side_effect=OSError("disk full")):
             self.assertEqual(self._run(t), 1)
         self.assertEqual((self._last()["state"], self._last()["sessions"] > 0), ("index", True))
+        self.assertIn("OSError", self._last()["err_diag"])
+
+    def test_last_error_survives_success_and_shows_in_status_and_tui(self):
+        t = self.root / "t_err_keep"
+        base.make_fixture(t)
+        self._settings()
+        with mock.patch.object(mod, "trash_profile_bundle", side_effect=OSError(mod.errno.ENOSPC, "CANARY_SECRET_PATH")):
+            self.assertEqual(self._run(t), 1)
+        first = self._last()
+        self.assertIn("OSError(ENOSPC)", first["err_diag"])
+        self.assertNotIn("CANARY_SECRET_PATH", first["err_diag"])
+        # A later successful run clears "last run" state to done, yet preserves the most recent error.
+        self.assertEqual(self._run(t), 0)
+        after = self._last()
+        self.assertEqual(after["state"], "done")
+        self.assertEqual((after["err_at"], after["err_diag"]), (first["err_at"], first["err_diag"]))
+        mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+        for lang in ("zh", "en"):
+            with self.subTest(lang=lang):
+                tr = mod.Translator(lang)
+                st_res = self._cli("--schedule", "status", "--lang", lang)
+                self.assertEqual(st_res.returncode, 0)
+                self.assertIn(first["err_diag"], st_res.stdout)
+                rc, caps = base.run_pty(
+                    [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=74, rows=20,
+                    steps=[(b"j", "❯ " + tr("act_auto")), (b"\r", "OSError(ENOSPC)"), b"\x1b", b"\x1b"],
+                )
+                self.assertEqual(rc, 0)
+                self.assertBoxAligned(caps[2], 74, lang)
+                self.assertLessEqual(len(caps[2].split("\x1b[H")[-1].split("\n")), 20)
+        # Tampered, overflow, and deeply nested schedule-last.json values are rejected safely.
+        for bad in (
+            {"err_at": True, "err_diag": "0.7.0 | ok"},
+            {"err_at": float("nan"), "err_diag": "0.7.0 | ok"},
+            {"err_at": 1e20, "err_diag": "0.7.0 | ok"},
+            {"err_at": time.time(), "err_diag": "\x1b[31mbad"},
+            {"err_at": time.time(), "err_diag": "中文"},
+        ):
+            (self.cfg / "schedule-last.json").write_text(json.dumps({**after, **bad}), encoding="utf-8")
+            self.assertIsNone(mod._auto_last_error_line(self.cfg, self.tr))
+        (self.cfg / "schedule-last.json").write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+        self.assertIsNone(mod._read_auto_error(self.cfg))
+        self.assertEqual(self._run(t), 0)
+
+    def test_previous_error_preserved_on_busy_partial_and_tui_max_warnings(self):
+        t = self.root / "t_err_preserve"
+        base.make_fixture(t)
+        self._settings()
+        with mock.patch.object(mod, "trash_profile_bundle", side_effect=OSError(mod.errno.EIO, "io")):
+            self.assertEqual(self._run(t), 1)
+        saved_err = (self._last()["err_at"], self._last()["err_diag"])
+        # busy (lock held) must not overwrite err_*.
+        with mock.patch.object(mod, "_run_cleanup", return_value=mod.CleanupOutcome(exit_code=1, has_errors=True, lock_busy=True)):
+            self.assertEqual(self._run(t), 1)
+        self.assertEqual((self._last()["state"], self._last()["err_at"], self._last()["err_diag"]), ("busy", *saved_err))
+        # partial skip without probe error must not overwrite err_*.
+        with mock.patch.object(mod, "_run_cleanup", return_value=mod.CleanupOutcome(exit_code=0, has_warnings=True)):
+            self.assertEqual(self._run(t), 0)
+        self.assertEqual((self._last()["state"], self._last()["err_at"], self._last()["err_diag"]), ("partial", *saved_err))
+        # reverify lsof_error records probe diagnostic in err_diag.
+        with mock.patch.object(mod, "_run_cleanup", return_value=mod.CleanupOutcome(exit_code=0, has_warnings=True, probe_diag=mod.format_diag(code="probe"))):
+            self.assertEqual(self._run(t), 0)
+        self.assertIn(" | probe", self._last()["err_diag"])
+        # Concurrent run writing an error while this run is busy/succeeding is preserved on final write.
+        concurrent_diag = "0.7.0 | darwin 27.3.0 arm64 | py 3.12.7 | sqlite 3.45.3 | probe"
+
+        def write_concurrent(*_a, **_kw):
+            (self.cfg / "schedule-last.json").write_text(
+                json.dumps({"started": time.time(), "state": "error", "sessions": 0, "bytes": 0, "rows": 0,
+                            "err_at": time.time(), "err_diag": concurrent_diag}),
+                encoding="utf-8",
+            )
+            return mod.CleanupOutcome(exit_code=0)
+
+        with mock.patch.object(mod, "_run_cleanup", side_effect=write_concurrent):
+            self.assertEqual(self._run(t), 0)
+        self.assertEqual(self._last()["err_diag"], concurrent_diag)
+        # Fixed diagnostic codes: settings, owner, staging.
+        (self.cfg / "schedule.json").write_text("{", encoding="utf-8")
+        self.assertEqual(self._run(t), 2)
+        self.assertTrue(self._last()["err_diag"].endswith(" | settings"))
+        self._settings()
+        with mock.patch.object(mod, "inspect_owner_mismatch", return_value="uid mismatch"):
+            self.assertEqual(self._run(t), 2)
+        self.assertTrue(self._last()["err_diag"].endswith(" | owner"))
+        t_stg = self.root / "t_stg_code"
+        acps_s, _ = base.make_fixture(t_stg, del_sizes=())
+        (acps_s[0].parent / ".t3-clean-staging" / "bundle").mkdir(parents=True)
+        self.assertEqual(self._run(t_stg), 0)
+        self.assertTrue(self._last()["err_diag"].endswith(" | staging"))
+        # 74x20 settings page with 200-char err_diag + multiple warnings stays aligned and <= 20 rows.
+        long_diag = "0.7.0 | darwin 27.3.0 arm64 | py 3.12.7 | sqlite 3.45.3 | ContractError | " + "x" * 130
+        (self.cfg / "schedule-last.json").write_text(
+            json.dumps({**self._last(), "err_diag": long_diag[:200]}), encoding="utf-8"
+        )
+        other = self.root / "other_home"
+        base.make_fixture(other)
+        mod.enable_auto_clean(mod.AutoSettings(), other, self.tr)
+        rc, caps = base.run_pty(
+            [sys.executable, str(self.script), "--t3-home", str(t), "--lang", "zh"], self.env, cols=74, rows=20,
+            steps=[(b"jjjjj", "❯ " + mod.Translator("zh")("act_auto")), (b"\r", "ContractError"), b"\x1b", b"\x1b"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertBoxAligned(caps[2], 74, "zh")
+        self.assertLessEqual(len(caps[2].split("\x1b[H")[-1].split("\n")), 20)
+
+    def test_mixed_profile_failures_and_idx_schema_contract(self):
+        # Combo A: profile 1 read error (symlink) + profile 2 index contract error -> state=contract with ContractError.
+        t1 = self.root / "t_mix_a"
+        acps1, _ = base.make_fixture(t1, del_sizes=(), orphan_ids=self._shell_ids(20), multi_profile=True)
+        dummy = self.root / "sym_target"
+        dummy.write_bytes(b"")
+        (acps1[0] / "conversation_summaries.db").unlink()
+        (acps1[0] / "conversation_summaries.db").symlink_to(dummy)
+        conn1 = mod.sqlite3.connect(acps1[1] / "conversation_summaries.db")
+        conn1.execute("CREATE TABLE extra_tbl_b (k TEXT)")
+        conn1.commit()
+        conn1.close()
+        self._settings()
+        self.assertEqual(self._run(t1), 0)
+        last1 = self._last()
+        self.assertEqual(last1["state"], "contract")
+        self.assertIn("ContractError", last1["err_diag"])
+        self.assertIn("extra_tbl_b", last1["err_diag"])
+        self.assertNotIn("idx_symlink", last1["err_diag"])
+
+        # Combo B: profile 1 index contract error + profile 2 OSError(ENOSPC) -> state=index with OSError(ENOSPC).
+        t2 = self.root / "t_mix_b"
+        acps2, _ = base.make_fixture(t2, del_sizes=(), orphan_ids=self._shell_ids(20), multi_profile=True)
+        conn2 = mod.sqlite3.connect(acps2[0] / "conversation_summaries.db")
+        conn2.execute("CREATE TABLE extra_tbl_a (k TEXT)")
+        conn2.commit()
+        conn2.close()
+        real_prune = mod.prune_summaries_db
+
+        def fail_second(acp_dir, *a, **kw):
+            if acp_dir == acps2[1]:
+                raise OSError(mod.errno.ENOSPC, "full")
+            return real_prune(acp_dir, *a, **kw)
+
+        with mock.patch.object(mod, "prune_summaries_db", side_effect=fail_second):
+            self.assertEqual(self._run(t2), 1)
+        last2 = self._last()
+        self.assertEqual(last2["state"], "index")
+        self.assertIn("OSError(ENOSPC)", last2["err_diag"])
+        self.assertNotIn("extra_tbl_a", last2["err_diag"])
+
+        # Missing conversation_id column in conversation_summaries.db -> state=contract with idx_schema.
+        t3 = self.root / "t_idx_schema"
+        acps3, _ = base.make_fixture(t3, del_sizes=())
+        sdb3 = acps3[0] / "conversation_summaries.db"
+        sdb3.unlink()
+        conn3 = mod.sqlite3.connect(sdb3)
+        conn3.execute("CREATE TABLE conversation_summaries (id TEXT)")
+        conn3.commit()
+        conn3.close()
+        self.assertEqual(self._run(t3), 0)
+        last3 = self._last()
+        self.assertEqual(last3["state"], "contract")
+        self.assertIn("idx_schema", last3["err_diag"])
+        self.assertIn("cols=id", last3["err_diag"])
+
+    def test_index_contract_failure_is_distinct_from_partial_skip(self):
+        t = self.root / "t_idx_contract"
+        acps, _ = base.make_fixture(t, del_sizes=(), orphan_ids=self._shell_ids(20))
+        conn = mod.sqlite3.connect(acps[0] / "conversation_summaries.db")
+        conn.execute("CREATE TABLE future_agy_meta (k TEXT)")
+        conn.commit()
+        conn.close()
+        self._settings()
+        self.assertEqual(self._run(t), 0)
+        last = self._last()
+        self.assertEqual(last["state"], "contract")
+        self.assertIn("ContractError", last["err_diag"])
+        self.assertIn("future_agy_meta", last["err_diag"])
+        self.assertIn("index format changed", mod._auto_last_line(self.cfg, self.tr))
+
+    def test_invalid_utf8_summary_title_never_leaks_into_schedule_last(self):
+        t = self.root / "t_bad_utf8"
+        acps, _ = base.make_fixture(t, del_sizes=())
+        conn = mod.sqlite3.connect(acps[0] / "conversation_summaries.db")
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, step_count) VALUES (?, CAST(? AS TEXT), 1)",
+            ("55555555-5555-4555-8555-000000000001", b"SECRET_PRIVATE_TITLE_\xff\xfe"),
+        )
+        conn.commit()
+        conn.close()
+        self._settings()
+        self.assertEqual(self._run(t), 0)
+        raw_txt = (self.cfg / "schedule-last.json").read_text(encoding="utf-8")
+        self.assertNotIn("SECRET_PRIVATE_TITLE", raw_txt)
+        last = json.loads(raw_txt)
+        self.assertEqual(last["state"], "attention")
+        self.assertIn("OperationalError", last["err_diag"])
 
     def test_unwritable_config_directory_is_a_failure(self):
         t = self.root / "t_readonly"

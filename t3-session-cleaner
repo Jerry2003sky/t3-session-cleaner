@@ -203,6 +203,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_next": "下次运行：{t}",
         "auto_last": "上次运行：{t} · {what}",
         "auto_last_none": "上次运行：暂无记录",
+        "auto_last_err": "最近故障：{t} · {diag}",
+        "diag_copy": "报障请复制：{line}",
         "auto_home": "数据目录：{path}",
         "auto_scope": "清理范围：{what}",
         "auto_r_running": "正在运行",
@@ -216,6 +218,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_r_busy": "另一个清理正在进行，已跳过",
         "auto_r_interrupted": "被中断",
         "auto_r_attention": "有遗留问题未处理；请用 -n 预览查看",
+        "auto_r_contract": "索引结构不符，已跳过索引清理；请检查版本更新",
         "auto_r_trash": "移入废纸篓失败；请手动清理一次查看原因",
         "auto_r_index_err": "清理索引失败；请手动清理索引查看原因",
         "auto_r_error": "运行出错；请手动清理一次查看原因",
@@ -519,6 +522,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_next": "Next run: {t}",
         "auto_last": "Last run: {t} · {what}",
         "auto_last_none": "Last run: none yet",
+        "auto_last_err": "Last error: {t} · {diag}",
+        "diag_copy": "Report code: {line}",
         "auto_home": "Data root: {path}",
         "auto_scope": "Cleans: {what}",
         "auto_r_running": "running now",
@@ -532,6 +537,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_r_busy": "skipped, another cleanup was running",
         "auto_r_interrupted": "interrupted",
         "auto_r_attention": "a leftover problem needs attention; preview with -n",
+        "auto_r_contract": "index format changed, index prune skipped; check for an update",
         "auto_r_trash": "could not move files to the Trash; clean once by hand to see why",
         "auto_r_index_err": "index pruning failed; prune the index by hand to see why",
         "auto_r_error": "failed; clean once by hand to see why",
@@ -778,7 +784,7 @@ def load_saved_lang() -> str:
         data = json.loads(config_file_path().read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("lang") in MESSAGES:
             return str(data["lang"])
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         pass
     return detect_default_lang()
 
@@ -816,6 +822,63 @@ class Translator:
 
 class ContractError(RuntimeError):
     """Raised when local T3 or Antigravity storage violates the verified schema contract."""
+
+    def __init__(self, msg: str, *, diag: str = "") -> None:
+        super().__init__(msg)
+        self.diag = diag
+
+
+DIAG_TOK_RE = re.compile(r"[A-Za-z0-9_.:=+-]{1,40}")
+DIAG_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}")
+
+
+def _diag_items(tag: str, items: Iterable[str]) -> str:
+    xs = [x if DIAG_TOK_RE.fullmatch(x) and not DIAG_UUID_RE.search(x) else "?" for x in items]
+    return f"{tag}={','.join(xs[:4] + ([f'+{len(xs) - 4}'] if len(xs) > 4 else [])) or 'none'}"
+
+
+def format_diag(exc: Optional[BaseException] = None, *, code: str = "", hint: str = "") -> str:
+    """Build a privacy-safe allowlisted one-line diagnostic string without exception text or paths."""
+    rel = re.match(r"\d+(?:\.\d+){0,2}", platform.release())
+    os_s = " ".join(p for p in (sys.platform[:12], rel.group(0) if rel else "", platform.machine()[:16]) if DIAG_TOK_RE.fullmatch(p))
+    parts = [f"{__version__} | {os_s} | py {platform.python_version()} | sqlite {sqlite3.sqlite_version}"]
+    frames: List[str] = []
+    if exc is not None:
+        chain, cur = [], exc
+        while cur and cur not in chain and len(chain) < 8:
+            chain.append(cur)
+            cur = cur.__cause__ or (None if cur.__suppress_context__ else cur.__context__)
+        root = chain[-1]
+        rn = type(root).__name__
+        name = (rn if DIAG_TOK_RE.fullmatch(rn) else "Error") + (
+            f"({errno.errorcode.get(root.errno, root.errno)})" if isinstance(root, OSError) and isinstance(root.errno, int) else ""
+        )
+        parts.append(name)
+        sf = format_diag.__code__.co_filename
+        for item in chain:
+            tb = item.__traceback__
+            while tb:
+                if tb.tb_frame.f_code.co_filename == sf:
+                    loc = f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}"
+                    if not frames or frames[-1] != loc:
+                        frames.append(loc)
+                tb = tb.tb_next
+        hint = hint or next((getattr(e, "diag", "") for e in chain if getattr(e, "diag", "")), "")
+    elif DIAG_TOK_RE.fullmatch(code) and not DIAG_UUID_RE.search(code):
+        parts.append(code)
+    if hint and re.fullmatch(r"[A-Za-z0-9_.:=+, ?-]+", hint) and not DIAG_UUID_RE.search(hint):
+        parts.append(hint[:96])
+    if frames:
+        parts.append(" > ".join(frames[-6:]))
+    return " | ".join(parts)[:220]
+
+
+def _print_cli_err(exc: Exception, st: Style, tr: Translator, *, msg: str = "") -> int:
+    is_c = isinstance(exc, ContractError)
+    print(f"{st.bold_red('ERROR (fail-closed): ' if is_c else 'ERROR: ')}{sanitize_message_text(msg or str(exc))}", file=sys.stderr)
+    if not isinstance(exc, OwnerMismatchError):
+        print(f"  {st.dim(tr('diag_copy', line=format_diag(exc)))}", file=sys.stderr)
+    return 2 if is_c else 1
 
 
 class OwnerMismatchError(ContractError):
@@ -934,6 +997,7 @@ class ProfileReport:
     disk_ids: Set[str] = field(default_factory=set)
     staging_error: Optional[str] = None
     summaries_read_error: Optional[str] = None
+    summaries_read_diag: Optional[str] = None
     proc_checked: bool = False
     proc_in_use: bool = False
     proc_error: Optional[str] = None
@@ -953,6 +1017,10 @@ class CleanupOutcome:
     has_errors: bool = False
     lock_busy: bool = False
     failed_stage: str = ""  # trash | index
+    error_diag: str = ""
+    contract_diag: str = ""
+    probe_diag: str = ""
+    diag_lines: List[str] = field(default_factory=list)
     stdout_lines: List[str] = field(default_factory=list)
     stderr_lines: List[str] = field(default_factory=list)
     display_items: List[Tuple[str, str]] = field(default_factory=list)
@@ -1362,7 +1430,8 @@ def _find_state_db(userdata_dir: Path) -> Path:
     if unknown_dbs:
         raise ContractError(
             f"Detected unsupported/newer T3 state DB(s): {', '.join(unknown_dbs)}. "
-            "Refusing to run to protect active sessions."
+            "Refusing to run to protect active sessions.",
+            diag=_diag_items("db", unknown_dbs),
         )
 
     db_path = userdata_dir / "statev2.sqlite"
@@ -1374,13 +1443,18 @@ def _find_state_db(userdata_dir: Path) -> Path:
 def _verify_t3_schema(conn: sqlite3.Connection, db_path: Path) -> None:
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     for table, required_cols in REQUIRED_SCHEMA.items():
+        short = table[17:] if table.startswith("orchestration_v2_") else table
         if table not in tables:
-            raise ContractError(f"Missing required table '{table}' in {db_path}; refusing to clean.")
+            raise ContractError(
+                f"Missing required table '{table}' in {db_path}; refusing to clean.",
+                diag=_diag_items("missing_table", [short]),
+            )
         actual_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
         missing = sorted(required_cols - actual_cols)
         if missing:
             raise ContractError(
-                f"Table '{table}' missing required column(s): {', '.join(missing)}; refusing to clean."
+                f"Table '{table}' missing required column(s): {', '.join(missing)}; refusing to clean.",
+                diag=_diag_items(f"missing_col:{short}", missing),
             )
 
 
@@ -1625,25 +1699,25 @@ def discover_antigravity_profiles(userdata_dir: Path) -> List[Tuple[str, Path]]:
     return out
 
 
-def read_summary_index(acp_dir: Path) -> Tuple[bool, Dict[str, SummaryRow], Optional[str]]:
+def read_summary_index(acp_dir: Path) -> Tuple[bool, Dict[str, SummaryRow], Optional[str], Optional[str]]:
     sdb = acp_dir / "conversation_summaries.db"
     try:
         st = sdb.lstat()
     except FileNotFoundError:
-        return False, {}, None
+        return False, {}, None, None
     except OSError as exc:
-        return True, {}, sanitize_display_text(str(exc)) or "stat failed"
+        return True, {}, sanitize_display_text(str(exc)) or "stat failed", format_diag(exc)
     if stat.S_ISLNK(st.st_mode):
-        return True, {}, "conversation_summaries.db is a symlink"
+        return True, {}, "conversation_summaries.db is a symlink", format_diag(code="idx_symlink")
     if not stat.S_ISREG(st.st_mode):
-        return True, {}, "conversation_summaries.db is not a regular file"
+        return True, {}, "conversation_summaries.db is not a regular file", format_diag(code="idx_not_reg")
     out: Dict[str, SummaryRow] = {}
     try:
         conn = open_readonly_sqlite(sdb)
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
             if "conversation_id" not in cols:
-                return True, {}, "missing conversation_summaries.conversation_id"
+                return True, {}, "missing conversation_summaries.conversation_id", format_diag(code="idx_schema", hint=_diag_items("cols", sorted(cols)))
             has_title = "title" in cols
             has_step = "step_count" in cols
             t_col = "title" if has_title else "NULL"
@@ -1669,8 +1743,8 @@ def read_summary_index(acp_dir: Path) -> Tuple[bool, Dict[str, SummaryRow], Opti
         finally:
             conn.close()
     except sqlite3.Error as exc:
-        return True, {}, sanitize_display_text(str(exc)) or "sqlite3 error"
-    return True, out, None
+        return True, {}, sanitize_display_text(str(exc)) or "sqlite3 error", format_diag(exc)
+    return True, out, None, None
 
 
 def collect_subagent_graph(
@@ -3198,19 +3272,29 @@ def verify_summaries_contract(conn: sqlite3.Connection) -> None:
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
     if "conversation_summaries" not in tables or set(tables) - {"conversation_summaries", "summarystore_meta"}:
         clean_tables = ", ".join(sanitize_display_text(t) for t in tables) or "none"
+        extra = [t for t in tables if t not in ("conversation_summaries", "summarystore_meta")]
+        if "conversation_summaries" not in tables:
+            extra.insert(0, "missing:conversation_summaries")
         raise ContractError(
             f"conversation_summaries.db has unexpected tables ({clean_tables}); "
-            "skipped index prune to protect data integrity."
+            "skipped index prune to protect data integrity.",
+            diag=_diag_items("tables", extra),
         )
     # agy keeps its summary schema version in this key/value table; extra columns could tie it to sessions.
     if "summarystore_meta" in tables:
         meta_cols = [(r[1], r[2].upper(), r[5]) for r in conn.execute("PRAGMA table_info(summarystore_meta)").fetchall()]
         if meta_cols != [("key", "TEXT", 1), ("value", "TEXT", 0)]:
-            raise ContractError("conversation_summaries.db has unexpected summarystore_meta columns; skipped index prune.")
+            raise ContractError(
+                "conversation_summaries.db has unexpected summarystore_meta columns; skipped index prune.",
+                diag=_diag_items("meta_cols", [f"{c[0]}:{c[1]}:{c[2]}" for c in meta_cols]),
+            )
     triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()]
     if triggers:
         clean_triggers = ", ".join(sanitize_display_text(t) for t in triggers)
-        raise ContractError(f"conversation_summaries.db contains trigger(s) ({clean_triggers}); skipped index prune.")
+        raise ContractError(
+            f"conversation_summaries.db contains trigger(s) ({clean_triggers}); skipped index prune.",
+            diag=_diag_items("triggers", triggers),
+        )
     if any(conn.execute(f"PRAGMA foreign_key_list({t})").fetchall() for t in tables):
         raise ContractError("conversation_summaries.db has foreign key constraints; skipped index prune.")
 
@@ -3257,7 +3341,8 @@ def _parse_pb_map_entry_key(buf: bytes, start: int, end: int, expected_val_wt: i
                 _, pos = _read_pb_varint(buf, pos, end)
         else:
             raise ContractError(
-                f"{JETBOX_SUMMARIES_FILENAME} has unexpected map entry field ({fn}, wire_type={wt}); skipped index prune."
+                f"{JETBOX_SUMMARIES_FILENAME} has unexpected map entry field ({fn}, wire_type={wt}); skipped index prune.",
+                diag=f"pb_field={fn}:{wt}",
             )
     return key
 
@@ -3273,7 +3358,8 @@ def _parse_jetbox_summaries_pb_bytes(buf: bytes) -> List[Tuple[int, str, bytes]]
         fn, wt = tag >> 3, tag & 7
         if fn not in (1, 2) or wt != 2:
             raise ContractError(
-                f"{JETBOX_SUMMARIES_FILENAME} has unexpected top-level field ({fn}, wire_type={wt}); skipped index prune."
+                f"{JETBOX_SUMMARIES_FILENAME} has unexpected top-level field ({fn}, wire_type={wt}); skipped index prune.",
+                diag=f"pb_top={fn}:{wt}",
             )
         ln, pos = _read_pb_varint(buf, pos, end)
         val_end = pos + ln
@@ -3912,7 +3998,7 @@ def build_plan(
                 if not need_descendants:
                     continue
 
-            summaries_exists, summaries, summaries_read_err = read_summary_index(acp_dir)
+            summaries_exists, summaries, summaries_read_err, summaries_read_diag = read_summary_index(acp_dir)
             subagent_graph = collect_subagent_graph(acp_dir, summaries)
             if need_descendants:
                 t3_active = expand_descendants(t3_seeds, subagent_graph, "@note_subagent")
@@ -4032,6 +4118,7 @@ def build_plan(
                 disk_ids=set(disk_map.keys()),
                 staging_error=d["staging_err"],
                 summaries_read_error=summaries_read_err,
+                summaries_read_diag=summaries_read_diag,
                 proc_checked=proc_checked,
                 proc_in_use=proc_in_use,
                 proc_error=proc_err,
@@ -4109,7 +4196,8 @@ def _needs_agy_guard(category: str, latest_mtime: float, now: float) -> bool:
 
 
 def reverify_before_execute(
-    t3_home: Path, tr: Translator, chosen: List[SessionRecord], *, skip_lsof: bool, min_age_hours: float = 24.0
+    t3_home: Path, tr: Translator, chosen: List[SessionRecord], *, skip_lsof: bool, min_age_hours: float = 24.0,
+    diag_out: Optional[List[str]] = None,
 ) -> Tuple[List[SessionRecord], List[Tuple[SessionRecord, str]]]:
     if not chosen:
         return [], []
@@ -4133,6 +4221,8 @@ def reverify_before_execute(
         err = lsof_errors.get(s.acp_dir)
         if err and not skip_lsof:
             blocked.append((s, tr("rev_open_check", err=sanitize_display_text(err))))
+            if diag_out is not None and not diag_out:
+                diag_out.append(format_diag(code="probe"))
             continue
         cur = fresh_by_key.get((s.acp_dir, s.uuid))
         if cur is None:
@@ -4329,6 +4419,8 @@ def print_report(
         if rep.summaries_db_exists:
             if rep.summaries_read_error:
                 print(f"  {st.yellow('⚠ ' + tr('cli_idx_read_err', err=sanitize_display_text(rep.summaries_read_error)))}")
+                if rep.summaries_read_diag:
+                    print(f"    {st.dim(tr('diag_copy', line=rep.summaries_read_diag))}")
             else:
                 n_idx = len(rep.orphan_summary_ids)
                 print(f"  {st.subtle(tr('cli_idx_left', n=n_idx) if n_idx > 0 else tr('cli_idx_clean'))}")
@@ -5335,6 +5427,23 @@ def run_interactive_menu(
         for line in session_stderr:
             print(line, file=sys.stderr)
 
+    def add_diag(line: str) -> None:
+        entry = f"  {st.dim(tr('diag_copy', line=line))}"
+        if entry not in session_stderr:
+            session_stderr.append(entry)
+
+    def note_report_diags(reps: Sequence[ProfileReport]) -> None:
+        for rep in reps:
+            if rep.summaries_read_diag:
+                add_diag(rep.summaries_read_diag)
+
+    note_report_diags(reports)
+
+    def fail_contract(exc: ContractError) -> None:
+        session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}")
+        if not isinstance(exc, OwnerMismatchError):
+            add_diag(format_diag(exc))
+
     def paint_stage(msg: str) -> None:
         tui_paint_progress(msg, st=st, tr=tr)
 
@@ -5345,6 +5454,7 @@ def run_interactive_menu(
             include_unknown=args.include_unknown, min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
         )
         snap = build_menu_snapshot(reports)
+        note_report_diags(reports)
 
     def run_and_refresh(
         chosen: List[SessionRecord], do_prune: bool, only_cleaned: bool
@@ -5372,9 +5482,10 @@ def run_interactive_menu(
             session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
             return None, 130
         except ContractError as exc:
-            session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}")
+            fail_contract(exc)
             return None, 2
         except Exception as exc:
+            add_diag(format_diag(exc))
             status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
         finally:
             _flush_tty_input()
@@ -5452,10 +5563,11 @@ def run_interactive_menu(
                     fatal_rc = 130
                     break
                 except ContractError as exc:
-                    session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}")
+                    fail_contract(exc)
                     fatal_rc = 2
                     break
                 except Exception as exc:
+                    add_diag(format_diag(exc))
                     status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
                 finally:
                     _flush_tty_input()
@@ -5476,7 +5588,7 @@ def run_interactive_menu(
                 tui_view_all_sessions(reports, st, tr)
                 continue
             if action_key == "auto":
-                status_notice = tui_auto_clean(t3_home, st, tr)
+                status_notice = tui_auto_clean(t3_home, st, tr, on_diag=add_diag)
                 auto_job = read_auto_job()
                 continue
             if snap.owner_mismatch_error and action_key in ("std", "deep", "summaries", "custom"):
@@ -5506,10 +5618,11 @@ def run_interactive_menu(
                         fatal_rc = 130
                         break
                     except ContractError as exc:
-                        session_stderr.append(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}")
+                        fail_contract(exc)
                         fatal_rc = 2
                         break
                     except Exception as exc:
+                        add_diag(format_diag(exc))
                         status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
                         continue
                     finally:
@@ -5585,12 +5698,11 @@ def run_interactive_menu(
             if show_res is not None:
                 tui_show_cleanup_result(show_res, st=st, tr=tr)
 
+    if fatal_rc is not None or executed_any or session_stderr:
+        flush_session_logs()
     if fatal_rc is not None:
-        flush_session_logs()
         return fatal_rc
-
     if executed_any:
-        flush_session_logs()
         return last_rc
     print(tr("exit_clean"))
     return 0
@@ -5727,7 +5839,12 @@ def _run_cleanup(
     except OSError:
         pass  # no lock support here, or a missing directory that the re-check below reports
     try:
-        return _run_cleanup_locked(t3_home, chosen, st=st, tr=tr, **kwargs)
+        out = _run_cleanup_locked(t3_home, chosen, st=st, tr=tr, **kwargs)
+        for d in out.diag_lines:
+            msg = tr("diag_copy", line=d)
+            out.stderr_lines.append(f"  {st.dim(msg)}")
+            out.display_items.append(("info", msg))
+        return out
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
@@ -5752,11 +5869,19 @@ def _run_cleanup_locked(
         out.stdout_lines.append(f"  {st.green('✓')} {styled if styled is not None else plain}")
         out.display_items.append(("ok", plain))
 
-    def add_warn(msg: str, *, full_yellow: bool = False) -> None:
+    def record_diag(exc: Optional[BaseException] = None, line: str = "") -> str:
+        if not line and exc and not isinstance(exc, (KeyboardInterrupt, InterruptedRollback, OwnerMismatchError)) and not getattr(exc, "interrupted", False):
+            line = format_diag(exc)
+        if line and line not in out.diag_lines:
+            out.diag_lines.append(line)
+        return line
+
+    def add_warn(msg: str, *, full_yellow: bool = False) -> str:
         clean = sanitize_message_text(msg)
         out.stdout_lines.append(f"  {st.yellow('⚠ ' + clean) if full_yellow else st.yellow('⚠') + ' ' + clean}")
         out.display_items.append(("warn", clean))
         out.has_warnings = True
+        return record_diag(sys.exc_info()[1])
 
     def add_err(msg: str, *, code: int = 1, prefix: Optional[str] = None) -> None:
         clean = sanitize_message_text(msg)
@@ -5765,12 +5890,16 @@ def _run_cleanup_locked(
         out.display_items.append(("err", clean))
         out.exit_code = code
         out.has_errors = True
+        d = record_diag(sys.exc_info()[1])
+        if d:
+            out.error_diag = d
 
+    probe_diags: List[str] = []
     try:
         if chosen:
             notify("stage_trash")
         approved, blocked = reverify_before_execute(
-            t3_home, tr, chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours
+            t3_home, tr, chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours, diag_out=probe_diags
         )
     except KeyboardInterrupt:
         add_err(tr("err_interrupted"), code=130)
@@ -5781,6 +5910,8 @@ def _run_cleanup_locked(
     except Exception as exc:
         add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
         return out
+    if probe_diags:
+        out.probe_diag = record_diag(line=probe_diags[0])
 
     for s, reason in blocked:
         add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
@@ -5801,8 +5932,10 @@ def _run_cleanup_locked(
                 # Re-verify subsequent profiles right before touching disk to close cross-profile TOCTOU gaps.
                 try:
                     prof_sessions, prof_blocked = reverify_before_execute(
-                        t3_home, tr, prof_sessions, skip_lsof=skip_lsof, min_age_hours=min_age_hours
+                        t3_home, tr, prof_sessions, skip_lsof=skip_lsof, min_age_hours=min_age_hours, diag_out=probe_diags
                     )
+                    if probe_diags and not out.probe_diag:
+                        out.probe_diag = record_diag(line=probe_diags[0])
                 except KeyboardInterrupt:
                     add_err(tr("err_interrupted"), code=130)
                     any_file_error = True
@@ -5887,6 +6020,8 @@ def _run_cleanup_locked(
                     reason = _index_skip_reason(rep, tr)
                     if reason:
                         add_warn(reason)
+                        if rep.summaries_read_diag:
+                            record_diag(line=rep.summaries_read_diag)
                         continue
                     try:
                         removed_rows, removed_proto, backup_name = prune_summaries_db(
@@ -5906,7 +6041,7 @@ def _run_cleanup_locked(
                         add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
                         break
                     except ContractError as exc:
-                        add_warn(str(exc), full_yellow=True)
+                        out.contract_diag = add_warn(str(exc), full_yellow=True)
                     except SummariesPruneError as exc:
                         out.pruned_rows += exc.committed_rows
                         code = 130 if exc.interrupted else (2 if exc.fail_closed else 1)
@@ -5968,7 +6103,7 @@ AUTO_TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 AUTO_RESULT_KEYS = {
     "partial": "auto_r_partial", "settings": "auto_r_settings", "refused": "auto_r_refused",
     "busy": "auto_r_busy", "interrupted": "auto_r_interrupted", "error": "auto_r_error",
-    "attention": "auto_r_attention", "trash": "auto_r_trash", "index": "auto_r_index_err",
+    "attention": "auto_r_attention", "contract": "auto_r_contract", "trash": "auto_r_trash", "index": "auto_r_index_err",
 }
 
 
@@ -6236,6 +6371,23 @@ def disable_auto_clean() -> None:
         _scheduler_run("systemctl", "--user", "daemon-reload")
 
 
+def _read_auto_error(config_dir: Path) -> Optional[Tuple[float, str]]:
+    try:
+        raw = json.loads((config_dir / "schedule-last.json").read_text(encoding="utf-8"))
+        at, diag = raw["err_at"], raw["err_diag"]
+        if type(at) in (int, float) and math.isfinite(at) and isinstance(diag, str) and 0 < len(diag) <= 220 and diag.isascii() and not CTRL_CHAR_RE.search(diag):
+            dt.datetime.fromtimestamp(at)
+            return float(at), diag
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        pass
+    return None
+
+
+def _auto_last_error_line(config_dir: Path, tr: Translator) -> Optional[str]:
+    err = _read_auto_error(config_dir)
+    return tr("auto_last_err", t=dt.datetime.fromtimestamp(err[0]).strftime("%m-%d %H:%M"), diag=err[1]) if err else None
+
+
 def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
     """Entry point of the scheduled job (--schedule run); only the saved settings decide what it cleans."""
 
@@ -6244,14 +6396,16 @@ def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, on_term)
-    last = {"started": time.time(), "state": "error", "sessions": 0, "bytes": 0, "rows": 0}
-    code = 1
+    now_ts, new_diag, code = time.time(), "", 1
+    last: Dict[str, object] = {"started": now_ts, "state": "error", "sessions": 0, "bytes": 0, "rows": 0}
+    if (prev_err := _read_auto_error(_auto_config_dir())):
+        last["err_at"], last["err_diag"] = prev_err
     try:
         _write_auto_json("schedule-last.json", {**last, "state": "running"})
         try:
             cfg = load_auto_settings(_auto_config_dir())
         except (OSError, ValueError):
-            last["state"], code = "settings", 2
+            last["state"], code, new_diag = "settings", 2, format_diag(code="settings")
             return code
         min_age = 0.0 if cfg.ignore_cooldown else 24.0
         _, reports = build_plan(
@@ -6260,6 +6414,7 @@ def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
         )
         if any(rep.owner_mismatch_error or rep.lsof_error for rep in reports):
             last["state"], code = "refused", 2
+            new_diag = format_diag(code="owner" if any(rep.owner_mismatch_error for rep in reports) else "probe")
             return code
         out = _run_cleanup(
             t3_home, [s for rep in reports for s in rep.sessions if s.selected],
@@ -6268,26 +6423,43 @@ def run_auto_clean(t3_home: Path, st: Style, tr: Translator) -> int:
         )
         code = out.exit_code
         last.update(sessions=out.cleaned_count, bytes=out.cleaned_bytes, rows=out.pruned_rows)
+        schema_diag = next((r.summaries_read_diag for r in reports if r.summaries_read_diag and " | idx_schema" in r.summaries_read_diag), "")
         if out.lock_busy:
             last["state"] = "busy"
+        elif code == 0 and (out.contract_diag or schema_diag):
+            last["state"], new_diag = "contract", out.contract_diag or schema_diag
         elif code == 0 and any(rep.staging_blocked or rep.summaries_read_error for rep in reports):
             last["state"] = "attention"  # it blocks index pruning until the user deals with it
+            new_diag = next((r.summaries_read_diag for r in reports if r.summaries_read_diag), "") or format_diag(
+                code="staging" if any(r.staging_blocked for r in reports) else "idx_read"
+            )
         elif code == 0:
             last["state"] = "partial" if out.has_warnings else "done"
+            if out.probe_diag:
+                new_diag = out.probe_diag
         else:
-            last["state"] = {2: "refused", 130: "interrupted"}.get(code, out.failed_stage or "error")
+            state = {2: "refused", 130: "interrupted"}.get(code, out.failed_stage or "error")
+            last["state"] = state
+            if state != "interrupted":
+                new_diag = out.error_diag or format_diag(code=state)
     except KeyboardInterrupt:
         last["state"], code = "interrupted", 130
-    except ContractError:
-        last["state"], code = "refused", 2
-    except Exception:
-        code = 1
+    except ContractError as exc:
+        last["state"], code, new_diag = "refused", 2, format_diag(exc)
+    except Exception as exc:
+        code, new_diag = 1, format_diag(exc)
     finally:
+        if new_diag:
+            last["err_at"], last["err_diag"] = now_ts, new_diag
+        elif (latest_err := _read_auto_error(_auto_config_dir())):
+            last["err_at"], last["err_diag"] = latest_err
         try:
             _write_auto_json("schedule-last.json", last)
         except OSError:
             pass
         print(_auto_result_text(last, tr))
+        if new_diag:
+            print(f"  {st.dim(tr('diag_copy', line=new_diag))}", file=sys.stderr)
     return code
 
 
@@ -6368,12 +6540,8 @@ def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) 
             disable_auto_clean()
             print(f"{st.green('✓')} {tr('auto_stopped')}")
             return 0
-    except ContractError as exc:
-        print(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}", file=sys.stderr)
-        return 2
-    except (OSError, RuntimeError) as exc:
-        print(f"{st.bold_red('ERROR: ')}{tr('auto_err', err=sanitize_message_text(str(exc)))}", file=sys.stderr)
-        return 1
+    except (ContractError, OSError, RuntimeError) as exc:
+        return _print_cli_err(exc, st, tr, msg="" if isinstance(exc, ContractError) else tr("auto_err", err=str(exc)))
     job = read_auto_job()
     if action == "status":
         when = f" · {_auto_when(settings, tr)}" if job.command and settings else ""
@@ -6388,12 +6556,17 @@ def run_schedule_command(action: str, t3_home: Path, st: Style, tr: Translator) 
     if job.command and settings and job.state == "on":
         print("  " + tr("auto_next", t=_auto_next_run(settings)))
     print("  " + _auto_last_line(job.config_dir, tr))
+    err_line = _auto_last_error_line(job.config_dir, tr)
+    if err_line:
+        print("  " + st.yellow(err_line))
     for warn in _auto_warnings(job, t3_home if action == "on" or not job.command else Path(job.command[5]), tr):
         print(f"  {st.yellow('⚠ ' + warn)}")
     return 0
 
 
-def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[str, str]]:
+def tui_auto_clean(
+    t3_home: Path, st: Style, tr: Translator, *, on_diag: Optional[Callable[[str], None]] = None
+) -> Optional[Tuple[str, str]]:
     """Settings page; returns a notice for the home page after a change, else None."""
     job = read_auto_job()
     loaded = _auto_settings_or_none(job.config_dir)
@@ -6439,6 +6612,9 @@ def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[s
         if draft != saved:
             state = st.yellow(tr("auto_dirty"))
         info = [_auto_last_line(job.config_dir, tr)]
+        err_line = _auto_last_error_line(job.config_dir, tr)
+        if err_line:
+            info.append(err_line)
         if job.state == "off":
             info += [tr("auto_note_trash"), tr("auto_note_usage")]
         elif job.state == "on" and job.command and loaded:
@@ -6491,6 +6667,8 @@ def tui_auto_clean(t3_home: Path, st: Style, tr: Translator) -> Optional[Tuple[s
                     return "info", tr("auto_saved", when=_auto_when(draft, tr))
                 except (OSError, RuntimeError) as exc:
                     error = tr("auto_err", err=sanitize_message_text(str(exc)))
+                    if on_diag is not None:
+                        on_diag(format_diag(exc))
                     job = read_auto_job()
                 finally:
                     _flush_tty_input()
@@ -6627,8 +6805,8 @@ _REMOTE_SSH_BOOTSTRAP_BODY = "\n".join((
     "sys.argv = ['t3-session-cleaner'] + list(_t3_boot_d['argv'])",
     "globals()['_T3_REMOTE_SSH_ACTIVE'] = True",
     "globals()['_T3_REMOTE_SSH_TARGET'] = _t3_boot_d['remote_label']",
-    "_t3_boot_code = compile(_t3_boot_d['script'], 't3-session-cleaner', 'exec')",
-    "del _t3_boot_d",
+    "_t3_boot_code = compile(_t3_boot_s, 't3-session-cleaner', 'exec')",
+    "del _t3_boot_d, _t3_boot_h, _t3_boot_s",
     "try:",
     "    exec(globals().pop('_t3_boot_code'), globals())",
     "except KeyboardInterrupt:",
@@ -6813,18 +6991,18 @@ def _build_remote_ssh_command(
     source = script_source if script_source is not None else Path(os.path.abspath(__file__)).read_text(encoding="utf-8")
     payload = {
         "boot": _REMOTE_SSH_BOOTSTRAP_BODY,
-        "script": source,
         "argv": list(forward_argv),
         "remote_label": target,
         "expect_pty": bool(expect_pty),
     }
-    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    b64 = base64.b64encode(zlib.compress(raw_json, level=9)).decode("ascii")
+    raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n" + source).encode("utf-8")
+    b64 = base64.b64encode(zlib.compress(raw, level=9)).decode("ascii")
     # Single-line ASCII without single quotes, $, !, \, or backticks; Python <3.8 parses and exits 84.
     outer = (
         "import base64,json,sys,zlib;"
         f"sys.version_info<(3,8) and sys.exit({SSH_EXIT_PY_TOO_OLD});"
-        f'_t3_boot_d=json.loads(zlib.decompress(base64.b64decode("{b64}")).decode("utf-8"));'
+        f'_t3_boot_h,_,_t3_boot_s=zlib.decompress(base64.b64decode("{b64}")).decode("utf-8").partition(chr(10));'
+        '_t3_boot_d=json.loads(_t3_boot_h);'
         'exec(_t3_boot_d["boot"],globals())'
     )
     remote_cmd = f"{remote_python} -c '{outer}'"
@@ -7005,12 +7183,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_unknown=args.include_unknown, min_age_hours=args.min_age,
             skip_lsof=args.skip_lsof, probe_index=probe_index,
         )
-    except ContractError as exc:
-        print(f"{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(str(exc))}", file=sys.stderr)
-        return 2
     except Exception as exc:
-        print(f"{st.bold_red('ERROR: ')}{sanitize_message_text(str(exc))}", file=sys.stderr)
-        return 1
+        return _print_cli_err(exc, st, tr)
 
     if is_tui:
         return run_interactive_menu(t3_home, reports, args, st, tr)
@@ -7032,6 +7206,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"\n{st.bold_red('ERROR: ')}{tr('err_open_check_apply', err=sanitize_display_text(rep.lsof_error))}",
                 file=sys.stderr,
             )
+            print(f"  {st.dim(tr('diag_copy', line=format_diag(code='probe')))}", file=sys.stderr)
             return 2
 
     chosen = [s for rep in reports for s in rep.sessions if s.selected]
@@ -7077,5 +7252,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)
+    except Exception as exc:
+        print(f"ERROR: {format_diag(exc)}", file=sys.stderr)
+        sys.exit(1)

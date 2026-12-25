@@ -257,7 +257,12 @@ class TestRepoContracts(unittest.TestCase):
         self.assertEqual(bad_urls, [], f"unexpected external URL literal in t3-session-cleaner: {bad_urls}")
 
     def test_comment_hygiene_no_review_ids_or_indented_dividers(self) -> None:
-        targets = [SCRIPT, REPO_ROOT / "tests" / "test_t3_session_cleaner.py", REPO_ROOT / "tests" / "test_auto_clean.py"]
+        targets = [
+            SCRIPT,
+            REPO_ROOT / "tests" / "test_t3_session_cleaner.py",
+            REPO_ROOT / "tests" / "test_auto_clean.py",
+            REPO_ROOT / "tests" / "test_diagnostics.py",
+        ]
         review_hits: List[str] = []
         divider_hits: List[str] = []
 
