@@ -163,13 +163,13 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "sessions_cnt": "{n} 个会话",
         "items_cnt": "{n} 项",
         "rows_cnt": "{n} 条",
-        "status_all_clean": "✓ 无残留文件 · 100% 活跃",
+        "status_all_clean": "✓ 无残留文件 · 100% 受保护",
         "status_empty": "暂无本地会话",
         "bar_reclaimable": "彻底清理可释放",
         "bar_inactive": "非活跃 {pct}",
         "m_del_old": "已删对话",
         "m_del_new": "冷静期内",
-        "m_active": "活跃保护",
+        "m_active": "受保护",
         "m_super": "旧版会话",
         "m_unknown": "未关联",
         "m_index": "失效索引",
@@ -293,6 +293,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_none": "清空",
         "k_show_act": "显示活跃",
         "k_hide_act": "隐藏活跃",
+        "k_show_buf": "显示缓冲",
+        "k_hide_buf": "隐藏缓冲",
         "k_idx": "索引",
         "k_refresh": "刷新",
         "k_lang": "English",
@@ -321,7 +323,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_idx_staging": "同步删索引: 暂存阻断",
         "v_custom_idx_staging_err": "同步删索引: 暂存异常",
         "v_custom_idx_read_err": "同步删索引: 索引异常",
-        "v_custom_empty": "当前没有非活跃会话，按 s 可查看活跃会话",
+        "v_custom_empty": "当前没有可勾选会话，按 s 可查看活跃会话",
+        "v_custom_empty_buf": "当前没有可勾选会话，按 b 可显示 {n} 个回滚缓冲",
         "v_details_title": "全部本地会话",
         "v_details_empty": "当前没有任何可管理的本地会话",
         "v_confirm_title": "确认执行清理",
@@ -332,6 +335,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_cooldown": "其中 {n} 项仍在冷静期内（<{h}h）",
         "confirm_claude_del": "含 Claude 已删会话：移走后无法再用 claude --resume 打开，可用废纸篓内 restore.sh 还原。",
         "confirm_claude_super": "含 Claude 压缩旧代：不影响继续对话；若要回滚到两次压缩之前，请先运行 restore.sh 再回滚。",
+        "confirm_claude_buf": "含 {n} 个 Claude 回滚缓冲：不影响继续对话，但将无法回滚到最近一次压缩之前，除非先运行 restore.sh 还原。",
         "v_confirm_idx": "同步清理 summaries.db 约 {n} 条失效索引（先备份至废纸篓）",
         "v_confirm_idx_matched": "同步清理对应的 {n} 条 summaries.db 索引（先备份至废纸篓）",
         "v_confirm_idx_off": "暂不清理对应的 {n} 条 summaries.db 索引（按 p 开启）",
@@ -359,6 +363,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "col_note": "说明",
         "col_title": "标题",
         "b_active": "活跃",
+        "b_buffer": "缓冲",
         "b_deleted": "已删",
         "b_super": "旧版",
         "b_unknown": "未关联",
@@ -393,7 +398,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "sec_clean": "待清理",
         "sec_skip": "受保护跳过",
         "sec_report": "仅报告 · 默认不删",
-        "sec_active": "活跃保护",
+        "sec_active": "受保护",
+        "cli_buf_cnt": "· 回滚缓冲 {n}",
         "cli_expand_hint": "加 -v 展开明细",
         "cli_space": "空间变化",
         "cli_free_est": "预计释放 {sz}",
@@ -434,6 +440,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_cooldown": "已进入冷静期",
         "rev_agy": "24 小时内动过，且 agy 正在运行或无法确认已退出，可能仍在使用",
         "rev_claude_buf": "已变为最近一次压缩的回滚缓冲",
+        "rev_claude_chain": "请先清理同一对话更早的旧代",
         "rev_claude_24h": "距离最后写入不足 24 小时（固定保护下限）",
         "rev_claude_live": "对应 Claude 会话正在运行",
         "rev_claude_entrypoint": "文件包含非 T3 入口记录（可能被手动 --resume）",
@@ -510,7 +517,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "sessions_cnt": "{n} sessions",
         "items_cnt": "{n}",
         "rows_cnt": "{n}",
-        "status_all_clean": "✓ Clean · 100% active",
+        "status_all_clean": "✓ Clean · 100% protected",
         "status_empty": "No local sessions",
         "bar_reclaimable": "Deep clean frees",
         "bar_inactive": "{pct} inactive",
@@ -640,6 +647,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_none": "Clear",
         "k_show_act": "Show active",
         "k_hide_act": "Hide active",
+        "k_show_buf": "Show buffers",
+        "k_hide_buf": "Hide buffers",
         "k_idx": "Index",
         "k_refresh": "Refresh",
         "k_lang": "中文",
@@ -668,7 +677,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_custom_idx_staging": "Sync index: staging",
         "v_custom_idx_staging_err": "Sync index: staging error",
         "v_custom_idx_read_err": "Sync index: read error",
-        "v_custom_empty": "No inactive sessions. Press s to view active sessions.",
+        "v_custom_empty": "No selectable sessions. Press s to view active sessions.",
+        "v_custom_empty_buf": "No selectable sessions. Press b to show {n} rollback buffer(s).",
         "v_details_title": "All Local Sessions",
         "v_details_empty": "No managed local sessions found on disk.",
         "v_confirm_title": "Confirm Cleanup",
@@ -679,6 +689,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_cooldown": "{n} of these still in cooldown (<{h}h)",
         "confirm_claude_del": "Includes deleted Claude session(s): no longer resumable in Claude Code; restore via restore.sh in Trash.",
         "confirm_claude_super": "Includes superseded Claude fork(s): ongoing chat is unaffected; run restore.sh before rolling back past 2 compactions.",
+        "confirm_claude_buf": "Includes {n} Claude rollback buffer(s): chat continues, but rolling back before the last compaction needs restore.sh.",
         "v_confirm_idx": "Prune ~{n} stale index entries in summaries.db (backed up)",
         "v_confirm_idx_matched": "Also remove {n} matching summaries.db entry(ies) (backed up)",
         "v_confirm_idx_off": "Skip {n} matching summaries.db entry(ies) (press p to enable)",
@@ -706,6 +717,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "col_note": "Note",
         "col_title": "Title",
         "b_active": "Active",
+        "b_buffer": "Buffer",
         "b_deleted": "Deleted",
         "b_super": "Previous",
         "b_unknown": "Unlinked",
@@ -740,7 +752,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "sec_clean": "To clean",
         "sec_skip": "Skipped (protected)",
         "sec_report": "Report only",
-        "sec_active": "Protected active",
+        "sec_active": "Protected",
+        "cli_buf_cnt": "· {n} buffer(s)",
         "cli_expand_hint": "pass -v to list",
         "cli_space": "Storage",
         "cli_free_est": "freeing {sz}",
@@ -780,6 +793,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_modified": "modified after preview",
         "rev_agy": "touched within 24h while agy is running (or cannot be ruled out); it may still be in use",
         "rev_claude_buf": "became the K=1 rollback buffer",
+        "rev_claude_chain": "clean earlier superseded fork(s) first",
         "rev_claude_24h": "modified within the fixed 24h guard",
         "rev_claude_live": "Claude session is currently running",
         "rev_claude_entrypoint": "file contains non-T3 entrypoint records (possibly manually resumed)",
@@ -1110,6 +1124,10 @@ class SessionRecord:
     rollback_buffer: bool = False
     claude_cooldown_blocked: bool = False
     preview_jsonl_stat: Optional[Tuple[int, int, int, int]] = None
+
+    @property
+    def is_protected(self) -> bool:
+        return self.category == "ACTIVE" or self.rollback_buffer
 
     @property
     def selectable_in_tui(self) -> bool:
@@ -5501,6 +5519,39 @@ def reverify_claude_before_execute(
         expected_stats[jsonl_path.resolve()] = (fst_post.st_dev, fst_post.st_ino, fst_post.st_size, fst_post.st_mtime_ns)
         verified.append((s, cur, jsonl_path))
 
+    # Chain-break guard: only candidates on a live ACTIVE head's ancestor chain can sever forkedFrom and hide earlier
+    # SUPERSEDED forks (deleted leaf branches forked off an active chain do not sever anything and must remain cleanable).
+    on_live_chain: Set[str] = set()
+    stack_live = [u for u, c in fresh_by_uid.items() if c.category == "ACTIVE"]
+    while stack_live:
+        u = stack_live.pop()
+        if u not in on_live_chain:
+            on_live_chain.add(u)
+            stack_live.extend(parents_by_uid.get(u, ()))
+    verified_uids = {s.uuid for s, _cur, _jp in verified}
+    kept_verified: List[Tuple[SessionRecord, SessionRecord, Path]] = []
+    for item in verified:
+        s, cur, jp = item
+        seen_anc: Set[str] = {s.uuid}
+        stack_anc = list(parents_by_uid.get(s.uuid, ())) if s.uuid in on_live_chain else []
+        blocks_older = False
+        while stack_anc:
+            anc = stack_anc.pop()
+            if anc in seen_anc:
+                continue
+            seen_anc.add(anc)
+            p_cur = fresh_by_uid.get(anc)
+            if p_cur is not None and p_cur.category == "SUPERSEDED" and anc not in verified_uids:
+                blocks_older = True
+                break
+            stack_anc.extend(parents_by_uid.get(anc, ()))
+        if blocks_older:
+            blocked.append((s, tr("rev_claude_chain")))
+            expected_stats.pop(jp.resolve(), None)
+        else:
+            kept_verified.append(item)
+    verified = kept_verified
+
     # Step 2: scan companion dir references excluding ONLY verified DELETED JSONLs (not SUPERSEDED forks or rejected items).
     verified_del_jsonls = {jp for _s, cur, jp in verified if cur.category == "DELETED"}
     del_comp_cands: Dict[str, Path] = {}
@@ -5530,6 +5581,8 @@ def reverify_claude_before_execute(
 def session_badge(s: SessionRecord, tr: Translator) -> Tuple[str, str]:
     if s.category == "ACTIVE":
         return tr("b_active"), "green"
+    if s.rollback_buffer:
+        return tr("b_buffer"), "orange"
     if s.locked:
         return tr("b_locked"), "yellow"
     if s.category == "DELETED":
@@ -5648,8 +5701,12 @@ def print_report(
         total_bytes = sum(s.size_bytes for s in all_s)
         to_clean = [s for s in all_s if s.selected]
         skipped = [s for s in all_s if s.skip_reason is not None]
-        report_only = [s for s in all_s if s.category in ("DELETED", "SUPERSEDED", "UNKNOWN") and not s.selected and s.skip_reason is None]
-        active = [s for s in all_s if s.category == "ACTIVE"]
+        report_only = [
+            s for s in all_s
+            if not s.is_protected and s.category in ("DELETED", "SUPERSEDED", "UNKNOWN")
+            and not s.selected and s.skip_reason is None
+        ]
+        active = [s for s in all_s if s.is_protected]
         sel_bytes = sum(s.size_bytes for s in to_clean)
 
         if rep.kind == "claude":
@@ -5687,10 +5744,15 @@ def print_report(
         render_section(tr("sec_report"), report_only, "lavender")
 
         act_bytes = sum(s.size_bytes for s in active)
+        buf_cnt = sum(1 for s in active if s.rollback_buffer)
         if args.verbose and active:
             render_section(tr("sec_active"), active, "green")
         else:
-            print(f"\n  {st.green('✓')} {tr('sec_active')}{tr('colon')}{st.hi(str(len(active)))} ({format_bytes(act_bytes)})  " + st.dim(f"[{tr('cli_expand_hint')}]"))
+            buf_sfx = f"  {tr('cli_buf_cnt', n=buf_cnt)}" if buf_cnt > 0 else ""
+            print(
+                f"\n  {st.green('✓')} {tr('sec_active')}{tr('colon')}{st.hi(str(len(active)))} ({format_bytes(act_bytes)}){st.subtle(buf_sfx)}  "
+                + st.dim(f"[{tr('cli_expand_hint')}]")
+            )
 
         free_txt = st.green(f"({tr('cli_free_est', sz=format_bytes(sel_bytes))})") if sel_bytes > 0 else st.dim(f"({tr('cli_no_free')})")
         print(f"\n  {st.subtle(tr('cli_space') + tr('colon'))}{format_bytes(total_bytes)}  →  {st.hi(format_bytes(total_bytes - sel_bytes))}  {free_txt}")
@@ -5921,9 +5983,12 @@ def tui_per_session_selector(
 ) -> Optional[Tuple[List[SessionRecord], bool]]:
     # snap.all_sessions is already scoped to the active claude_scope (including ACTIVE Claude when scope != "off").
     all_sessions = list(snap.all_sessions)
-    # Never pre-select Claude SUPERSEDED forks even when launched with --claude forks; only pre-select eligible DELETED.
+    regular = [s for s in all_sessions if not s.is_protected]
+    buffers = [s for s in all_sessions if s.rollback_buffer]
+    actives = [s for s in all_sessions if s.category == "ACTIVE"]
+    # Never pre-select Claude SUPERSEDED forks or rollback buffers; only pre-select eligible DELETED.
     initial_checked: Set[Tuple[Path, str]] = {
-        (s.acp_dir, s.uuid) for s in all_sessions
+        (s.acp_dir, s.uuid) for s in regular
         if s.selected and not (s.kind == "claude" and s.category != "DELETED")
     }
     can_prune_any = any(
@@ -5935,13 +6000,17 @@ def tui_per_session_selector(
     checked: Set[Tuple[Path, str]] = state.setdefault("checked", set(initial_checked))
     prune_summaries = state.get("prune", can_prune_any)
     show_active = state.get("show_active", args.verbose)
+    show_buffers = state.get("show_buffers", False) and bool(buffers)
     cursor = state.get("cursor", 0)
     none_sel_notice = False
     keep: Optional[SessionRecord] = None
     now = time.time()
 
     while True:
-        rows = all_sessions if show_active else [s for s in all_sessions if s.category != "ACTIVE"]
+        if not show_buffers and buffers:
+            checked.difference_update((s.acp_dir, s.uuid) for s in buffers)
+        visible_selectable = regular + (buffers if show_buffers else [])
+        rows = visible_selectable + (actives if show_active else [])
         if keep is not None:
             cursor = next((i for i, s in enumerate(rows) if s is keep), cursor)
             keep = None
@@ -5953,12 +6022,14 @@ def tui_per_session_selector(
             ("↑↓", tr("k_move")), ("Space", tr("k_toggle")), ("a", tr("k_all_del")),
             ("n", tr("k_none")), ("s", tr("k_hide_act") if show_active else tr("k_show_act")),
         ]
+        if buffers:
+            footer_pairs.append(("b", tr("k_hide_buf" if show_buffers else "k_show_buf")))
         if can_prune_any:
             footer_pairs.append(("p", tr("k_idx")))
         footer_pairs.extend([("l", tr("k_lang")), ("Enter", tr("k_next")), ("Esc", tr("k_back"))])
         # 12 = header 6, range 1, spacers 2, details 3
         footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 12, len(rows))
-        chosen_objs = [s for s in all_sessions if (s.acp_dir, s.uuid) in checked]
+        chosen_objs = [s for s in visible_selectable if s.selectable_in_tui and (s.acp_dir, s.uuid) in checked]
         est_idx = estimate_pruned_summaries(reports, chosen_objs, only_cleaned=True, allowed_acps=snap.ready_acps)
 
         start = max(0, min(cursor - max_list_lines // 2, len(rows) - max_list_lines)) if len(rows) > max_list_lines else 0
@@ -6001,6 +6072,8 @@ def tui_per_session_selector(
             if not all_sessions and (snap.has_claude_report or snap.has_claude_hint) and snap.claude_scope == "off":
                 lbl_k, desc_k = CLAUDE_SCOPE_KEYS["off"]
                 buf.append(f"     {st.subtle(tr('home_claude_scope', scope=tr(lbl_k), desc=tr(desc_k)))}")
+            elif buffers and not show_buffers:
+                buf.append(f"     {st.subtle(tr('v_custom_empty_buf', n=len(buffers)))}")
             else:
                 buf.append(f"     {st.subtle(tr('v_custom_empty' if all_sessions else 'v_details_empty'))}")
         else:
@@ -6047,7 +6120,7 @@ def tui_per_session_selector(
         paint_screen(buf)
 
         k = read_key()
-        if k in ("up", "k", "down", "j", "home", "end", "pgup", "pgdn", "space", "a", "n", "s", "p", "l"):
+        if k in ("up", "k", "down", "j", "home", "end", "pgup", "pgdn", "space", "a", "n", "s", "b", "p", "l"):
             none_sel_notice = False
         if k in ("esc", "q", "ctrl_c"):
             return None
@@ -6070,22 +6143,27 @@ def tui_per_session_selector(
             checked.symmetric_difference_update({key_id})
         elif k == "a":
             checked.update(
-                (s.acp_dir, s.uuid) for s in all_sessions
-                if s.category == "DELETED" and s.selectable_in_tui and not s.rollback_buffer
+                (s.acp_dir, s.uuid) for s in regular
+                if s.category == "DELETED" and s.selectable_in_tui
             )
         elif k == "n":
             checked.clear()
         elif k == "s":
             show_active, keep = not show_active, (rows[cursor] if rows else None)
+        elif k == "b" and buffers:
+            show_buffers = not show_buffers
+            if show_buffers:
+                keep = buffers[0]
+            else:
+                keep = rows[cursor] if rows and not rows[cursor].rollback_buffer else None
         elif k == "p" and can_prune_any:
             prune_summaries = not prune_summaries
         elif k == "enter":
-            selected_objs = [s for s in all_sessions if (s.acp_dir, s.uuid) in checked]
-            if not selected_objs:
+            if not chosen_objs:
                 none_sel_notice = True
                 continue
-            state.update(cursor=cursor, show_active=show_active, prune=prune_summaries)
-            return selected_objs, prune_summaries
+            state.update(cursor=cursor, show_active=show_active, show_buffers=show_buffers, prune=prune_summaries)
+            return chosen_objs, prune_summaries
 
 
 def tui_view_all_sessions(
@@ -6191,10 +6269,14 @@ def tui_confirm_cleanup(
             head.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
             if recent_cnt > 0:
                 head.append(box_row(st, st.yellow("⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)), inner_w))
+            buf_cnt = sum(1 for s in chosen if s.kind == "claude" and s.rollback_buffer)
             if any(s.kind == "claude" and s.category == "DELETED" for s in chosen):
                 for wl in wrap_display_lines("⚠ " + tr("confirm_claude_del"), body_w):
                     head.append(box_row(st, st.yellow(wl), inner_w))
-            if any(s.kind == "claude" and (s.category == "SUPERSEDED" or s.rollback_buffer) for s in chosen):
+            if buf_cnt > 0:
+                for wl in wrap_display_lines("⚠ " + tr("confirm_claude_buf", n=str(buf_cnt)), body_w):
+                    head.append(box_row(st, st.yellow(wl), inner_w))
+            elif any(s.kind == "claude" and s.category == "SUPERSEDED" for s in chosen):
                 for wl in wrap_display_lines("⚠ " + tr("confirm_claude_super"), body_w):
                     head.append(box_row(st, st.yellow(wl), inner_w))
             head.append(blank)
@@ -6518,12 +6600,12 @@ def build_menu_snapshot(
     return MenuSnapshot(
         all_sessions=all_s,
         total_bytes=sum(s.size_bytes for s in all_s),
-        active=[s for s in all_s if s.category == "ACTIVE"],
-        del_old=[s for s in all_s if s.category == "DELETED" and not s.locked and not s.too_recent],
-        del_recent=[s for s in all_s if s.category == "DELETED" and not s.locked and s.too_recent],
-        del_locked=[s for s in all_s if s.category != "ACTIVE" and s.locked],
-        superseded=[s for s in all_s if s.category == "SUPERSEDED" and not s.locked],
-        unknown=[s for s in all_s if s.category == "UNKNOWN" and not s.locked],
+        active=[s for s in all_s if s.is_protected],
+        del_old=[s for s in all_s if not s.is_protected and s.category == "DELETED" and not s.locked and not s.too_recent],
+        del_recent=[s for s in all_s if not s.is_protected and s.category == "DELETED" and not s.locked and s.too_recent],
+        del_locked=[s for s in all_s if not s.is_protected and s.locked],
+        superseded=[s for s in all_s if not s.is_protected and s.category == "SUPERSEDED" and not s.locked],
+        unknown=[s for s in all_s if not s.is_protected and s.category == "UNKNOWN" and not s.locked],
         orphan_summary_cnt=sum(len(r.orphan_summary_ids) for r in agy_reports),
         prunable_orphan_cnt=prunable_orphan_cnt,
         any_summaries_db=any(r.summaries_db_exists for r in agy_reports),

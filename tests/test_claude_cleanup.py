@@ -1927,6 +1927,358 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertIn("Claude scope: Off", base.strip_ansi(caps_restore[2]))
         self.assertEqual(mod.load_saved_tui_claude_scope(), "off")
 
+    def test_claude_rollback_buffer_protected_b_toggle_and_chain_guard(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        db = _make_empty_t3_db(self.t3_home)
+        old = time.time() - 72 * 3600
+        recent = time.time() - 2 * 3600
+        proj = self.claude_home / "projects" / "-tmp-bufux"
+
+        # 4-gen live chain: s0 -> s1 -> s2 (SUPERSEDED buffer) -> s3 (ACTIVE head)
+        s0 = "e0000000-0000-4000-8000-000000000000"
+        s1 = "e1111111-0000-4000-8000-000000000001"
+        s2 = "e2222222-0000-4000-8000-000000000002"
+        s3 = "e3333333-0000-4000-8000-000000000003"
+        # Cross-thread shared ancestor: deleted d0 -> d1 (DELETED buffer, shared by live branch b_hd)
+        d0 = "ed000000-0000-4000-8000-000000000000"
+        d1 = "ed111111-0000-4000-8000-000000000001"
+        b_hd = "eb222222-0000-4000-8000-000000000002"
+        # Second live chain whose buffer is <24h (blocked by fixed 24h guard even under 'b')
+        y0 = "ef000000-0000-4000-8000-000000000000"
+        y1 = "ef111111-0000-4000-8000-000000000001"
+        y2 = "ef222222-0000-4000-8000-000000000002"
+
+        _add_claude_thread(db, tid="t-chain", title="Chain", head_uid=s3, attempts=[s0, s1, s2, s3])
+        _add_claude_thread(db, tid="t-delbr", title="DelBranch", head_uid=d1, attempts=[d0, d1], deleted_at="2026-12-20T00:00:00.000Z")
+        _add_claude_thread(db, tid="t-livebr", title="LiveBranch", head_uid=b_hd, attempts=[b_hd])
+        _add_claude_thread(db, tid="t-young", title="YoungBuf", head_uid=y2, attempts=[y0, y1, y2])
+
+        _write_jsonl(proj / f"{s0}.jsonl", sid=s0, title="Chain", mtime=old)
+        _write_jsonl(proj / f"{s1}.jsonl", sid=s1, forked_from=s0, title="Chain", mtime=old)
+        _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Chain", mtime=old)
+        _write_jsonl(proj / f"{s3}.jsonl", sid=s3, forked_from=s2, title="Chain", mtime=old)
+        _write_jsonl(proj / f"{d0}.jsonl", sid=d0, title="DelBranch", mtime=old)
+        _write_jsonl(proj / f"{d1}.jsonl", sid=d1, forked_from=d0, title="DelBranch", mtime=old)
+        _write_jsonl(proj / f"{b_hd}.jsonl", sid=b_hd, forked_from=d1, title="LiveBranch", mtime=old)
+        _write_jsonl(proj / f"{y0}.jsonl", sid=y0, title="YoungBuf", mtime=old)
+        _write_jsonl(proj / f"{y1}.jsonl", sid=y1, forked_from=y0, title="YoungBuf", mtime=recent)
+        _write_jsonl(proj / f"{y2}.jsonl", sid=y2, forked_from=y1, title="YoungBuf", mtime=recent)
+
+        # (1) MenuSnapshot: both SUPERSEDED and DELETED buffers count under active (Protected), NOT superseded/del_old/del_locked
+        rep, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
+        )
+        assert rep is not None
+        by_u = {s.uuid: s for s in rep.sessions}
+        self.assertTrue(by_u[s2].rollback_buffer and by_u[s2].is_protected)
+        self.assertTrue(by_u[d1].rollback_buffer and by_u[d1].is_protected)
+        self.assertTrue(by_u[y1].rollback_buffer and by_u[y1].claude_cooldown_blocked)
+        # Badge is Buffer/orange even if locked
+        self.assertEqual(mod.session_badge(by_u[s2], mod.Translator("en")), ("Buffer", "orange"))
+        self.assertEqual(mod.session_badge(by_u[d1], mod.Translator("zh")), ("缓冲", "orange"))
+        by_u[s2].locked = True
+        self.assertEqual(mod.session_badge(by_u[s2], mod.Translator("en")), ("Buffer", "orange"))
+        snap_all = mod.build_menu_snapshot([rep], claude_scope="all", has_claude_hint=True)
+        self.assertIn(s2, {s.uuid for s in snap_all.active})
+        self.assertIn(d1, {s.uuid for s in snap_all.active})
+        self.assertNotIn(s2, {s.uuid for s in snap_all.superseded})
+        self.assertNotIn(s2, {s.uuid for s in snap_all.del_locked})
+        self.assertNotIn(d1, {s.uuid for s in snap_all.del_old})
+        self.assertNotIn(d1, {s.uuid for s in snap_all.del_recent})
+        by_u[s2].locked = False
+
+        # (2) CLI -n counts buffers under Protected with buffer count suffix (NOT in Report only); -v shows Buffer badge
+        parser = mod.build_arg_parser()
+        for lang, exp_cnt, exp_badge in (("en", "3 buffer(s)", "Buffer"), ("zh", "回滚缓冲 3", "缓冲")):
+            buf_n = io.StringIO()
+            with contextlib.redirect_stdout(buf_n):
+                mod.print_report([rep], parser.parse_args(["-n", "--no-color", "--lang", lang]), mod.Style(False), mod.Translator(lang), self.t3_home)
+            out_n = buf_n.getvalue()
+            self.assertIn(exp_cnt, out_n)
+            self.assertNotIn(mod.Translator(lang)("sec_report"), out_n)
+            self.assertNotIn(s2[:8], out_n)
+            buf_v = io.StringIO()
+            with contextlib.redirect_stdout(buf_v):
+                mod.print_report([rep], parser.parse_args(["-n", "-v", "--no-color", "--lang", lang]), mod.Style(False), mod.Translator(lang), self.t3_home)
+            self.assertIn(exp_badge, buf_v.getvalue())
+
+        # Also verify <24h DELETED + rollback_buffer is excluded from del_recent
+        by_u[d1].too_recent = True
+        snap_rec_buf = mod.build_menu_snapshot([rep], claude_scope="all", has_claude_hint=True)
+        self.assertNotIn(d1, {s.uuid for s in snap_rec_buf.del_recent})
+        by_u[d1].too_recent = False
+
+        # (3) Chain-break guard in reverify_claude_before_execute:
+        #     (a) buffer alone -> blocked + expected_stats cleaned; (b) middle fork alone -> blocked;
+        #     (c) s1+s2 without s0 -> blocks both; (d) s0+s1+s2 when s0 has cli entrypoint -> blocks all 3;
+        #     (e) whole clean chain + partial mixed batch (d0 approved, s2 blocked -> expected_stats keeps ONLY d0);
+        #     (f) DELETED buffer d1 alone (parent d0 is DELETED) -> approved;
+        #     (g) invisible intermediate (cli head/tail OR unrecorded) & mixed DELETED->SUPERSEDED chains -> ALL blocked!
+        appr_a, blk_a, exp_a = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_u[s2]], claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual(appr_a, [])
+        self.assertEqual(exp_a, {})
+        self.assertEqual(len(blk_a), 1)
+        self.assertIn("earlier superseded", blk_a[0][1].lower())
+
+        appr_b, blk_b, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_u[s1]], claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual(appr_b, [])
+        self.assertIn("earlier superseded", blk_b[0][1].lower())
+
+        appr_c, blk_c, exp_c = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_u[s1], by_u[s2], by_u[d0]],
+            claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual([s.uuid for s in appr_c], [d0])
+        self.assertEqual({s.uuid for s, _ in blk_c}, {s1, s2})
+        self.assertEqual(set(exp_c.keys()), {(proj / f"{d0}.jsonl").resolve()})
+
+        # Corrupt s0 mid-file entrypoint -> blocks s0 (entrypoint) and cascades to s1 & s2 (chain guard)!
+        s0_orig = (proj / f"{s0}.jsonl").read_bytes()
+        with (proj / f"{s0}.jsonl").open("ab") as fh:
+            fh.write(b'{"type":"assistant","content":"' + b"x" * 70000 + b'"}\n')
+            fh.write(b'{"type":"user","entrypoint":"cli","content":"resume"}\n')
+            fh.write(b'{"type":"assistant","content":"' + b"y" * 140000 + b'"}\n')
+        os.utime(proj / f"{s0}.jsonl", (old, old))
+        rep_cli_s0, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
+        )
+        assert rep_cli_s0 is not None
+        by_cli_s0 = {s.uuid: s for s in rep_cli_s0.sessions}
+        appr_d, blk_d, exp_d = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_cli_s0[s0], by_cli_s0[s1], by_cli_s0[s2]],
+            claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual(appr_d, [])
+        self.assertEqual(exp_d, {})
+        blk_d_map = {s.uuid: r.lower() for s, r in blk_d}
+        self.assertIn("non-t3", blk_d_map[s0])
+        self.assertIn("earlier superseded", blk_d_map[s1])
+        self.assertIn("earlier superseded", blk_d_map[s2])
+        # Restore s0 cleanly -> full chain s0+s1+s2 approved, and DELETED buffer d1 alone approved!
+        (proj / f"{s0}.jsonl").write_bytes(s0_orig)
+        os.utime(proj / f"{s0}.jsonl", (old, old))
+        rep_ok, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
+        )
+        assert rep_ok is not None
+        by_ok = {s.uuid: s for s in rep_ok.sessions}
+        appr_e, blk_e, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_ok[s0], by_ok[s1], by_ok[s2]],
+            claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual(blk_e, [])
+        self.assertEqual({s.uuid for s in appr_e}, {s0, s1, s2})
+
+        appr_f, blk_f, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_ok[d1]], claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual(blk_f, [])
+        self.assertEqual([s.uuid for s in appr_f], [d1])
+
+        # (3g) Invisible intermediate (cli head/tail OR unrecorded) & mixed DELETED->SUPERSEDED chains MUST ALL be blocked!
+        t3_mix = self.tmp / "t3_chain_mix"
+        db_mix = _make_empty_t3_db(t3_mix)
+        cl_mix = self.tmp / "cl_chain_mix"
+        pm = cl_mix / "projects" / "-tmp-mix"
+        # Chain 1: m0 (SUPERSEDED) <- m1 (cli entrypoint, invisible) <- m2 (buffer) <- m3 (head)
+        m0, m1, m2, m3 = (f"fa000000-0000-4000-8000-00000000000{i}" for i in range(4))
+        _add_claude_thread(db_mix, tid="t-m-cli", title="MidCli", head_uid=m3, attempts=[m0, m1, m2, m3])
+        _write_jsonl(pm / f"{m0}.jsonl", sid=m0, title="MidCli", mtime=old)
+        _write_jsonl(pm / f"{m1}.jsonl", sid=m1, forked_from=m0, entrypoint="cli", title="MidCli", mtime=old)
+        _write_jsonl(pm / f"{m2}.jsonl", sid=m2, forked_from=m1, title="MidCli", mtime=old)
+        _write_jsonl(pm / f"{m3}.jsonl", sid=m3, forked_from=m2, title="MidCli", mtime=old)
+        # Chain 2: n0 (SUPERSEDED) <- n1 (unrecorded in run_attempts) <- n2 (buffer) <- n3 (head)
+        n0, n1, n2, n3 = (f"fb000000-0000-4000-8000-00000000000{i}" for i in range(4))
+        _add_claude_thread(db_mix, tid="t-m-unrec", title="MidUnrec", head_uid=n3, attempts=[n0, n2, n3])
+        _write_jsonl(pm / f"{n0}.jsonl", sid=n0, title="MidUnrec", mtime=old)
+        _write_jsonl(pm / f"{n1}.jsonl", sid=n1, forked_from=n0, title="MidUnrec", mtime=old)
+        _write_jsonl(pm / f"{n2}.jsonl", sid=n2, forked_from=n1, title="MidUnrec", mtime=old)
+        _write_jsonl(pm / f"{n3}.jsonl", sid=n3, forked_from=n2, title="MidUnrec", mtime=old)
+        # Chain 3: g0 (SUPERSEDED) <- g1 (DELETED) <- g2 (DELETED buffer) <- g3 (head)
+        g0, g1, g2, g3 = (f"fc000000-0000-4000-8000-00000000000{i}" for i in range(4))
+        _add_claude_thread(db_mix, tid="t-m-live", title="MixLive", head_uid=g3, attempts=[g0, g3])
+        _add_claude_thread(db_mix, tid="t-m-del", title="MixDel", head_uid=g2, attempts=[g1, g2], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(pm / f"{g0}.jsonl", sid=g0, title="MixLive", mtime=old)
+        _write_jsonl(pm / f"{g1}.jsonl", sid=g1, forked_from=g0, title="MixDel", mtime=old)
+        _write_jsonl(pm / f"{g2}.jsonl", sid=g2, forked_from=g1, title="MixDel", mtime=old)
+        _write_jsonl(pm / f"{g3}.jsonl", sid=g3, forked_from=g2, title="MixLive", mtime=old)
+        rep_mix, _ = mod.build_claude_plan(t3_mix, claude_home=cl_mix, claude_scope="all", min_age_hours=24.0)
+        assert rep_mix is not None
+        by_mix = {s.uuid: s for s in rep_mix.sessions}
+        for target_uids in ([m2], [n2], [g1], [g2], [g1, g2]):
+            appr_m, blk_m, exp_m = mod.reverify_claude_before_execute(
+                t3_mix, mod.Translator("en"), [by_mix[u] for u in target_uids],
+                claude_home=cl_mix, min_age_hours=24.0,
+            )
+            self.assertEqual(appr_m, [], f"expected block for {target_uids}")
+            self.assertEqual(exp_m, {})
+            self.assertEqual({s.uuid for s, _ in blk_m}, set(target_uids))
+
+        # (3h) Deleted leaf branches forked off an active head OR off a rollback buffer are NOT on any live chain
+        #      and MUST remain cleanable under both 'deleted' and 'all' scopes (never falsely blocked by chain guard)!
+        x_hd = "fd000000-0000-4000-8000-000000000001"
+        x_buf = "fd000000-0000-4000-8000-000000000002"
+        _add_claude_thread(db, tid="t-leaf-hd", title="LeafHd", head_uid=x_hd, attempts=[x_hd], deleted_at="2026-12-20T00:00:00.000Z")
+        _add_claude_thread(db, tid="t-leaf-buf", title="LeafBuf", head_uid=x_buf, attempts=[x_buf], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj / f"{x_hd}.jsonl", sid=x_hd, forked_from=s3, title="LeafHd", mtime=old)
+        _write_jsonl(proj / f"{x_buf}.jsonl", sid=x_buf, forked_from=s2, title="LeafBuf", mtime=old)
+        for leaf_scope in ("deleted", "all"):
+            rep_leaf, _ = mod.build_claude_plan(
+                self.t3_home, claude_home=self.claude_home, claude_scope=leaf_scope, min_age_hours=24.0,
+            )
+            assert rep_leaf is not None
+            sel_leaf = [s for s in rep_leaf.sessions if s.selected]
+            appr_leaf, blk_leaf, _ = mod.reverify_claude_before_execute(
+                self.t3_home, mod.Translator("en"), sel_leaf, claude_home=self.claude_home, min_age_hours=24.0,
+            )
+            self.assertEqual(blk_leaf, [], f"scope={leaf_scope} unexpectedly blocked {blk_leaf}")
+            appr_ids = {s.uuid for s in appr_leaf}
+            self.assertIn(x_hd, appr_ids)
+            self.assertIn(x_buf, appr_ids)
+        (proj / f"{x_hd}.jsonl").unlink()
+        (proj / f"{x_buf}.jsonl").unlink()
+
+        # (4) TUI selector 'b' contract WITH regular candidates (d0 DELETED, s0/s1 SUPERSEDED) AND buffers (d1, s2, y1):
+        #     - '-v' (verbose=True) shows Active but MUST NOT auto-open buffers!
+        #     - Pressing 'b' appends buffers AFTER regular rows, toggles footer to 'Hide buffers', jumps cursor to FIRST buffer (d1)!
+        #     - Pressing 'a' WHILE buffers are visible MUST NOT select DELETED buffer d1 (only regular DELETED d0)!
+        #     - Pressing 's' while 'b' is on shows Active + Buffer together; closing 'b' clears checked buffer!
+        #     - Cancelling confirm & re-entering with sel_state preserves show_buffers=True and checked buffer!
+        #     - Pure-regular snapshot with 0 buffers MUST NOT show 'b' in footer!
+        rep_no_buf = mod.ProfileReport(
+            rep_ok.profile_name, rep_ok.acp_dir, [s for s in rep_ok.sessions if not s.rollback_buffer], kind="claude",
+        )
+        snap_nb = mod.build_menu_snapshot([rep_no_buf], claude_scope="all", has_claude_hint=True)
+        nb_frames: List[str] = []
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: nb_frames.append("\n".join(lines))), \
+                mock.patch.object(mod, "read_key", return_value="esc"):
+            mod.tui_per_session_selector([rep_no_buf], snap_nb, parser.parse_args(["--lang", "en"]), mod.Style(False), mod.Translator("en"), {})
+        self.assertNotIn("Show buffers", base.strip_ansi(nb_frames[0]))
+
+        snap_mix = mod.build_menu_snapshot([rep_ok], claude_scope="all", has_claude_hint=True)
+        # Note: d0 is pre-selected; start with -v (verbose=True) -> Active shown, Buffer STILL hidden!
+        # Sequence: b (show buffers, jump to d1!) -> n (clear all) -> a (all deleted while buffers visible -> ONLY d0, NOT d1!)
+        #           -> space (check d1!) -> b (hide buffers -> clears d1, keeps d0!) -> b (re-show, jump to d1)
+        #           -> n -> space (check ONLY d1) -> enter (returns [d1] with show_buffers=True in sel_state!)
+        mix_frames: List[str] = []
+        mix_keys = iter(["b", "n", "a", "space", "b", "b", "n", "space", "enter"])
+        mix_state: dict = {}
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: mix_frames.append("\n".join(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(mix_keys)):
+            res_mix = mod.tui_per_session_selector(
+                [rep_ok], snap_mix, parser.parse_args(["-v", "--lang", "en"]), mod.Style(False), mod.Translator("en"), mix_state,
+            )
+        assert res_mix is not None
+        chosen_mix, _ = res_mix
+        self.assertEqual([s.uuid for s in chosen_mix], [d1])
+        self.assertTrue(mix_state["show_buffers"])
+        # Frame 0 (-v): Active shown, Show buffers in footer, NO Buffer rows!
+        f0 = base.strip_ansi(mix_frames[0])
+        self.assertIn("Active", f0)
+        self.assertIn("Show buffers", f0)
+        self.assertNotIn("Buffer", f0)
+        # Frame 1 (after 'b'): Hide buffers in footer, cursor jumped straight to first buffer d1, Active + Buffer both visible!
+        f1 = base.strip_ansi(mix_frames[1])
+        self.assertIn("Hide buffers", f1)
+        self.assertIn(f"ID {d1}", f1)
+        self.assertIn("○ Buffer", f1)
+        self.assertIn("· Buffer", f1)
+        # Frame 3 (after 'n' then 'a' WHILE buffers are visible): Selected 1 (only regular d0, NOT DELETED buffer d1!)
+        f3 = base.strip_ansi(mix_frames[3])
+        self.assertIn("Pre-selected 1", f3)
+        self.assertFalse(any("◉ Buffer" in ln for ln in f3.splitlines()))
+        # Frame 5 (after checking d1 then hiding 'b'): Selected back to 1 (d1 cleared, d0 kept!)
+        f5 = base.strip_ansi(mix_frames[5])
+        self.assertIn("Pre-selected 1", f5)
+        self.assertNotIn("Buffer", f5)
+        # Re-entering picker with preserved mix_state keeps show_buffers=True and d1 still checked!
+        re_frames: List[str] = []
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: re_frames.append("\n".join(lines))), \
+                mock.patch.object(mod, "read_key", return_value="esc"):
+            mod.tui_per_session_selector([rep_ok], snap_mix, parser.parse_args(["--lang", "en"]), mod.Style(False), mod.Translator("en"), mix_state)
+        self.assertIn("Hide buffers", base.strip_ansi(re_frames[0]))
+        self.assertIn("◉ Buffer", base.strip_ansi(re_frames[0]))
+
+        # (5) Remove s0, s1, y0, d0 so ONLY buffers (d1, s2, y1) and actives remain ->
+        #     Home card shows "100% protected" (0 Superseded / 0 Deleted); empty picker hints 'b'; s2 alone passes reverify!
+        for u in (s0, s1, y0, d0):
+            (proj / f"{u}.jsonl").unlink()
+        rep_only_buf, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
+        )
+        assert rep_only_buf is not None
+        by_ob = {s.uuid: s for s in rep_only_buf.sessions}
+        snap_ob = mod.build_menu_snapshot([rep_only_buf], claude_scope="all", has_claude_hint=True)
+        self.assertEqual(snap_ob.superseded, [])
+        self.assertEqual(snap_ob.del_old, [])
+        card_ob = "\n".join(mod._render_home_card(snap_ob, 68, mod.Style(False), mod.Translator("en")))
+        self.assertIn("100% protected", card_ob)
+        appr_s2_only, blk_s2_only, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_ob[s2]], claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual(blk_s2_only, [])
+        self.assertEqual([s.uuid for s in appr_s2_only], [s2])
+
+        for lang, exp_hint in (
+            ("en", "Press b to show 3 rollback buffer(s)"),
+            ("zh", "按 b 可显示 3 个回滚缓冲"),
+        ):
+            eb_frames: List[str] = []
+            eb_keys = iter(["b", "space", "b", "enter", "esc"])
+            with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                    mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: eb_frames.append("\n".join(lines))), \
+                    mock.patch.object(mod, "read_key", side_effect=lambda: next(eb_keys)):
+                mod.tui_per_session_selector(
+                    [rep_only_buf], snap_ob, parser.parse_args(["--lang", lang]), mod.Style(False), mod.Translator(lang), {},
+                )
+            self.assertIn(exp_hint, base.strip_ansi(eb_frames[0]))
+            for idx_f, fr in enumerate(eb_frames):
+                lines = base.strip_ansi(fr).splitlines()
+                self.assertLessEqual(len(lines), 20, f"lang={lang} frame={idx_f} exceeded 20 lines")
+                self.assertLessEqual(max(mod.display_width(ln) for ln in lines), 74)
+
+        # (6) Worst-case 74x20 SSH confirm screen with rollback buffer + DELETED + cooldown + 2-line root + partial busy
+        #     replaces confirm_claude_super with confirm_claude_buf, KEEPS confirm_claude_del, fits <=20 rows & <=74 cols across ALL pages!
+        long_root = self.tmp / ("r" * 70) / ("s" * 70)
+        long_root.mkdir(parents=True, exist_ok=True)
+        by_ob[d1].too_recent = True
+        for lang, exp_buf_msg, exp_del_msg, exp_badge in (
+            ("en", "rollback buffer(s)", "no longer resumable", "Buffer"),
+            ("zh", "回滚缓冲", "无法再用", "缓冲"),
+        ):
+            c_frames: List[List[str]] = []
+            c_keys = iter(["pgdn", "pgdn", "pgup", "esc"])
+            with mock.patch.object(mod, "is_remote_ssh_session", return_value=True), \
+                    mock.patch.object(mod, "_remote_identity", return_value=("longusername", "very-long-remote-gpu-worker-hostname.internal.example.com")), \
+                    mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                    mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: c_frames.append(list(lines))), \
+                    mock.patch.object(mod, "read_key", side_effect=lambda: next(c_keys)):
+                ok_c, _ = mod.tui_confirm_cleanup(
+                    [by_ob[d1], by_ob[s2], by_ob[y1]], prune_summaries=True, can_toggle_prune=True,
+                    orphan_summary_count=3, skipped_busy_summaries=1,
+                    min_age_hours=24.0, st=mod.Style(False), tr=mod.Translator(lang), t3_home=long_root,
+                )
+            self.assertFalse(ok_c)
+            joined_c = "\n".join(c_frames[0])
+            self.assertIn(exp_buf_msg, joined_c)
+            self.assertIn(exp_del_msg, joined_c)
+            self.assertIn(exp_badge, joined_c)
+            self.assertNotIn("past 2 compactions", joined_c)
+            self.assertNotIn("两次压缩之前", joined_c)
+            for idx_f, fr in enumerate(c_frames):
+                self.assertLessEqual(len(fr), 20, f"confirm lang={lang} frame={idx_f} had {len(fr)} lines")
+                self.assertLessEqual(max(mod.display_width(base.strip_ansi(ln)) for ln in fr), 74)
+
 
 if __name__ == "__main__":
     unittest.main()

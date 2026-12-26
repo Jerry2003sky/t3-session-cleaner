@@ -53,7 +53,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 | --- | --- |
 | `↑` / `↓` 或 `j` / `k` | 移动光标 / 滚动（长列表可用 `PgUp` / `PgDn` 翻页） |
 | `Space` | 勾选 / 取消会话（自定义勾选页） |
-| `a` / `n` / `s` | 全选已删（含冷静期内）/ 清空 / 显示或隐藏活跃（自定义勾选页） |
+| `a` / `n` / `s` / `b` | 全选已删（含冷静期内）/ 清空 / 显示活跃 / 显示回滚缓冲（自定义勾选页） |
 | `c` | 在主面板切换 Claude 清理范围（关闭 / 仅压缩旧代 / 仅已删对话 / 全部） |
 | `p` | 开关 `conversation_summaries.db` 索引同步（需无活跃 `agy`） |
 | `Enter` | 确认 / 打开视图（确认页可按 `y` 快捷确认） |
@@ -115,7 +115,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ## 安全机制与还原
 
 - **最小管理范围** — Antigravity 侧仅管理 `conversations/`、`brain/`、`annotations/` 及（无活跃 `agy` 时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录；Claude Code 侧仅处理同时具备 T3 数据库证据与纯 `t3-code` 入口标记的会话（`projects/`、`session-env/`、`file-history/`），**完全忽略原生 Claude Code / Desktop 会话**，不做 Claude 未关联清理。
-- **Claude 压缩旧链保护** — 仅当旧会话同时被同一活跃线程的 `run_attempts` 记录且沿当前活跃 head 的 `forkedFrom` 连续可达时才视作压缩旧代；`forkedFrom` 只扩大保护集绝不扩大删除集。`forks` 范围仅清理活跃线程的压缩旧代，不触碰已删 Claude 线程及其历史 attempt（注意 Claude Code 自身仍可能按其保留策略清理过旧会话）。默认保留最近 1 代作为回滚缓冲（无父代的 2 代链根文件除外，在 TUI 用 `c` 切至「仅压缩旧代」或「全部」后可在自定义勾选页手动挑选缓冲），旧代仅移走 `.jsonl` 而完整保留伴生目录（防破坏活跃会话引用的 `tool-results`；已移走 `.jsonl` 的旧代伴生目录后续不会自动回收），固定保留 24 小时冷却下限（存活探测失败时，24 小时内的已删 Claude 会话同样受此下限保护，即使传 `--min-age 0`）；已删 Claude 线程及其历史 attempt 在移走前会递归扫描全部保留 `.jsonl`（含嵌套 `subagents/*.jsonl`），若伴生目录仍被引用或扫描不完整则自动保留；落盘前全文件校验防止误删被原生 Claude Code 手动恢复接管过的会话。若 T3 配置了多个不同的 Claude 实例目录，当前仅扫描首个目录并给出提示。
+- **Claude 压缩旧链保护** — 仅当旧会话同时被同一活跃线程的 `run_attempts` 记录且沿当前活跃 head 的 `forkedFrom` 连续可达时才视作压缩旧代；`forkedFrom` 只扩大保护集绝不扩大删除集。`forks` 范围仅清理活跃线程的压缩旧代，不触碰已删 Claude 线程及其历史 attempt（注意 Claude Code 自身仍可能按其保留策略清理过旧会话）。默认保留最近 1 代作为回滚缓冲（无父代的 2 代链根文件除外；回滚缓冲在主面板与 `-n` 中归入「受保护」，在「自定义勾选」默认隐藏、仅按专属 `b` 开关后以独立 `缓冲` 徽章展示供手动选择，绝不进标准/彻底/CLI/自动清理，且禁止在未清理同一对话更早旧代前单独删缓冲以防断链），旧代仅移走 `.jsonl` 而完整保留伴生目录（防破坏活跃会话引用的 `tool-results`；已移走 `.jsonl` 的旧代伴生目录后续不会自动回收），固定保留 24 小时冷却下限（存活探测失败时，24 小时内的已删 Claude 会话同样受此下限保护，即使传 `--min-age 0`）；已删 Claude 线程及其历史 attempt 在移走前会递归扫描全部保留 `.jsonl`（含嵌套 `subagents/*.jsonl`），若伴生目录仍被引用或扫描不完整则自动保留；落盘前全文件校验防止误删被原生 Claude Code 手动恢复接管过的会话。若 T3 配置了多个不同的 Claude 实例目录，当前仅扫描首个目录并给出提示。
 - **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理与 `/swarm` worker、进行中的上下文交接/传输与待执行任务、正在占用的文件，外加默认 **24 小时冷静期**。`agy` 运行时（或无法确认时），24 小时内动过的旧版会话与未关联会话一律保留，即使已选择无视冷静期。
 - **保留可读原标题** — 当 T3 将已删对话标题清洗为 `"Deleted thread"` 时，自动回退读取 `nativeMetadata.title` 或 `conversation_summaries.db` 中的原标题，方便清理前核对。
 - **单包进废纸篓，一键还原** — 每次清理打包为单个时间戳目录移入系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash`），内置 `manifest.json` 与防冲突 `restore.sh`。
