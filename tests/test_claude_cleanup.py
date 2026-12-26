@@ -679,7 +679,10 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(by_h[c0].category, "ACTIVE")
         self.assertFalse(by_h[c0].selected)
 
-        # (3) Nested subagents/agent-1.jsonl referencing a deleted session's companion dir MUST preserve it!
+        # Restore c1 so subsequent subtests evaluate d_sub cleanly as DELETED (not protected by corrupt_head_threads).
+        _write_jsonl(huge_p, sid=c1, forked_from=c0, title="HugeHead", mtime=old)
+
+        # (3) Nested subagents/agent-1.jsonl referencing a deleted session's companion dir MUST preserve it at reverify!
         d_sub = "55555555-0000-4000-8000-000000000020"
         _add_claude_thread(db, tid="t-dsub", title="DelSub", head_uid=d_sub, attempts=[d_sub], deleted_at="2026-12-20T00:00:00.000Z")
         _write_jsonl(proj / f"{d_sub}.jsonl", sid=d_sub, title="DelSub", cwd="/tmp/long", mtime=old)
@@ -699,7 +702,14 @@ class TestClaudeCleanup(unittest.TestCase):
         )
         assert rep_sub is not None
         rec_dsub = next(s for s in rep_sub.sessions if s.uuid == d_sub)
-        self.assertEqual(rec_dsub.paths, [proj / f"{d_sub}.jsonl"])
+        self.assertEqual(rec_dsub.category, "DELETED")
+        appr_sub, blk_sub, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [rec_dsub],
+            claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual(blk_sub, [])
+        self.assertEqual(len(appr_sub), 1)
+        self.assertEqual(appr_sub[0].paths, [proj / f"{d_sub}.jsonl"])
 
         # (4) Symlink project dir causes incomplete reference scan -> conservatively keeps ALL deleted companion dirs!
         sub_agent_jsonl.unlink()
@@ -711,7 +721,14 @@ class TestClaudeCleanup(unittest.TestCase):
         )
         assert rep_sym is not None
         rec_dsub2 = next(s for s in rep_sym.sessions if s.uuid == d_sub)
-        self.assertEqual(rec_dsub2.paths, [proj / f"{d_sub}.jsonl"])
+        self.assertEqual(rec_dsub2.category, "DELETED")
+        appr_sym, blk_sym, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [rec_dsub2],
+            claude_home=self.claude_home, min_age_hours=24.0,
+        )
+        self.assertEqual(blk_sym, [])
+        self.assertEqual(len(appr_sym), 1)
+        self.assertEqual(appr_sym[0].paths, [proj / f"{d_sub}.jsonl"])
 
     def test_claude_probe_failure_overflow_pid_isolation_and_multi_home(self) -> None:
         from unittest import mock
@@ -894,7 +911,13 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(by_uid[shared_u].category, "SUPERSEDED")
         self.assertTrue(by_uid[shared_u].claude_cooldown_blocked)
         self.assertEqual(by_uid[shared_u].paths, [proj_a / f"{shared_u}.jsonl"])
-        self.assertEqual(by_uid[del_chunk].paths, [proj_a / f"{del_chunk}.jsonl"])
+        appr_chk, blk_chk, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_uid[del_chunk]],
+            claude_home=self.claude_home, min_age_hours=0.0,
+        )
+        self.assertEqual(blk_chk, [])
+        self.assertEqual(len(appr_chk), 1)
+        self.assertEqual(appr_chk[0].paths, [proj_a / f"{del_chunk}.jsonl"])
 
         # (5) Cross-filesystem (st_dev mismatch): protected during plan AND caught as rev_claude_dev on late mount swap
         real_lstat = Path.lstat
@@ -1003,8 +1026,8 @@ class TestClaudeCleanup(unittest.TestCase):
                     self.assertIn("another Claude dir", out_txt)
                     mod.disable_auto_clean()
 
-        # (3) 74x20 PTY check: mixed env starts at 'off', 'c' cycles to 'forks' (auto-focuses Deep!),
-        #     custom selector does NOT pre-select Claude SUPERSEDED, View all sessions keeps full inventory,
+        # (3) 74x20 PTY check: mixed env starts at 'off', 'c' cycles to 'forks' (without auto-jumping cursor to Deep),
+        #     custom selector does NOT pre-select Claude SUPERSEDED, View all sessions reflects active scope,
         #     and Auto Clean page renders 4-state clamped Claude row without overflow!
         rc, caps = base.run_pty(
             [
@@ -1014,7 +1037,7 @@ class TestClaudeCleanup(unittest.TestCase):
             self.env, cols=74, rows=20,
             steps=[
                 (b"c", "仅压缩旧代"),
-                (b"jj", "自定义"),
+                (b"jjj", "自定义"),
                 (b"\r", "Space 勾选"),
                 (b"\x1b", "自动清理"),
                 (b"j", "❯ 查看全部会话"),
@@ -1353,9 +1376,9 @@ class TestClaudeCleanup(unittest.TestCase):
                 frame = base.strip_ansi(caps_clamp[idx].split("\x1b[H")[-1])
                 self.assertLessEqual(len(frame.split("\n")), 20)
             self.assertNotIn(tr("claude_scope_all"), base.strip_ansi(caps_clamp[4]))
-            # Mixed env initial 'off' home frame shows Claude discovery count hint!
+            # Mixed env initial 'off' home frame shows quiet scope line (no ~/.claude scan at startup!)
             if lang == "en":
-                self.assertIn("2 found", base.strip_ansi(caps_clamp[0]))
+                self.assertIn("Claude scope: Off", base.strip_ansi(caps_clamp[0]))
 
         # (5) TUI 4-state cycle + 'r' preserves user's scope + --claude forks launches in forks with zero pre-selection
         #     of forks + deleted Claude row truly absent (mutation-verified by Pre-selected 1 & Deleted row check) + 's' shows active Claude!
@@ -1371,7 +1394,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 (b"c", "All"),            # deleted -> all
                 (b"c", "Off"),            # all -> off
                 (b"c", "Forks"),          # off -> forks
-                (b"jj\r", "Select Sessions"),  # open custom selector under 'forks'
+                (b"jjj\r", "Select Sessions"),  # open custom selector under 'forks' (cursor stayed on Standard clean)
                 (b"s", "Active"),         # 's' Show active MUST include active Claude head too
                 (b"\x1b[6~", c_head[:8]), # PgDn on 20-row screen reveals active Claude head row
                 b"\x1b",
@@ -1474,6 +1497,435 @@ class TestClaudeCleanup(unittest.TestCase):
             )
         self.assertTrue(all(len(f) <= 20 for f in painted_cp))
         self.assertTrue(any("↑ +1" in ln and "↓ +1" in ln for ln in painted_cp[1]))
+
+    def test_claude_perf_lazy_load_dynamic_stats_and_config_persistence(self) -> None:
+        from unittest import mock
+
+        acps, agy_dels = base.make_fixture(self.t3_home, del_sizes=(2048,))
+        db = self.t3_home / "userdata" / "statev2.sqlite"
+        old = time.time() - 72 * 3600
+        proj = self.claude_home / "projects" / "-tmp-perf"
+
+        # (1) On-demand unknown-node parsing: cycle H -> P -> D -> X -> D where X is NOT in T3 DB
+        #     AND X's back-edge forkedFrom sits in the middle gap (>64 KiB head, >128 KiB tail)
+        #     MUST still protect D as ACTIVE (no over-deletion!), AND circuit breaker still fires on unparsed t3-code files!
+        u_h = "dddddddd-0000-4000-8000-000000000001"
+        u_p = "dddddddd-0000-4000-8000-000000000002"
+        u_d = "dddddddd-0000-4000-8000-000000000003"
+        u_x = "dddddddd-0000-4000-8000-000000000004"  # intentionally absent from T3 DB!
+        u_native = "dddddddd-0000-4000-8000-000000000005"
+        _add_claude_thread(db, tid="t-cyc", title="CycleUnknown", head_uid=u_h, attempts=[u_h, u_p, u_d])
+        _write_jsonl(proj / f"{u_h}.jsonl", sid=u_h, forked_from=u_p, title="CycleUnknown", mtime=old)
+        _write_jsonl(proj / f"{u_p}.jsonl", sid=u_p, forked_from=u_d, title="CycleUnknown", mtime=old)
+        _write_jsonl(proj / f"{u_d}.jsonl", sid=u_d, forked_from=u_x, title="CycleUnknown", mtime=old)
+        # Put X's back-edge forkedFrom to D strictly inside the unread middle gap (70 KiB head, 140 KiB tail)
+        xp = proj / f"{u_x}.jsonl"
+        xp.parent.mkdir(parents=True, exist_ok=True)
+        xp.write_text(
+            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_x, "content": "H" * 70000}) + "\n"
+            + json.dumps({
+                "type": "user", "entrypoint": "t3-code", "sessionId": u_x,
+                "forkedFrom": {"sessionId": u_d, "messageUuid": "11111111-1111-4111-8111-111111111111"},
+            }) + "\n"
+            + json.dumps({"type": "assistant", "entrypoint": "t3-code", "sessionId": u_x, "content": "T" * 140000}) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(xp, (old, old))
+        _write_jsonl(proj / f"{u_native}.jsonl", sid=u_native, entrypoint="claude-desktop", title="NativeSkip", mtime=old)
+
+        read_calls: List[Path] = []
+        orig_read_meta = mod._read_claude_jsonl_meta
+
+        def _track_read_meta(p: Path):
+            read_calls.append(p)
+            return orig_read_meta(p)
+
+        with mock.patch.object(mod, "_read_claude_jsonl_meta", side_effect=_track_read_meta):
+            rep_cyc, _ = mod.build_claude_plan(
+                self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
+            )
+        assert rep_cyc is not None
+        by_cyc = {s.uuid: s for s in rep_cyc.sessions}
+        self.assertEqual(by_cyc[u_d].category, "ACTIVE")
+        self.assertFalse(by_cyc[u_d].selected)
+        # Native unrelated file was NOT parsed upfront, while unknown cycle node u_x WAS parsed on demand!
+        self.assertIn(proj / f"{u_x}.jsonl", read_calls)
+        self.assertNotIn(proj / f"{u_native}.jsonl", read_calls)
+
+        # Circuit breaker with 0 matched heads must still parse unknown t3-code files on disk and trip!
+        t3_cb = self.tmp / "t3_cb"
+        db_cb = _make_empty_t3_db(t3_cb)
+        missing_hd = "dddddddd-0000-4000-8000-000000000099"
+        _add_claude_thread(db_cb, tid="t-cb", title="MissingHead", head_uid=missing_hd, attempts=[missing_hd])
+        with self.assertRaises(mod.ContractError) as cb_ctx:
+            mod.build_claude_plan(
+                t3_cb, claude_home=self.claude_home, claude_scope="all",
+                min_age_hours=0.0, strict_circuit_breaker=True,
+            )
+        self.assertIn("circuit breaker", str(cb_ctx.exception).lower())
+
+        # (2) Chunked b'"forkedFrom"' pre-check in _scan_claude_jsonl_fork_parents:
+        #     straddling 1 MiB boundary, absent token, corrupt JSON, multi-parent, and OSError.
+        f_bound = self.tmp / "bound.jsonl"
+        tok_prefix = b'{"type":"user","pad":"'
+        tok_mid = b'","forkedFrom":{"sessionId":"' + u_p.encode("ascii") + b'"}}\n'
+        pad_n = (1024 * 1024) - len(tok_prefix) - 5 - 2
+        f_bound.write_bytes(tok_prefix + (b"a" * pad_n) + tok_mid)
+        self.assertEqual(mod._scan_claude_jsonl_fork_parents(f_bound), ({u_p}, False))
+
+        f_none = self.tmp / "none.jsonl"
+        f_none.write_bytes(b'{"type":"user","x":"' + (b"b" * (1024 * 1024 + 100)) + b'"}\n')
+        self.assertEqual(mod._scan_claude_jsonl_fork_parents(f_none), (set(), False))
+
+        f_corrupt = self.tmp / "corrupt.jsonl"
+        f_corrupt.write_bytes(b'{"forkedFrom": broken\n')
+        self.assertEqual(mod._scan_claude_jsonl_fork_parents(f_corrupt)[1], True)
+
+        f_multi = self.tmp / "multi.jsonl"
+        f_multi.write_text(
+            json.dumps({"forkedFrom": {"sessionId": u_p}}) + "\n"
+            + json.dumps({"forkedFrom": {"sessionId": u_d}}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(mod._scan_claude_jsonl_fork_parents(f_multi)[1], True)
+        self.assertEqual(mod._scan_claude_jsonl_fork_parents(self.tmp / "does_not_exist.jsonl")[1], True)
+
+        # (3) Preview with real DELETED companion dirs MUST NOT invoke _find_referenced_claude_companions;
+        #     reverify protects a deleted companion dir cited by a verified SUPERSEDED fork in the same batch,
+        #     catches JSONL edits even when a companion dir has a newer mtime, AND rejects post-preview path expansion!
+        f_old = "f01df01d-0000-4000-8000-000000000010"
+        f_buf = "dddddddd-0000-4000-8000-000000000011"
+        f_hd = "dddddddd-0000-4000-8000-000000000012"
+        d_cited = "de1c17ed-0000-4000-8000-00000000001a"
+        _add_claude_thread(db, tid="t-sup-ref", title="SupRef", head_uid=f_hd, attempts=[f_old, f_buf, f_hd])
+        _add_claude_thread(db, tid="t-del-cited", title="DelCited", head_uid=d_cited, attempts=[d_cited], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(
+            proj / f"{f_old}.jsonl", sid=f_old, title="SupRef",
+            extra_lines=[{"type": "assistant", "content": f"Read /tmp/x/.claude/projects/-tmp-perf/{d_cited}/tool-results/z.txt"}],
+            mtime=old,
+        )
+        _write_jsonl(proj / f"{f_buf}.jsonl", sid=f_buf, forked_from=f_old, title="SupRef", mtime=old)
+        _write_jsonl(proj / f"{f_hd}.jsonl", sid=f_hd, forked_from=f_buf, title="SupRef", mtime=old)
+        d_cited_jp = _write_jsonl(proj / f"{d_cited}.jsonl", sid=d_cited, title="DelCited", mtime=old)
+        dc_f = proj / d_cited / "tool-results" / "z.txt"
+        dc_f.parent.mkdir(parents=True, exist_ok=True)
+        dc_f.write_text("from-superseded-ref", encoding="utf-8")
+        comp_newer = old + 300
+        for pp in (dc_f, dc_f.parent, proj / d_cited):
+            os.utime(pp, (comp_newer, comp_newer))
+
+        with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=AssertionError("preview must not scan companions")):
+            rep_all, _ = mod.build_claude_plan(
+                self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
+            )
+        assert rep_all is not None
+        by_all = {s.uuid: s for s in rep_all.sessions}
+        # Test TOCTOU: edit JSONL after preview with mtime between old and comp_newer -> MUST be rejected as rev_modified!
+        orig_bytes = d_cited_jp.read_bytes()
+        d_cited_jp.write_bytes(orig_bytes + json.dumps({"type": "assistant", "entrypoint": "t3-code", "content": "edit"}).encode("utf-8") + b"\n")
+        os.utime(d_cited_jp, (old + 100, old + 100))
+        appr_mod, blk_mod, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_all[d_cited]],
+            claude_home=self.claude_home, min_age_hours=0.0,
+        )
+        self.assertEqual(appr_mod, [])
+        self.assertEqual(len(blk_mod), 1)
+        self.assertIn("modified after preview", blk_mod[0][1].lower())
+        # Restore exact bytes/mtime and re-plan cleanly for batch companion check & path-expansion guard
+        d_cited_jp.write_bytes(orig_bytes)
+        os.utime(d_cited_jp, (old, old))
+        rep_all, _ = mod.build_claude_plan(
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
+        )
+        assert rep_all is not None
+        by_all = {s.uuid: s for s in rep_all.sessions}
+        # New companion dir created AFTER preview MUST NOT expand cleaned paths (rejected as rev_modified)
+        late_env = self.claude_home / "session-env" / d_cited
+        late_env.mkdir(parents=True, exist_ok=True)
+        (late_env / "env").write_text("late=1", encoding="utf-8")
+        for pp in (late_env / "env", late_env):
+            os.utime(pp, (old, old))
+        appr_exp, blk_exp, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_all[d_cited]],
+            claude_home=self.claude_home, min_age_hours=0.0,
+        )
+        self.assertEqual(appr_exp, [])
+        self.assertEqual(len(blk_exp), 1)
+        self.assertIn("modified after preview", blk_exp[0][1].lower())
+        shutil.rmtree(late_env)
+
+        # Dual-thread shared corrupt ancestor: regardless of which thread visits corrupt X first, D is protected!
+        sh_x = "cccccccc-0000-4000-8000-000000000090"
+        sh_d = "cccccccc-0000-4000-8000-000000000091"
+        sh_p = "cccccccc-0000-4000-8000-000000000092"
+        sh_h1 = "cccccccc-0000-4000-8000-000000000093"
+        sh_h2 = "cccccccc-0000-4000-8000-000000000094"
+        t3_sh = self.tmp / "t3_shared_corrupt"
+        db_sh = _make_empty_t3_db(t3_sh)
+        _add_claude_thread(db_sh, tid="t-a-first", title="First", head_uid=sh_h1, attempts=[sh_h1])
+        _add_claude_thread(db_sh, tid="t-b-second", title="Second", head_uid=sh_h2, attempts=[sh_d, sh_p, sh_h2])
+        proj_sh = self.tmp / "claude_shared_corrupt" / "projects" / "-tmp-sh"
+        _write_jsonl(proj_sh / f"{sh_h1}.jsonl", sid=sh_h1, forked_from=sh_x, title="First", mtime=old)
+        _write_jsonl(proj_sh / f"{sh_h2}.jsonl", sid=sh_h2, forked_from=sh_p, title="Second", mtime=old)
+        _write_jsonl(proj_sh / f"{sh_p}.jsonl", sid=sh_p, forked_from=sh_d, title="Second", mtime=old)
+        _write_jsonl(proj_sh / f"{sh_d}.jsonl", sid=sh_d, forked_from=sh_x, title="Second", mtime=old)
+        sx = proj_sh / f"{sh_x}.jsonl"
+        sx.parent.mkdir(parents=True, exist_ok=True)
+        sx.write_bytes(
+            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": sh_x, "content": "H" * 70000}).encode("utf-8") + b"\n"
+            + b'{"forkedFrom": corrupt\n'
+            + json.dumps({"type": "assistant", "entrypoint": "t3-code", "sessionId": sh_x, "content": "T" * 140000}).encode("utf-8") + b"\n"
+        )
+        os.utime(sx, (old, old))
+        rep_sh, _ = mod.build_claude_plan(
+            t3_sh, claude_home=self.tmp / "claude_shared_corrupt", claude_scope="all", min_age_hours=0.0,
+        )
+        assert rep_sh is not None
+        by_sh = {s.uuid: s for s in rep_sh.sessions}
+        self.assertEqual(by_sh[sh_d].category, "ACTIVE")
+        self.assertFalse(by_sh[sh_d].selected)
+
+        appr_pair, blk_pair, _ = mod.reverify_claude_before_execute(
+            self.t3_home, mod.Translator("en"), [by_all[f_old], by_all[d_cited]],
+            claude_home=self.claude_home, min_age_hours=0.0,
+        )
+        self.assertEqual(blk_pair, [])
+        appr_by_u = {s.uuid: s for s in appr_pair}
+        self.assertEqual(appr_by_u[d_cited].paths, [d_cited_jp])
+
+        # (4) Dynamic MenuSnapshot scoping (sessions, totals, warnings, staging, owner_mismatch) + tui_view_all_sessions
+        _, agy_reps = mod.build_plan(
+            self.t3_home, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True,
+        )
+        agy_bytes = sum(s.size_bytes for r in agy_reps for s in r.sessions)
+        agy_cnt = sum(len(r.sessions) for r in agy_reps)
+        rep_noisy = mod.ProfileReport(
+            rep_all.profile_name, rep_all.acp_dir, list(rep_all.sessions),
+            staging_leftovers=[self.claude_home / ".t3-clean-staging" / "x"],
+            staging_error="staging err",
+            kind="claude",
+            claude_scan_error="scan err",
+            claude_info_warnings=["multi home warn"],
+        )
+        snap_off = mod.build_menu_snapshot(agy_reps + [rep_noisy], claude_scope="off", has_claude_hint=True)
+        snap_forks = mod.build_menu_snapshot(agy_reps + [rep_all], claude_scope="forks", has_claude_hint=True)
+        snap_del = mod.build_menu_snapshot(agy_reps + [rep_all], claude_scope="deleted", has_claude_hint=True)
+        snap_all = mod.build_menu_snapshot(agy_reps + [rep_all], claude_scope="all", has_claude_hint=True)
+        self.assertEqual(snap_off.total_bytes, agy_bytes)
+        self.assertEqual(len(snap_off.all_sessions), agy_cnt)
+        self.assertEqual(snap_off.staging_leftovers, [])
+        self.assertEqual(snap_off.staging_errors, [])
+        self.assertEqual(snap_off.claude_scan_errors, [])
+        self.assertEqual(snap_off.claude_warnings, [])
+        self.assertFalse(any(s.kind == "claude" for s in snap_off.all_sessions))
+        self.assertTrue(any(s.uuid == f_old for s in snap_forks.all_sessions))
+        self.assertFalse(any(s.uuid == d_cited for s in snap_forks.all_sessions))
+        self.assertTrue(any(s.uuid == d_cited for s in snap_del.all_sessions))
+        self.assertFalse(any(s.uuid == f_old for s in snap_del.all_sessions))
+        self.assertTrue(any(s.uuid == f_old for s in snap_all.all_sessions) and any(s.uuid == d_cited for s in snap_all.all_sessions))
+        self.assertGreater(snap_all.total_bytes, snap_forks.total_bytes)
+        self.assertGreater(snap_forks.total_bytes, snap_off.total_bytes)
+        # Owner mismatch excludes Claude sessions even when scope="forks", while showing warning
+        rep_own = mod.ProfileReport(
+            rep_all.profile_name, rep_all.acp_dir, list(rep_all.sessions),
+            owner_mismatch_error="owned by root", kind="claude",
+        )
+        snap_own = mod.build_menu_snapshot(agy_reps + [rep_own], claude_scope="forks", has_claude_hint=True)
+        self.assertEqual(snap_own.total_bytes, agy_bytes)
+        self.assertEqual(snap_own.claude_owner_mismatch_error, "owned by root")
+        # tui_view_all_sessions respects snap scoping (excludes d_cited under forks, excludes all Claude under off)
+        for test_snap, must_have, must_not_have in (
+            (snap_off, [], [f_old[:8], d_cited[:8]]),
+            (snap_forks, [f_old[:8]], [d_cited[:8]]),
+        ):
+            det_frames: List[str] = []
+            with mock.patch.object(mod, "_term_size", return_value=(100, 28)), \
+                    mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: det_frames.append("\n".join(lines))), \
+                    mock.patch.object(mod, "read_key", return_value="esc"):
+                mod.tui_view_all_sessions(agy_reps + [rep_all], mod.Style(False), mod.Translator("en"), test_snap)
+            joined = base.strip_ansi("\n".join(det_frames))
+            for tok in must_have:
+                self.assertIn(tok, joined)
+            for tok in must_not_have:
+                self.assertNotIn(tok, joined)
+
+        # (5) Pure Antigravity + failed outbox UUID MUST NOT trigger Claude UI; saved tui_claude="all" on pure-Agy DB
+        #     makes 0 Claude scans and does NOT overwrite config.json!
+        t3_pure_agy = self.tmp / "t3_pure_agy"
+        base.make_fixture(t3_pure_agy, del_sizes=(1024,))
+        conn_pa = sqlite3.connect(t3_pure_agy / "userdata" / "statev2.sqlite")
+        conn_pa.execute(
+            "INSERT INTO orchestration_v2_effect_outbox (thread_id, status, payload_json) VALUES (?, ?, ?)",
+            ("t-outbox", "failed", json.dumps({"someId": "eeeeeeee-0000-4000-8000-000000000001"})),
+        )
+        conn_pa.commit()
+        conn_pa.close()
+        st_pa, _ = mod.build_plan(t3_pure_agy, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True)
+        self.assertFalse(mod._state_has_claude(st_pa))
+
+        cfg_file = mod.config_file_path()
+        mod.save_tui_claude_scope("all")
+        pa_scans = {"n": 0}
+        pa_frames: List[str] = []
+        pa_keys = iter(["r", "c", "esc"])
+        with mock.patch.object(mod, "_scan_claude_disk", side_effect=lambda *a, **kw: pa_scans.__setitem__("n", pa_scans["n"] + 1)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "_term_size", return_value=(100, 28)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: pa_frames.append("\n".join(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(pa_keys)):
+            rc_pa = mod.main(["--t3-home", str(t3_pure_agy), "-i", "--lang", "en"])
+        self.assertEqual(rc_pa, 0)
+        self.assertEqual(pa_scans["n"], 0)
+        self.assertNotIn("Claude scope", base.strip_ansi("\n".join(pa_frames)))
+        self.assertEqual(mod.load_saved_tui_claude_scope(), "all")
+
+        # (6) config.json locking/merge/corrupt/RecursionError + SSH end-to-end isolation + CLI --apply isolation
+        cfg_file.unlink()
+        mod.save_lang("zh")
+        mod.save_tui_claude_scope("forks")
+        mod.save_lang("en")
+        self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8")), {"lang": "en", "tui_claude": "forks"})
+        cfg_file.write_text('{"tui_claude": "bogus", "lang": "zh"}\n', encoding="utf-8")
+        self.assertIsNone(mod.load_saved_tui_claude_scope())
+        self.assertEqual(mod.load_saved_lang(), "zh")
+        cfg_file.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+        self.assertEqual(mod._load_config_dict(), {})
+
+        # CLI --apply (without --lang too!) ignores saved tui_claude="all"
+        cfg_file.write_text('{"tui_claude": "all", "lang": "en"}\n', encoding="utf-8")
+        r_cli_ign = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--apply", "-y"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_cli_ign.returncode, 0, r_cli_ign.stderr)
+        self.assertTrue((proj / f"{f_old}.jsonl").exists())
+        self.assertTrue((proj / f"{d_cited}.jsonl").exists())
+
+        # End-to-end SSH TUI: pressing 'c' under _REMOTE_SSH_ACTIVE=True never reads or writes config.json!
+        ssh_keys = iter(["c", "esc"])
+        ssh_frames: List[str] = []
+        with mock.patch.object(mod, "_REMOTE_SSH_ACTIVE", True), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "_term_size", return_value=(100, 28)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: ssh_frames.append("\n".join(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(ssh_keys)):
+            rc_ssh_tui = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
+        self.assertEqual(rc_ssh_tui, 0)
+        # Started at 'off' (did NOT load saved "all"), cycled to 'forks', and left config.json untouched as "all"!
+        self.assertIn("Claude scope: Off", base.strip_ansi(ssh_frames[0]))
+        self.assertIn("Claude scope: Forks", base.strip_ansi(ssh_frames[-1]))
+        self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["tui_claude"], "all")
+
+        # (7) Per-key scan count assertions (NO --claude-home -> exercises _state_has_claude via CLAUDE_CONFIG_DIR!):
+        #     startup=0, r=0, c(forks)=1, c(del)=1, c(all)=1, c(off)=1, r(at off, drops cache)=1, c(forks, reloads)=2!
+        #     Also asserts stage_claude_scan progress card painted & _flush_tty_input called!
+        cfg_file.unlink()
+        scan_hits = {"n": 0}
+        scan_before_key: List[int] = []
+        stages_painted: List[str] = []
+        flush_calls = {"n": 0}
+        orig_scan = mod._scan_claude_disk
+
+        def _count_scan(*a, **kw):
+            scan_hits["n"] += 1
+            return orig_scan(*a, **kw)
+
+        key_seq = ["r", "c", "c", "c", "c", "r", "c", "esc"]
+        key_it = iter(key_seq)
+
+        def _next_key() -> str:
+            scan_before_key.append(scan_hits["n"])
+            return next(key_it)
+
+        with mock.patch.object(mod, "_scan_claude_disk", side_effect=_count_scan), \
+                mock.patch.object(mod, "_flush_tty_input", side_effect=lambda: flush_calls.__setitem__("n", flush_calls["n"] + 1)), \
+                mock.patch.object(mod, "tui_paint_progress", side_effect=lambda msg, **kw: stages_painted.append(msg)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "_term_size", return_value=(100, 28)), \
+                mock.patch.object(mod, "paint_screen"), \
+                mock.patch.object(mod, "read_key", side_effect=_next_key):
+            rc_lazy = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
+        self.assertEqual(rc_lazy, 0)
+        self.assertEqual(scan_before_key, [0, 0, 1, 1, 1, 1, 1, 2])
+        self.assertIn("Scanning Claude sessions…", stages_painted)
+        self.assertEqual(flush_calls["n"], 4)
+        self.assertEqual(mod.load_saved_tui_claude_scope(), "forks")
+
+        # (8) Explicit --claude deleted launches in Deleted, AND pressing 'c' inside that session does NOT overwrite config.json!
+        one_frames: List[str] = []
+        keys_one = iter(["c", "esc"])
+        with mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "_term_size", return_value=(100, 28)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: one_frames.append("\n".join(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_one)):
+            rc_one = mod.main([
+                "--t3-home", str(self.t3_home), "--claude", "deleted", "-i", "--lang", "en",
+            ])
+        self.assertEqual(rc_one, 0)
+        self.assertIn("Claude scope: Deleted", base.strip_ansi(one_frames[0]))
+        self.assertIn("Claude scope: All", base.strip_ansi(one_frames[1]))
+        self.assertEqual(mod.load_saved_tui_claude_scope(), "forks")
+
+        # (9) Unresolvable ~nonexistent homePath in settings.json MUST NOT crash TUI on lazy load!
+        cfg_file.unlink()
+        (self.t3_home / "userdata" / "settings.json").write_text(
+            json.dumps({
+                "providerInstances": {
+                    "bad": {"driver": "claudeAgent", "enabled": True, "config": {"homePath": "~nonexistent_t3_user_xyz/c"}},
+                }
+            }),
+            encoding="utf-8",
+        )
+        bad_frames: List[str] = []
+        keys_bad = iter(["c", "c", "c", "c", "esc"])
+        with mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "_term_size", return_value=(100, 28)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: bad_frames.append("\n".join(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_bad)):
+            rc_bad = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
+        self.assertEqual(rc_bad, 0)
+        self.assertIn("Scanning Claude sessions…", base.strip_ansi(bad_frames[1]))
+        self.assertIn("Claude scan failed", base.strip_ansi(bad_frames[2]))
+        self.assertIn("Claude scope: Off", base.strip_ansi(bad_frames[-1]))
+        # Also verify startup-time fallback in main() when saved scope is already "forks" and homePath is unresolvable!
+        mod.save_tui_claude_scope("forks")
+        bad_start_frames: List[str] = []
+        with mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "_term_size", return_value=(100, 28)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: bad_start_frames.append("\n".join(lines))), \
+                mock.patch.object(mod, "read_key", return_value="esc"):
+            rc_bad_start = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
+        self.assertEqual(rc_bad_start, 0)
+        self.assertIn("Claude scan failed", base.strip_ansi(bad_start_frames[0]))
+        (self.t3_home / "userdata" / "settings.json").unlink()
+
+        # (10) Next PTY run without --claude restores saved "deleted" automatically and cycles to "off"
+        mod.save_tui_claude_scope("deleted")
+        rc_restore, caps_restore = base.run_pty(
+            [
+                sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
+                "--claude-home", str(self.claude_home), "-i", "--lang", "en",
+            ],
+            env=self.env, cols=100, rows=28,
+            steps=[(b"c", "All"), (b"c", "Off"), (b"q", None)],
+        )
+        self.assertEqual(rc_restore, 0)
+        self.assertIn("Claude scope: Deleted", base.strip_ansi(caps_restore[0]))
+        self.assertIn("Claude scope: All", base.strip_ansi(caps_restore[1]))
+        self.assertIn("Claude scope: Off", base.strip_ansi(caps_restore[2]))
+        self.assertEqual(mod.load_saved_tui_claude_scope(), "off")
 
 
 if __name__ == "__main__":

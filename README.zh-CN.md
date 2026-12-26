@@ -47,7 +47,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 - **彻底清理** — 清理全部已删对话（忽略冷静期；若 Claude 存活探测失败，24 小时内已删 Claude 会话仍受保护）以及**旧版会话**（Antigravity 撤回、`/clear`、恢复失败旧段；当 TUI 的 Claude 范围为「仅压缩旧代」或「全部」时包含 Claude 后台压缩旧链，默认保留最近 1 代作回滚缓冲、2 代链根文件除外，固定遵守 24 小时下限）。
 - **清理索引** — 在目标 Profile 无活跃 Antigravity（`agy`）会话时移除 `conversation_summaries.db` 失效记录（并同步清理 `jetbox_summaries_proto.pb` 对应缓存），无需退出 T3 Code。
 - **未关联会话** — 磁盘上无对应 T3 线程记录的会话，默认绝不自动清理（可在「自定义勾选…」或 CLI `--include-unknown` 中手动挑选，也可在「自动清理…」中主动开启；若对应 Profile 的 `conversation_summaries.db` 读取失败则会暂禁清理）。
-- **Claude 范围（`c`）** — 同时存在 Antigravity 与 Claude 的环境下，TUI 默认 `关闭`（只清 Antigravity；纯 Claude 机器默认 `仅压缩旧代`）。在主面板按 `c` 可实时循环切换 `关闭 → 仅压缩旧代 → 仅已删对话 → 全部`（也可用 `--claude forks|deleted|all` 指定初始范围启动）。
+- **Claude 范围（`c`）** — 同时存在 Antigravity 与 Claude 的环境下，TUI 默认 `关闭`（完全跳过 `~/.claude` 扫描，面板仅展示 Antigravity；纯 Claude 机器默认 `仅压缩旧代`）。在主面板按 `c` 可实时循环切换 `关闭 → 仅压缩旧代 → 仅已删对话 → 全部`（首次开启时按需加载 `~/.claude`，并实时联动更新主面板总容量、占比条、分类统计与「查看全部会话」；选择仅持久化到本机 `config.json` 供 TUI 记忆，绝不影响 CLI `--apply`、自动清理或远程 `--ssh`；传入 `--claude forks|deleted|all` 仅作用于该次会话且按 `c` 也不覆写配置）。已删 Claude 会话的预览体积为预估上限，最终复检若发现伴生目录仍被其他会话引用会自动保留。
 
 | 按键 | 功能 |
 | --- | --- |
@@ -169,7 +169,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 **相关路径**
 
 - 管理数据目录：`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）与解析后的 Claude Code 目录（优先级 `--claude-home` > T3 `settings.json` `homePath` > `CLAUDE_CONFIG_DIR` > `~/.claude`；仅限 `projects/`、`session-env/`、`file-history/` 中 T3 产生的会话）
-- 语言偏好配置：`~/.config/t3-session-cleaner/config.json`（首次运行按系统 locale 自动判断）
+- 偏好配置：`~/.config/t3-session-cleaner/config.json`（显示语言首次按系统 locale 自动判断，另保存本机 TUI 的 Claude 范围选择——其中的 Claude 范围不供 CLI `--apply` 与自动清理读取，`--ssh` 远端不读写该文件）
 - 自动清理：同目录下的 `schedule.json`（设置）与 `schedule-last.json`（上次结果：时间、状态、数量与大小，以及最近一次故障的白名单诊断行：版本、异常类型、代码位置与表列提示，不含路径、标题与 UUID；出错时也会打印一行「报障请复制」，可直接复制反馈）；任务文件为 `~/Library/LaunchAgents/t3-session-cleaner.auto.plist`（macOS）或 `~/.config/systemd/user/t3-session-cleaner-auto.{service,timer}`（Linux）
 - Linux 废纸篓目录：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区校验属主与私有 `0700` 权限后原子移动；跨分区仅用 `gio trash`，或将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）
 

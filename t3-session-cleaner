@@ -236,7 +236,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_forks": "保留已删 Claude 对话",
         "auto_claude_desc_deleted": "保留压缩旧代",
         "auto_claude_desc_all": "已删对话与压缩旧代",
-        "home_claude_off_found": "Claude 清理：关闭（发现 {n} 项 · {sz} · c 切换）",
         "home_claude_scope": "Claude 清理：{scope}（{desc} · c 切换）",
         "auto_dirty": "有未保存的修改",
         "auto_save_on": "开启自动清理",
@@ -499,6 +498,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_trash": "正在复检并移入废纸篓…",
         "stage_index_prune": "正在备份并同步索引…",
         "stage_refresh": "正在刷新状态…",
+        "stage_claude_scan": "正在扫描 Claude 会话…",
         "tui_too_small": "窗口过小（{cur}），请放大到至少 {need}；Esc 返回",
         "home_more_warnings": "另有 {n} 条警告",
     },
@@ -583,7 +583,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_forks": "Keeps deleted Claude chats",
         "auto_claude_desc_deleted": "Keeps old compaction forks",
         "auto_claude_desc_all": "Deleted chats and old forks",
-        "home_claude_off_found": "Claude scope: Off ({n} found · {sz} · c)",
         "home_claude_scope": "Claude scope: {scope} ({desc} · c)",
         "auto_dirty": "Unsaved changes",
         "auto_save_on": "Turn on auto clean",
@@ -846,6 +845,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_trash": "Verifying and moving to Trash…",
         "stage_index_prune": "Backing up and syncing index…",
         "stage_refresh": "Refreshing status…",
+        "stage_claude_scan": "Scanning Claude sessions…",
         "tui_too_small": "Window too small ({cur}); enlarge to at least {need}. Esc: back",
         "home_more_warnings": "{n} more warning(s)",
     },
@@ -866,27 +866,61 @@ def detect_default_lang() -> str:
     return "en"
 
 
-def load_saved_lang() -> str:
+def _load_config_dict() -> Dict[str, object]:
     try:
         data = json.loads(config_file_path().read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("lang") in MESSAGES:
-            return str(data["lang"])
-    except (OSError, ValueError):
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError, RecursionError):
         pass
-    return detect_default_lang()
+    return {}
 
 
-def save_lang(lang: str) -> None:
+def _save_config_update(key: str, val: object) -> None:
     if _REMOTE_SSH_ACTIVE:
         return
     cfg = config_file_path()
+    tmp_path: Optional[Path] = None
     try:
         cfg.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cfg.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"lang": lang}) + "\n", encoding="utf-8")
-        os.replace(tmp, cfg)
+        with (cfg.with_suffix(".lock")).open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            data = _load_config_dict()
+            data[key] = val
+            fd, tmp_str = tempfile.mkstemp(prefix=f".{cfg.name}.", suffix=".tmp", dir=str(cfg.parent))
+            tmp_path = Path(tmp_str)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data) + "\n")
+            os.replace(tmp_path, cfg)
+            tmp_path = None
     except OSError:
-        pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def load_saved_lang() -> str:
+    val = _load_config_dict().get("lang")
+    return str(val) if isinstance(val, str) and val in MESSAGES else detect_default_lang()
+
+
+def save_lang(lang: str) -> None:
+    _save_config_update("lang", lang)
+
+
+def load_saved_tui_claude_scope() -> Optional[str]:
+    if _REMOTE_SSH_ACTIVE:
+        return None
+    val = _load_config_dict().get("tui_claude")
+    return str(val) if isinstance(val, str) and val in CLAUDE_SCOPES else None
+
+
+def save_tui_claude_scope(scope: str) -> None:
+    if scope not in CLAUDE_SCOPES:
+        return
+    _save_config_update("tui_claude", scope)
 
 
 class Translator:
@@ -1075,6 +1109,7 @@ class SessionRecord:
     kind: str = "antigravity"
     rollback_buffer: bool = False
     claude_cooldown_blocked: bool = False
+    preview_jsonl_stat: Optional[Tuple[int, int, int, int]] = None
 
     @property
     def selectable_in_tui(self) -> bool:
@@ -4648,6 +4683,20 @@ def _scan_claude_jsonl_fork_parents(path: Path) -> Tuple[Set[str], bool]:
     fork_parents: Set[str] = set()
     try:
         with path.open("rb") as fh:
+            # Fast 1 MiB chunk pre-check avoids per-line Python overhead when no forkedFrom token appears.
+            found = False
+            tail = b""
+            while True:
+                chunk = fh.read(1048576)
+                if not chunk:
+                    break
+                if b'"forkedFrom"' in (tail + chunk):
+                    found = True
+                    break
+                tail = (tail + chunk)[-16:]
+            if not found:
+                return fork_parents, False
+            fh.seek(0)
             for raw_line in fh:
                 if b'"forkedFrom"' not in raw_line:
                     continue
@@ -4955,8 +5004,38 @@ def _claude_display_title(cwd: str, t3_title: str, jsonl_title: str) -> str:
     return base
 
 
+def _state_has_claude(state: Optional[T3State]) -> bool:
+    if state is None:
+        return False
+    # Exclude provider-agnostic claude_pending_uuids so failed Antigravity outbox rows never trigger Claude UI.
+    return state.has_live_claude_threads or bool(
+        state.claude_active_heads
+        or state.claude_active_subagents
+        or state.claude_live_attempts
+        or state.claude_deleted_uuids
+    )
+
+
+def _safe_claude_fallback_root(claude_home: Optional[Path]) -> Path:
+    return claude_home if claude_home is not None else (Path.home() / ".claude")
+
+
+def _ensure_claude_entry_parsed(entry: dict, root_dev: int) -> None:
+    if entry["parsed"]:
+        return
+    eps, parents, title, cwd, meta_err, has_gap = _read_claude_jsonl_meta(entry["path"])
+    entry["entrypoints"] = eps
+    entry["parents"] = parents
+    entry["title"] = title
+    entry["cwd"] = cwd
+    entry["meta_err"] = meta_err or (entry["dev"] != root_dev)
+    entry["has_gap"] = has_gap
+    entry["parsed"] = True
+
+
 def _scan_claude_disk(
     claude_home: Path,
+    known_uids: Optional[Set[str]] = None,
 ) -> Tuple[
     Optional[Path],
     Optional[int],
@@ -4964,7 +5043,7 @@ def _scan_claude_disk(
     Set[str],
     Optional[str],
 ]:
-    """Scan <claude_home>/projects/*/<uuid>.jsonl; resolves root symlink once and rejects symlinks below it."""
+    """Scan <claude_home>/projects/*/<uuid>.jsonl; lstat all files, parse metadata upfront only for known_uids."""
     try:
         resolved_root = claude_home.resolve(strict=True)
         hst = resolved_root.lstat()
@@ -5021,8 +5100,7 @@ def _scan_claude_disk(
             if uid in by_uid:
                 dup_uids.add(uid)
                 continue
-            eps, parents, title, cwd, meta_err, has_gap = _read_claude_jsonl_meta(fp)
-            by_uid[uid] = {
+            entry = {
                 "uid": uid,
                 "path": fp,
                 "proj_dir": pdir,
@@ -5031,13 +5109,17 @@ def _scan_claude_disk(
                 "mtime_ns": fst.st_mtime_ns,
                 "dev": fst.st_dev,
                 "ino": fst.st_ino,
-                "entrypoints": eps,
-                "parents": parents,
-                "title": title,
-                "cwd": cwd,
-                "meta_err": meta_err or (fst.st_dev != root_dev),
-                "has_gap": has_gap,
+                "entrypoints": set(),
+                "parents": set(),
+                "title": "",
+                "cwd": "",
+                "meta_err": fst.st_dev != root_dev,
+                "has_gap": False,
+                "parsed": False,
             }
+            if known_uids is None or uid in known_uids:
+                _ensure_claude_entry_parsed(entry, root_dev)
+            by_uid[uid] = entry
     return resolved_root, root_dev, by_uid, dup_uids, None
 
 
@@ -5065,7 +5147,14 @@ def build_claude_plan(
     if multi_warn_path and tr is not None:
         info_warnings.append(tr("claude_multi_home_warn", path=escape_display_path(multi_warn_path)))
 
-    resolved_home, root_dev, disk_map, dup_uids, scan_err = _scan_claude_disk(raw_home)
+    known_uids: Set[str] = (
+        set(state.claude_active_heads)
+        | set(state.claude_active_subagents)
+        | set(state.claude_pending_uuids)
+        | set(state.claude_live_attempts)
+        | set(state.claude_deleted_uuids)
+    )
+    resolved_home, root_dev, disk_map, dup_uids, scan_err = _scan_claude_disk(raw_home, known_uids=known_uids)
     if scan_err is not None:
         if strict_circuit_breaker:
             raise ContractError(f"Claude storage check failed: {scan_err}")
@@ -5091,8 +5180,12 @@ def build_claude_plan(
             ), {}
         return None, {}
 
-    t3_disk_uids = {uid for uid, info in disk_map.items() if "t3-code" in info["entrypoints"]}
     head_matches = [uid for uid in state.claude_active_heads if uid in disk_map]
+    # If live Claude threads matched 0 active heads on disk, parse all remaining files so the circuit breaker still sees t3-code files.
+    if state.has_live_claude_threads and not head_matches:
+        for info in disk_map.values():
+            _ensure_claude_entry_parsed(info, root_dev)
+    t3_disk_uids = {uid for uid, info in disk_map.items() if info["parsed"] and "t3-code" in info["entrypoints"]}
     if state.has_live_claude_threads and t3_disk_uids and not head_matches:
         msg = (
             f"Safety circuit breaker triggered for Claude Code: T3 reports live Claude threads and "
@@ -5121,7 +5214,7 @@ def build_claude_plan(
     for uid in dup_uids:
         protected_active.setdefault(uid, ("@note_active", ""))
     for uid, info in disk_map.items():
-        if info["meta_err"]:
+        if info["parsed"] and info["meta_err"]:
             protected_active.setdefault(uid, ("@note_active", ""))
 
     # Walk fork chains upward from every active head: forkedFrom ONLY expands protection, never deletion.
@@ -5132,6 +5225,7 @@ def build_claude_plan(
         if head_uid not in disk_map:
             continue
         hinfo = disk_map[head_uid]
+        _ensure_claude_entry_parsed(hinfo, root_dev)
         if not hinfo["meta_err"] and not hinfo["parents"] and hinfo.get("has_gap"):
             # Active head had an unread middle gap with no head/tail forkedFrom: stream-check for mid-file forkedFrom.
             mid_parents, mid_err = _scan_claude_jsonl_fork_parents(hinfo["path"])
@@ -5139,6 +5233,7 @@ def build_claude_plan(
                 hinfo["meta_err"] = True
             elif mid_parents:
                 hinfo["parents"] = mid_parents
+            hinfo["has_gap"] = False
         if hinfo["meta_err"]:
             # If an active head cannot be parsed safely, protect its entire thread's Claude candidates.
             corrupt_head_threads.add(head_tid)
@@ -5158,13 +5253,24 @@ def build_claude_plan(
                 break
             if parent_uid not in disk_map:
                 break
+            # Parse unknown intermediate ancestors on demand (incl. mid-file gap check) so cycles still trigger protection.
+            p_info = disk_map[parent_uid]
+            _ensure_claude_entry_parsed(p_info, root_dev)
+            if not p_info["meta_err"] and not p_info["parents"] and p_info.get("has_gap"):
+                mid_p, mid_e = _scan_claude_jsonl_fork_parents(p_info["path"])
+                if mid_e:
+                    p_info["meta_err"] = True
+                elif mid_p:
+                    p_info["parents"] = mid_p
+                p_info["has_gap"] = False
             depth += 1
             seen.add(parent_uid)
             visited.append(parent_uid)
             reachable_by_thread.setdefault(head_tid, set()).add(parent_uid)
-            p_info = disk_map[parent_uid]
             if p_info["meta_err"]:
-                protected_active.setdefault(parent_uid, ("@note_active", ""))
+                # Protect the full traversed chain regardless of which active head visited the corrupt ancestor first.
+                for cyc_uid in visited:
+                    protected_active.setdefault(cyc_uid, ("@note_active", ""))
                 break
             if depth == 1 and len(p_info["parents"]) >= 1:
                 # K=1 rollback buffer: keep depth=1 when it has its own parent; root files (no forkedFrom) are exempt.
@@ -5182,37 +5288,12 @@ def build_claude_plan(
     now = time.time()
     min_age_secs = max(0.0, min_age_hours) * 3600.0
 
-    # Identify DELETED candidates that will be removed in this plan so we can scan retained transcripts for companion refs.
-    deleted_companion_cands: Dict[str, Path] = {}
-    deleted_paths_preview: Dict[str, List[Path]] = {}
-    deleted_comp_roots: Set[Path] = set()
-    deleted_preview_skip_jsonls: Set[Path] = set()
-    for uid, info in disk_map.items():
-        if uid in protected_active or uid in live_sessions or uid not in state.claude_deleted_uuids:
-            continue
-        if info["entrypoints"] != {"t3-code"}:
-            continue
-        is_buf = uid in rollback_buffers
-        d_ts = state.claude_deleted_timestamps.get(uid)
-        probe_ref_ts = info["mtime"] if d_ts is None else max(info["mtime"], d_ts)
-        probe_block = probe_err is not None and (now - probe_ref_ts) < CLAUDE_GUARD_SECS
-        too_rec = False if min_age_secs <= 0 else (True if d_ts is None else ((now - max(info["mtime"], d_ts)) < min_age_secs))
-        if not is_buf and not probe_block and not too_rec:
-            deleted_preview_skip_jsonls.add(info["path"])
-        comps = _claude_companion_dirs(resolved_home, info["proj_dir"], uid, root_dev)
-        if comps and not is_buf:
-            deleted_companion_cands[uid] = info["path"]
-            deleted_paths_preview[uid] = comps
-            if info["path"] in deleted_preview_skip_jsonls:
-                deleted_comp_roots.add(info["proj_dir"] / uid)
-    referenced_companions = _find_referenced_claude_companions(
-        resolved_home, deleted_companion_cands, deleted_preview_skip_jsonls, deleted_comp_roots
-    )
-
     sessions: List[SessionRecord] = []
     active_ids: Set[str] = set()
     parents_by_uid: Dict[str, Set[str]] = {}
     for uid, info in disk_map.items():
+        if not info["parsed"]:
+            continue
         fp = info["path"]
         ep_pure_t3 = info["entrypoints"] == {"t3-code"}
         is_live_running = uid in live_sessions
@@ -5240,9 +5321,10 @@ def build_claude_plan(
             detail, t3_title = state.claude_deleted_uuids[uid]
             d_ts = state.claude_deleted_timestamps.get(uid)
             is_buf = uid in rollback_buffers
+            # Companion-dir ref scan runs authoritatively in reverify_claude_before_execute; preview avoids reading all transcripts.
             paths = [fp]
-            if uid not in referenced_companions and not is_buf and not is_live_running:
-                paths.extend(deleted_paths_preview.get(uid, ()))
+            if not is_buf and not is_live_running:
+                paths.extend(_claude_companion_dirs(resolved_home, info["proj_dir"], uid, root_dev))
             size_bytes, latest_mtime = measure_paths(paths)
             # Enforce 24h guard floor when live-session probe failed (using max(mtime, deleted_at)) or on rollback buffers.
             probe_ref_ts = latest_mtime if d_ts is None else max(latest_mtime, d_ts)
@@ -5264,6 +5346,7 @@ def build_claude_plan(
                 sorted(paths), size_bytes, latest_mtime, locked=is_live_running,
                 too_recent=too_recent or cooldown_block, selected=selected, skip_reason=skip_reason,
                 kind="claude", rollback_buffer=is_buf, claude_cooldown_blocked=cooldown_block,
+                preview_jsonl_stat=(info["dev"], info["ino"], info["size"], info["mtime_ns"]),
             ))
             continue
 
@@ -5295,6 +5378,7 @@ def build_claude_plan(
                 [fp], info["size"], info["mtime"], locked=is_live_running,
                 too_recent=too_recent or cooldown_24h, selected=selected, skip_reason=skip_reason,
                 kind="claude", rollback_buffer=is_buf, claude_cooldown_blocked=cooldown_24h,
+                preview_jsonl_stat=(info["dev"], info["ino"], info["size"], info["mtime_ns"]),
             ))
 
     if not sessions and not staging_leftovers and not staging_err and not info_warnings and not owner_mismatch_err:
@@ -5366,6 +5450,10 @@ def reverify_claude_before_execute(
         if jsonl_path is None or old_jsonl is None or jsonl_path != old_jsonl:
             blocked.append((s, tr("rev_modified")))
             continue
+        # Reverify may only shrink the previewed path set (never clean companion dirs that appeared after preview).
+        if not set(cur.paths).issubset(set(s.paths)):
+            blocked.append((s, tr("rev_modified")))
+            continue
         preliminary.append((s, cur, jsonl_path))
 
     # Step 1: run full-file purity + parent consistency check FIRST and snapshot exact (dev, ino, size, mtime_ns).
@@ -5383,7 +5471,11 @@ def reverify_claude_before_execute(
         if fst_pre.st_dev != root_dev:
             blocked.append((s, tr("rev_claude_dev")))
             continue
-        if fst_pre.st_mtime > s.latest_mtime:
+        if s.preview_jsonl_stat is not None:
+            if (fst_pre.st_dev, fst_pre.st_ino, fst_pre.st_size, fst_pre.st_mtime_ns) != s.preview_jsonl_stat:
+                blocked.append((s, tr("rev_modified")))
+                continue
+        elif fst_pre.st_mtime > s.latest_mtime:
             blocked.append((s, tr("rev_modified")))
             continue
 
@@ -5409,15 +5501,15 @@ def reverify_claude_before_execute(
         expected_stats[jsonl_path.resolve()] = (fst_post.st_dev, fst_post.st_ino, fst_post.st_size, fst_post.st_mtime_ns)
         verified.append((s, cur, jsonl_path))
 
-    # Step 2: scan companion dir references excluding ONLY verified-to-remove JSONLs (rejected sessions stay scanned).
-    verified_jsonls = {jp for _s, _cur, jp in verified}
+    # Step 2: scan companion dir references excluding ONLY verified DELETED JSONLs (not SUPERSEDED forks or rejected items).
+    verified_del_jsonls = {jp for _s, cur, jp in verified if cur.category == "DELETED"}
     del_comp_cands: Dict[str, Path] = {}
     del_comp_roots: Set[Path] = set()
     for s, cur, jp in verified:
         if cur.category == "DELETED" and any(p.suffix != ".jsonl" for p in cur.paths):
             del_comp_cands[s.uuid] = jp
             del_comp_roots.add(jp.parent / s.uuid)
-    ref_uids = _find_referenced_claude_companions(root_resolved, del_comp_cands, verified_jsonls, del_comp_roots)
+    ref_uids = _find_referenced_claude_companions(root_resolved, del_comp_cands, verified_del_jsonls, del_comp_roots)
 
     approved: List[SessionRecord] = []
     for s, cur, _jsonl_path in verified:
@@ -5827,14 +5919,8 @@ def tui_per_session_selector(
     reports: List[ProfileReport], snap: MenuSnapshot, args: argparse.Namespace, st: Style, tr: Translator,
     state: dict,
 ) -> Optional[Tuple[List[SessionRecord], bool]]:
-    # Include ACTIVE Claude rows when Claude scope is active so 's' (Show active) works symmetrically; never pre-selected.
-    all_sessions = [
-        s for rep in reports for s in rep.sessions
-        if snap.in_scope(s) or (
-            s.kind == "claude" and s.category == "ACTIVE"
-            and snap.claude_scope != "off" and not snap.claude_owner_mismatch_error
-        )
-    ]
+    # snap.all_sessions is already scoped to the active claude_scope (including ACTIVE Claude when scope != "off").
+    all_sessions = list(snap.all_sessions)
     # Never pre-select Claude SUPERSEDED forks even when launched with --claude forks; only pre-select eligible DELETED.
     initial_checked: Set[Tuple[Path, str]] = {
         (s.acp_dir, s.uuid) for s in all_sessions
@@ -5912,7 +5998,7 @@ def tui_per_session_selector(
         ]
 
         if not rows:
-            if not all_sessions and snap.all_sessions and snap.claude_scope == "off":
+            if not all_sessions and (snap.has_claude_report or snap.has_claude_hint) and snap.claude_scope == "off":
                 lbl_k, desc_k = CLAUDE_SCOPE_KEYS["off"]
                 buf.append(f"     {st.subtle(tr('home_claude_scope', scope=tr(lbl_k), desc=tr(desc_k)))}")
             else:
@@ -6002,8 +6088,10 @@ def tui_per_session_selector(
             return selected_objs, prune_summaries
 
 
-def tui_view_all_sessions(reports: List[ProfileReport], st: Style, tr: Translator) -> None:
-    all_sessions = [s for rep in reports for s in rep.sessions]
+def tui_view_all_sessions(
+    reports: List[ProfileReport], st: Style, tr: Translator, snap: Optional[MenuSnapshot] = None
+) -> None:
+    all_sessions = list(snap.all_sessions) if snap is not None else [s for rep in reports for s in rep.sessions]
     total_bytes = sum(s.size_bytes for s in all_sessions)
     now, offset = time.time(), 0
 
@@ -6324,6 +6412,7 @@ class MenuSnapshot:
     claude_owner_mismatch_error: Optional[str] = None
     claude_scope: str = "off"
     has_claude_report: bool = False
+    has_claude_hint: bool = False
 
     @property
     def profiles_busy(self) -> bool:
@@ -6334,16 +6423,6 @@ class MenuSnapshot:
             not self.claude_owner_mismatch_error
             and s.category in CLAUDE_SCOPES[self.claude_scope]
         )
-
-    @property
-    def claude_discoverable(self) -> List[SessionRecord]:
-        """Actionable Claude sessions across all scopes (used to show discovery hint when scope is off)."""
-        if self.claude_owner_mismatch_error:
-            return []
-        return [
-            s for s in (self.del_old + self.del_recent + self.superseded)
-            if s.kind == "claude" and not s.rollback_buffer and not s.claude_cooldown_blocked
-        ]
 
     @property
     def std_targets(self) -> List[SessionRecord]:
@@ -6379,8 +6458,9 @@ def _index_usage(
     return False, rep.index_visibility_error or rep.lsof_error or proc_err
 
 
-def build_menu_snapshot(reports: Sequence[ProfileReport], *, claude_scope: str = "off") -> MenuSnapshot:
-    all_s = [s for rep in reports for s in rep.sessions]
+def build_menu_snapshot(
+    reports: Sequence[ProfileReport], *, claude_scope: str = "off", has_claude_hint: bool = False
+) -> MenuSnapshot:
     agy_reports = [rep for rep in reports if rep.kind != "claude"]
     has_claude_report = any(rep.kind == "claude" for rep in reports)
     unchecked_pdirs = [
@@ -6402,11 +6482,12 @@ def build_menu_snapshot(reports: Sequence[ProfileReport], *, claude_scope: str =
     claude_owner_mismatch_error: Optional[str] = None
     for rep in reports:
         if rep.kind == "claude":
-            if rep.owner_mismatch_error and claude_owner_mismatch_error is None:
-                claude_owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
-            if rep.claude_scan_error:
-                claude_scan_errors.append(sanitize_message_text(rep.claude_scan_error))
-            claude_warnings.extend(sanitize_message_text(w) for w in rep.claude_info_warnings)
+            if claude_scope != "off":
+                if rep.owner_mismatch_error and claude_owner_mismatch_error is None:
+                    claude_owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
+                if rep.claude_scan_error:
+                    claude_scan_errors.append(sanitize_message_text(rep.claude_scan_error))
+                claude_warnings.extend(sanitize_message_text(w) for w in rep.claude_info_warnings)
             continue
         if owner_mismatch_error is None and rep.owner_mismatch_error:
             owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
@@ -6426,6 +6507,14 @@ def build_menu_snapshot(reports: Sequence[ProfileReport], *, claude_scope: str =
             ready_acps.add(rep.acp_dir)
             if not rep.staging_blocked:
                 prunable_orphan_cnt += len(rep.orphan_summary_ids)
+    allowed_claude_cats = CLAUDE_SCOPES[claude_scope]
+    all_s: List[SessionRecord] = []
+    for rep in reports:
+        if rep.kind != "claude":
+            all_s.extend(rep.sessions)
+        elif claude_scope != "off" and not claude_owner_mismatch_error:
+            all_s.extend(s for s in rep.sessions if s.category == "ACTIVE" or s.category in allowed_claude_cats)
+    scoped_reports = [r for r in reports if r.kind != "claude" or claude_scope != "off"]
     return MenuSnapshot(
         all_sessions=all_s,
         total_bytes=sum(s.size_bytes for s in all_s),
@@ -6438,11 +6527,11 @@ def build_menu_snapshot(reports: Sequence[ProfileReport], *, claude_scope: str =
         orphan_summary_cnt=sum(len(r.orphan_summary_ids) for r in agy_reports),
         prunable_orphan_cnt=prunable_orphan_cnt,
         any_summaries_db=any(r.summaries_db_exists for r in agy_reports),
-        staging_leftovers=[p for r in reports for p in r.staging_leftovers],
+        staging_leftovers=[p for r in scoped_reports for p in r.staging_leftovers],
         profiles_in_use=in_use,
         profiles_unverified_reason=unverified_reason,
         owner_mismatch_error=owner_mismatch_error,
-        staging_errors=[sanitize_message_text(r.staging_error) for r in reports if r.staging_error],
+        staging_errors=[sanitize_message_text(r.staging_error) for r in scoped_reports if r.staging_error],
         summaries_read_errors=[sanitize_display_text(r.summaries_read_error) for r in agy_reports if r.summaries_read_error],
         busy_orphan_cnt=busy_orphan_cnt,
         unverified_orphan_cnt=unverified_orphan_cnt,
@@ -6454,6 +6543,7 @@ def build_menu_snapshot(reports: Sequence[ProfileReport], *, claude_scope: str =
         claude_owner_mismatch_error=claude_owner_mismatch_error,
         claude_scope=claude_scope,
         has_claude_report=has_claude_report,
+        has_claude_hint=has_claude_hint,
     )
 
 
@@ -6541,19 +6631,11 @@ def _render_home_card(
         (items_cell("m_del_new", snap.del_recent, half_w, st.orange), idx_cell),
     ):
         buf.append(box_row(st, left + st.border(sep) + right, inner_w))
-    if snap.has_claude_report and not snap.claude_owner_mismatch_error and not snap.claude_scan_errors:
-        if snap.claude_scope == "off" and snap.claude_discoverable:
-            c_line = tr(
-                "home_claude_off_found",
-                n=len(snap.claude_discoverable),
-                sz=format_bytes(sum(s.size_bytes for s in snap.claude_discoverable)),
-            )
-            buf.append(box_row(st, st.accent(truncate_width("◦ " + c_line, body_w)), inner_w))
-        else:
-            lbl_k, desc_k = CLAUDE_SCOPE_KEYS[snap.claude_scope]
-            c_line = tr("home_claude_scope", scope=tr(lbl_k), desc=tr(desc_k))
-            c_fn = st.subtle if snap.claude_scope == "off" else st.accent
-            buf.append(box_row(st, c_fn(truncate_width("◦ " + c_line, body_w)), inner_w))
+    if snap.has_claude_report or snap.has_claude_hint or snap.claude_scope != "off":
+        lbl_k, desc_k = CLAUDE_SCOPE_KEYS[snap.claude_scope]
+        c_line = tr("home_claude_scope", scope=tr(lbl_k), desc=tr(desc_k))
+        c_fn = st.subtle if snap.claude_scope == "off" else st.accent
+        buf.append(box_row(st, c_fn(truncate_width("◦ " + c_line, body_w)), inner_w))
     warn_texts: List[str] = []
     if snap.owner_mismatch_error:
         warn_texts.append(tr("owner_mismatch_warn", err=snap.owner_mismatch_error))
@@ -6654,7 +6736,15 @@ def tui_paint_progress(stage_msg: str, *, st: Style, tr: Translator) -> None:
 
 
 def run_interactive_menu(
-    t3_home: Path, reports: List[ProfileReport], args: argparse.Namespace, st: Style, tr: Translator
+    t3_home: Path,
+    reports: List[ProfileReport],
+    args: argparse.Namespace,
+    st: Style,
+    tr: Translator,
+    *,
+    init_claude_scope: Optional[str] = None,
+    claude_hint_available: bool = False,
+    claude_loaded: Optional[bool] = None,
 ) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("ERROR: interactive UI requires a TTY.", file=sys.stderr)
@@ -6663,14 +6753,24 @@ def run_interactive_menu(
     h_str = f"{args.min_age:g}"
     has_agy = any(r.kind != "claude" for r in reports)
     has_claude = any(r.kind == "claude" for r in reports)
-    # Default TUI scope: explicit --claude arg wins; else pure-Claude starts at forks, mixed env starts at off.
-    if getattr(args, "claude", None) is not None:
+    if claude_loaded is None:
+        claude_loaded = has_claude
+    # Initial TUI scope priority: explicit --claude arg > saved config.json (local, only when Claude exists) > forks (pure Claude) > off.
+    if init_claude_scope is not None:
+        claude_scope = init_claude_scope
+    elif getattr(args, "claude", None) is not None:
         claude_scope = str(args.claude)
-    elif has_claude and not has_agy:
-        claude_scope = "forks"
+    elif has_claude or claude_hint_available:
+        saved_scope = load_saved_tui_claude_scope()
+        if saved_scope is not None:
+            claude_scope = saved_scope
+        elif not has_agy:
+            claude_scope = "forks"
+        else:
+            claude_scope = "off"
     else:
         claude_scope = "off"
-    snap = build_menu_snapshot(reports, claude_scope=claude_scope)
+    snap = build_menu_snapshot(reports, claude_scope=claude_scope, has_claude_hint=claude_hint_available)
     auto_job = AutoJob() if is_remote_ssh_session() else read_auto_job()
 
     def build_menu_items() -> List[Tuple[str, str, str, Tuple[str, str], bool]]:
@@ -6772,25 +6872,35 @@ def run_interactive_menu(
     def paint_stage(msg: str) -> None:
         tui_paint_progress(msg, st=st, tr=tr)
 
+    def load_claude_report(state: Optional[T3State] = None) -> Optional[ProfileReport]:
+        try:
+            c_rep, _ = build_claude_plan(
+                t3_home, state=state,
+                state_db=(t3_home / "userdata" / "statev2.sqlite") if state is not None else None,
+                claude_home=getattr(args, "claude_home", None), claude_scope="all",
+                min_age_hours=args.min_age, strict_circuit_breaker=False, tr=tr,
+            )
+            return c_rep
+        except Exception as exc:
+            c_root = _safe_claude_fallback_root(getattr(args, "claude_home", None))
+            add_diag(format_diag(exc))
+            return ProfileReport(CLAUDE_PROFILE_LABEL, c_root, kind="claude", claude_scan_error=str(exc))
+
     def reload_plan() -> None:
-        nonlocal reports, snap
+        nonlocal reports, snap, claude_loaded, claude_hint_available
         state, agy_reports = build_plan(
             t3_home, include_superseded=args.include_superseded,
             include_unknown=args.include_unknown, min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
         )
+        claude_hint_available = _state_has_claude(state) or (getattr(args, "claude_home", None) is not None)
         claude_rep: Optional[ProfileReport] = None
-        try:
-            claude_rep, _ = build_claude_plan(
-                t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
-                claude_home=getattr(args, "claude_home", None), claude_scope="all",
-                min_age_hours=args.min_age, strict_circuit_breaker=False, tr=tr,
-            )
-        except Exception as exc:
-            c_root, _ = resolve_claude_home(t3_home, getattr(args, "claude_home", None))
-            claude_rep = ProfileReport(CLAUDE_PROFILE_LABEL, c_root, kind="claude", claude_scan_error=str(exc))
-            add_diag(format_diag(exc))
+        if claude_scope != "off":
+            claude_rep = load_claude_report(state=state)
+            claude_loaded = True
+        else:
+            claude_loaded = False
         reports = agy_reports + ([claude_rep] if claude_rep is not None else [])
-        snap = build_menu_snapshot(reports, claude_scope=claude_scope)
+        snap = build_menu_snapshot(reports, claude_scope=claude_scope, has_claude_hint=claude_hint_available)
         note_report_diags(reports)
 
     def run_and_refresh(
@@ -6894,19 +7004,25 @@ def run_interactive_menu(
                 tr.toggle_and_save()
                 continue
             if k == "c":
-                if snap.has_claude_report and not snap.claude_owner_mismatch_error and not snap.claude_scan_errors:
+                if snap.has_claude_report or claude_hint_available or claude_scope != "off":
                     claude_scope = CLAUDE_SCOPE_ORDER[(CLAUDE_SCOPE_ORDER.index(claude_scope) + 1) % len(CLAUDE_SCOPE_ORDER)]
-                    snap.claude_scope = claude_scope
+                    if claude_scope != "off" and not claude_loaded:
+                        try:
+                            paint_stage(tr("stage_claude_scan"))
+                            c_rep = load_claude_report()
+                            reports = [r for r in reports if r.kind != "claude"] + ([c_rep] if c_rep is not None else [])
+                            claude_loaded = True
+                        except KeyboardInterrupt:
+                            session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
+                            fatal_rc = 130
+                            break
+                        finally:
+                            _flush_tty_input()
+                    if getattr(args, "claude", None) is None:
+                        save_tui_claude_scope(claude_scope)
+                    snap = build_menu_snapshot(reports, claude_scope=claude_scope, has_claude_hint=claude_hint_available)
                     refreshed = build_menu_items()
-                    # Only auto-focus Deep when switching into forks/all unlocks actual Claude compaction forks;
-                    # if the current item became disabled, fall back to non-destructive View all sessions (never Deep).
-                    if claude_scope in ("forks", "all") and any(
-                        s.kind == "claude" and s.category == "SUPERSEDED" for s in snap.deep_targets
-                    ):
-                        deep_idx = next((i for i, it in enumerate(refreshed) if it[0] == "deep" and it[4]), None)
-                        if deep_idx is not None:
-                            cursor = deep_idx
-                    elif cursor >= len(refreshed) or not refreshed[cursor][4]:
+                    if cursor >= len(refreshed) or not refreshed[cursor][4]:
                         cursor = next((i for i, it in enumerate(refreshed) if it[0] == "details"), max(0, len(refreshed) - 1))
                 continue
             if k == "r":
@@ -6941,7 +7057,7 @@ def run_interactive_menu(
             if action_key == "quit":
                 break
             if action_key == "details":
-                tui_view_all_sessions(reports, st, tr)
+                tui_view_all_sessions(reports, st, tr, snap)
                 continue
             if action_key == "auto":
                 status_notice = tui_auto_clean(t3_home, st, tr, claude_home=getattr(args, "claude_home", None), on_diag=add_diag)
@@ -7035,7 +7151,7 @@ def run_interactive_menu(
                     t3_home=t3_home,
                     min_age_hours=args.min_age,
                     from_custom=action_key == "custom",
-                    show_profile=len(reports) > 1,
+                    show_profile=sum(1 for r in reports if r.kind != "claude" or claude_scope != "off") > 1,
                     st=st,
                     tr=tr,
                 )
@@ -7989,8 +8105,11 @@ def _auto_warnings(
         out.append(tr("auto_warn_home", path=escape_display_path(job_t3_home)))
     job_claude_home = _auto_cmd_opt(job.command, "--claude-home")
     if job_claude_home and ((cfg is not None and cfg.claude != "off") or claude_home is not None):
-        expected_claude, _ = resolve_claude_home(t3_home, claude_home)
-        if job_claude_home != str(expected_claude.resolve()):
+        try:
+            expected_claude, _ = resolve_claude_home(t3_home, claude_home)
+            if job_claude_home != str(expected_claude.resolve()):
+                out.append(tr("auto_warn_claude_home", path=escape_display_path(job_claude_home)))
+        except (OSError, RuntimeError):
             out.append(tr("auto_warn_claude_home", path=escape_display_path(job_claude_home)))
     if platform_family() == "linux" and not _linger_enabled():
         out.append(tr("auto_warn_linger"))
@@ -8702,8 +8821,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_unknown=args.include_unknown, min_age_hours=args.min_age,
             skip_lsof=args.skip_lsof, probe_index=probe_index,
         )
+        has_claude_hint = _state_has_claude(state) or (claude_home is not None)
         claude_scope_cli = args.claude or "off"
-        scan_claude = is_tui or args.dry_run or (not args.apply) or (claude_scope_cli != "off")
+        init_tui_scope = "off"
+        if is_tui:
+            if args.claude is not None:
+                init_tui_scope = args.claude
+            elif has_claude_hint:
+                saved_scope = load_saved_tui_claude_scope()
+                if saved_scope is not None:
+                    init_tui_scope = saved_scope
+                elif not reports:
+                    init_tui_scope = "forks"
+                else:
+                    init_tui_scope = "off"
+            else:
+                init_tui_scope = "off"
+        scan_claude = (init_tui_scope != "off") if is_tui else (args.dry_run or (not args.apply) or (claude_scope_cli != "off"))
         if scan_claude:
             try:
                 c_rep, _ = build_claude_plan(
@@ -8717,7 +8851,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except Exception as exc:
                 if args.apply and claude_scope_cli != "off":
                     raise
-                c_root, _ = resolve_claude_home(t3_home, claude_home)
+                c_root = _safe_claude_fallback_root(claude_home)
                 c_rep = ProfileReport(CLAUDE_PROFILE_LABEL, c_root, kind="claude", claude_scan_error=str(exc))
             if c_rep is not None:
                 reports.append(c_rep)
@@ -8725,7 +8859,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _print_cli_err(exc, st, tr)
 
     if is_tui:
-        return run_interactive_menu(t3_home, reports, args, st, tr)
+        return run_interactive_menu(
+            t3_home, reports, args, st, tr,
+            init_claude_scope=init_tui_scope,
+            claude_hint_available=has_claude_hint,
+            claude_loaded=scan_claude,
+        )
 
     print_report(reports, args, st, tr, t3_home)
     if not args.apply:
