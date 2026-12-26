@@ -19,8 +19,9 @@ Design invariants (fail-closed):
   4. Real-time re-verification right before touching disk (prevents TOCTOU races),
      including full-file entrypoint verification on Claude candidates.
   5. Default CLI cleanup is pure file-only bundled Trash (manifest.json +
-     restore.sh) for Antigravity; mutating ~/.claude requires explicit --claude
-     (or AutoSettings.claude in scheduled mode). conversation_summaries.db (and
+     restore.sh) for Antigravity; mutating ~/.claude requires explicit
+     --claude {forks,deleted,all} (or AutoSettings.claude != "off" in scheduled
+     mode, decoupled from Antigravity's superseded switch). conversation_summaries.db (and
      jetbox_summaries_proto.pb, if present) is only mutated when requested and no
      active `agy` process or open index handle holds the target profile, after
      schema verification and a WAL-merged snapshot backup in Trash.
@@ -76,6 +77,19 @@ MANAGED_SESSION_DIRS = ("conversations", "brain", "annotations")
 CLAUDE_MANAGED_DIRS = ("projects", "session-env", "file-history")
 CLAUDE_GUARD_SECS = 24 * 3600.0
 CLAUDE_PROFILE_LABEL = "Claude Code"
+CLAUDE_SCOPES: Dict[str, Tuple[str, ...]] = {
+    "off": (),
+    "forks": ("SUPERSEDED",),
+    "deleted": ("DELETED",),
+    "all": ("DELETED", "SUPERSEDED"),
+}
+CLAUDE_SCOPE_ORDER: Tuple[str, ...] = ("off", "forks", "deleted", "all")
+CLAUDE_SCOPE_KEYS: Dict[str, Tuple[str, str]] = {
+    "off": ("claude_scope_off", "auto_claude_desc_off"),
+    "forks": ("claude_scope_forks", "auto_claude_desc_forks"),
+    "deleted": ("claude_scope_deleted", "auto_claude_desc_deleted"),
+    "all": ("claude_scope_all", "auto_claude_desc_all"),
+}
 CLAUDE_JSONL_HEAD_BYTES = 65536
 CLAUDE_JSONL_TAIL_BYTES = 131072
 CLAUDE_FIRST_LINE_MAX_BYTES = 4 * 1024 * 1024
@@ -207,14 +221,23 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_gap": "间隔",
         "auto_cooldown": "冷静期",
         "auto_cooldown_24": "24 小时",
-        "auto_cooldown_24_desc": "已删对话始终清理，先保留 24 小时",
+        "auto_cooldown_24_desc": "已删对话先保留 24 小时",
         "auto_cooldown_0": "无视",
-        "auto_cooldown_0_desc": "已删对话在下次运行时就清理",
-        "auto_super_desc": "撤回、/clear、压缩旧代等",
+        "auto_cooldown_0_desc": "已删对话下次运行时即清理",
+        "auto_super_desc": "撤回、/clear 等留下的旧会话",
         "auto_unknown_desc": "T3 中没有记录，请谨慎开启",
         "auto_index_desc": "agy 运行时跳过，留到下次",
         "auto_claude": "Claude Code",
-        "auto_claude_desc": "同时清理 Claude 残留（旧代须开旧版）",
+        "claude_scope_off": "关闭",
+        "claude_scope_forks": "仅压缩旧代",
+        "claude_scope_deleted": "仅已删对话",
+        "claude_scope_all": "全部",
+        "auto_claude_desc_off": "不清理 Claude 会话",
+        "auto_claude_desc_forks": "保留已删 Claude 对话",
+        "auto_claude_desc_deleted": "保留压缩旧代",
+        "auto_claude_desc_all": "已删对话与压缩旧代",
+        "home_claude_off_found": "Claude 清理：关闭（发现 {n} 项 · {sz} · c 切换）",
+        "home_claude_scope": "Claude 清理：{scope}（{desc} · c 切换）",
         "auto_dirty": "有未保存的修改",
         "auto_save_on": "开启自动清理",
         "auto_save": "保存修改",
@@ -545,14 +568,23 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_gap": "Interval",
         "auto_cooldown": "Cooldown",
         "auto_cooldown_24": "24 hours",
-        "auto_cooldown_24_desc": "Deleted threads go after 24 hours",
+        "auto_cooldown_24_desc": "Deleted threads wait 24 hours",
         "auto_cooldown_0": "ignored",
-        "auto_cooldown_0_desc": "Deleted threads go on the next run",
-        "auto_super_desc": "Undo, /clear, or compaction forks",
+        "auto_cooldown_0_desc": "Deleted threads go next run",
+        "auto_super_desc": "Left by undo, /clear, etc.",
         "auto_unknown_desc": "No T3 record; enable with care",
         "auto_index_desc": "Skipped while agy is running",
         "auto_claude": "Claude Code",
-        "auto_claude_desc": "Clean T3 Claude leftovers (forks need Superseded)",
+        "claude_scope_off": "Off",
+        "claude_scope_forks": "Forks",
+        "claude_scope_deleted": "Deleted",
+        "claude_scope_all": "All",
+        "auto_claude_desc_off": "Claude sessions are left alone",
+        "auto_claude_desc_forks": "Keeps deleted Claude chats",
+        "auto_claude_desc_deleted": "Keeps old compaction forks",
+        "auto_claude_desc_all": "Deleted chats and old forks",
+        "home_claude_off_found": "Claude scope: Off ({n} found · {sz} · c)",
+        "home_claude_scope": "Claude scope: {scope} ({desc} · c)",
         "auto_dirty": "Unsaved changes",
         "auto_save_on": "Turn on auto clean",
         "auto_save": "Save changes",
@@ -5015,13 +5047,15 @@ def build_claude_plan(
     state: Optional[T3State] = None,
     state_db: Optional[Path] = None,
     claude_home: Optional[Path] = None,
-    claude_enabled: bool = True,
-    include_superseded: bool = False,
+    claude_scope: str = "off",
     min_age_hours: float = 24.0,
     strict_circuit_breaker: bool = True,
     tr: Optional[Translator] = None,
 ) -> Tuple[Optional[ProfileReport], Dict[str, Set[str]]]:
     """Build a single Claude Code ProfileReport using structured T3 protection, K=1+root DAG, and 24h guard."""
+    if claude_scope not in CLAUDE_SCOPES:
+        raise ValueError(f"invalid claude_scope: {claude_scope!r}")
+    allowed_cats = CLAUDE_SCOPES[claude_scope]
     userdata_dir = t3_home / "userdata"
     if state is None or state_db is None:
         state_db, state = _open_verified_t3_state(userdata_dir)
@@ -5216,7 +5250,7 @@ def build_claude_plan(
             buf_24h_block = is_buf and (now - latest_mtime) < CLAUDE_GUARD_SECS
             cooldown_block = probe_24h_block or buf_24h_block
             too_recent = False if min_age_secs <= 0 else (True if d_ts is None else ((now - max(latest_mtime, d_ts)) < min_age_secs))
-            eligible = claude_enabled and not is_buf
+            eligible = ("DELETED" in allowed_cats) and not is_buf
             skip_reason = (
                 "@note_claude_live" if (eligible and is_live_running)
                 else ("@note_claude_24h" if (eligible and cooldown_block)
@@ -5246,7 +5280,7 @@ def build_claude_plan(
             # Fixed 24h floor on Claude superseded forks (cannot be bypassed by --min-age 0 or ignore_cooldown).
             cooldown_24h = (now - info["mtime"]) < CLAUDE_GUARD_SECS
             too_recent = (now - info["mtime"]) < min_age_secs if min_age_secs > 0 else False
-            eligible = claude_enabled and include_superseded and not is_buf
+            eligible = ("SUPERSEDED" in allowed_cats) and not is_buf
             skip_reason = (
                 "@note_claude_live" if (eligible and is_live_running)
                 else ("@note_claude_24h" if (eligible and cooldown_24h)
@@ -5289,8 +5323,8 @@ def reverify_claude_before_execute(
     if not chosen:
         return [], [], {}
     fresh_rep, parents_by_uid = build_claude_plan(
-        t3_home, claude_home=claude_home, claude_enabled=True,
-        include_superseded=True, min_age_hours=min_age_hours, strict_circuit_breaker=True, tr=tr,
+        t3_home, claude_home=claude_home, claude_scope="all",
+        min_age_hours=min_age_hours, strict_circuit_breaker=True, tr=tr,
     )
     if fresh_rep is None:
         return [], [(s, tr("rev_removed")) for s in chosen], {}
@@ -5527,7 +5561,8 @@ def print_report(
         sel_bytes = sum(s.size_bytes for s in to_clean)
 
         if rep.kind == "claude":
-            hdr = f"{st.hi(CLAUDE_PROFILE_LABEL)}"
+            c_scope_lbl = tr(CLAUDE_SCOPE_KEYS[getattr(args, "claude", None) or "off"][0])
+            hdr = f"{st.hi(CLAUDE_PROFILE_LABEL)} {st.accent('· ' + c_scope_lbl)}"
         else:
             hdr = f"{st.hi('Profile')} {st.accent(sanitize_display_text(rep.profile_name)[:12])}"
         print(f"\n  {hdr}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
@@ -5567,32 +5602,22 @@ def print_report(
 
         free_txt = st.green(f"({tr('cli_free_est', sz=format_bytes(sel_bytes))})") if sel_bytes > 0 else st.dim(f"({tr('cli_no_free')})")
         print(f"\n  {st.subtle(tr('cli_space') + tr('colon'))}{format_bytes(total_bytes)}  →  {st.hi(format_bytes(total_bytes - sel_bytes))}  {free_txt}")
-        if rep.kind == "claude":
-            if not getattr(args, "claude", False):
-                cleanable_c = [
-                    s for s in all_s
-                    if s.category in ("DELETED", "SUPERSEDED")
-                    and not s.locked and not s.too_recent and not s.rollback_buffer and not s.claude_cooldown_blocked
-                ]
-                if cleanable_c:
-                    flag_parts = ["--claude"]
-                    if any(s.category == "SUPERSEDED" for s in cleanable_c) and not getattr(args, "include_superseded", False):
-                        flag_parts.append("--include-superseded")
-                    if getattr(args, "min_age", 24.0) != 24.0:
-                        flag_parts.append(f"--min-age {args.min_age:g}")
-                    print(
-                        f"  {st.subtle(tr('cli_claude_hint', n=len(cleanable_c), sz=format_bytes(sum(s.size_bytes for s in cleanable_c)), flags=' '.join(flag_parts)))}"
-                    )
-            elif not getattr(args, "include_superseded", False):
-                cleanable_sup = [
-                    s for s in all_s
-                    if s.category == "SUPERSEDED"
-                    and not s.locked and not s.too_recent and not s.rollback_buffer and not s.claude_cooldown_blocked
-                ]
-                if cleanable_sup:
-                    print(
-                        f"  {st.subtle(tr('cli_claude_hint', n=len(cleanable_sup), sz=format_bytes(sum(s.size_bytes for s in cleanable_sup)), flags='--include-superseded'))}"
-                    )
+        if rep.kind == "claude" and getattr(args, "claude", None) is None and not any(r.owner_mismatch_error for r in reports):
+            cleanable_c = [
+                s for s in all_s
+                if s.category in ("DELETED", "SUPERSEDED")
+                and not s.locked and not s.too_recent and not s.rollback_buffer and not s.claude_cooldown_blocked
+            ]
+            if cleanable_c:
+                has_del = any(s.category == "DELETED" for s in cleanable_c)
+                has_sup = any(s.category == "SUPERSEDED" for s in cleanable_c)
+                scope_hint = "all" if (has_del and has_sup) else ("forks" if has_sup else "deleted")
+                flag_parts = ["--claude", scope_hint]
+                if getattr(args, "min_age", 24.0) != 24.0:
+                    flag_parts.append(f"--min-age {args.min_age:g}")
+                print(
+                    f"  {st.subtle(tr('cli_claude_hint', n=len(cleanable_c), sz=format_bytes(sum(s.size_bytes for s in cleanable_c)), flags=' '.join(flag_parts)))}"
+                )
         if rep.summaries_db_exists:
             if rep.summaries_read_error:
                 print(f"  {st.yellow('⚠ ' + tr('cli_idx_read_err', err=sanitize_display_text(rep.summaries_read_error)))}")
@@ -5802,11 +5827,19 @@ def tui_per_session_selector(
     reports: List[ProfileReport], snap: MenuSnapshot, args: argparse.Namespace, st: Style, tr: Translator,
     state: dict,
 ) -> Optional[Tuple[List[SessionRecord], bool]]:
+    # Include ACTIVE Claude rows when Claude scope is active so 's' (Show active) works symmetrically; never pre-selected.
     all_sessions = [
         s for rep in reports for s in rep.sessions
-        if not (rep.kind == "claude" and snap.claude_owner_mismatch_error)
+        if snap.in_scope(s) or (
+            s.kind == "claude" and s.category == "ACTIVE"
+            and snap.claude_scope != "off" and not snap.claude_owner_mismatch_error
+        )
     ]
-    initial_checked: Set[Tuple[Path, str]] = {(s.acp_dir, s.uuid) for s in all_sessions if s.selected}
+    # Never pre-select Claude SUPERSEDED forks even when launched with --claude forks; only pre-select eligible DELETED.
+    initial_checked: Set[Tuple[Path, str]] = {
+        (s.acp_dir, s.uuid) for s in all_sessions
+        if s.selected and not (s.kind == "claude" and s.category != "DELETED")
+    }
     can_prune_any = any(
         r.acp_dir in snap.ready_acps and r.summaries_db_exists and not r.staging_blocked and not r.summaries_read_error
         for r in reports
@@ -5879,7 +5912,11 @@ def tui_per_session_selector(
         ]
 
         if not rows:
-            buf.append(f"     {st.subtle(tr('v_custom_empty' if all_sessions else 'v_details_empty'))}")
+            if not all_sessions and snap.all_sessions and snap.claude_scope == "off":
+                lbl_k, desc_k = CLAUDE_SCOPE_KEYS["off"]
+                buf.append(f"     {st.subtle(tr('home_claude_scope', scope=tr(lbl_k), desc=tr(desc_k)))}")
+            else:
+                buf.append(f"     {st.subtle(tr('v_custom_empty' if all_sessions else 'v_details_empty'))}")
         else:
             tuples = make_session_tuples(rows, now, tr)
             widths = compute_table_widths(tuples, width - 5, 9, tr)
@@ -6049,15 +6086,11 @@ def tui_confirm_cleanup(
         remote_header_lines: List[str] = []
         if is_remote_ssh_session():
             r_user, r_host = _remote_identity()
-            for line in (
-                tr("ssh_confirm_target", identity=f"{r_user}@{r_host}"),
-                *(
-                    (tr("ssh_confirm_root", path=escape_display_path(str(t3_home.resolve()))),)
-                    if t3_home is not None
-                    else ()
-                ),
-            ):
-                for wl in wrap_display_lines(line, body_w):
+            for wl in wrap_display_lines(tr("ssh_confirm_target", identity=f"{r_user}@{r_host}"), body_w):
+                remote_header_lines.append(box_row(st, st.bold_cyan(wl), inner_w))
+            if t3_home is not None:
+                root_line = tr("ssh_confirm_root", path=escape_display_path(str(t3_home.resolve())))
+                for wl in clip_lines(wrap_display_lines(root_line, body_w), 2):
                     remote_header_lines.append(box_row(st, st.bold_cyan(wl), inner_w))
             remote_header_lines.append(box_row(st, "", inner_w))
         h_left = st.accent("◆ ") + st.hi(tr("v_confirm_title"))
@@ -6099,12 +6132,14 @@ def tui_confirm_cleanup(
                 idx_spec = (tr("v_confirm_idx_staging"), st.yellow, st.subtle)
             elif prune_block_reason == "staging_err":
                 idx_spec = (tr("v_confirm_idx_staging_err"), st.yellow, st.subtle)
+        idx_rows: List[str] = []
         if idx_spec is not None:
             idx_line, dot_fn, txt_fn = idx_spec
             tail.append(blank)
             for i, wl in enumerate(clip_lines(wrap_display_lines(idx_line, body_w - 2), 3)):
                 pfx = f"{dot_fn('•')} " if i == 0 else "  "
-                tail.append(box_row(st, pfx + txt_fn(wl), inner_w))
+                idx_rows.append(box_row(st, pfx + txt_fn(wl), inner_w))
+            tail.extend(idx_rows)
         if prune_summaries and orphan_summary_count > 0 and skipped_busy_summaries > 0:
             part_line = tr("v_confirm_idx_partial_busy", n=str(skipped_busy_summaries))
             for i, wl in enumerate(wrap_display_lines(part_line, body_w - 2)):
@@ -6138,7 +6173,15 @@ def tui_confirm_cleanup(
             head, tail = head[: -1 if head[-1] == blank else None], tail[1 if tail[0] == blank else 0 :]
             footer_pairs.insert(1, ("PgUp/PgDn", tr("k_page")))
             footer_lines = format_footer_lines(st, footer_pairs, width, margin="     ")
-        max_items = max(1, room() - 2) if paged else len(chosen)
+            head = drop_blanks(head, max(0, 3 - room()))
+            tail = drop_blanks(tail, max(0, 3 - room()))
+            # If extreme multi-line index note still leaves <2 rows for 1 item + merged pager, clip it to 1 line.
+            if room() < 2 and idx_spec is not None and len(idx_rows) > 1 and tail[: len(idx_rows)] == idx_rows:
+                idx_line, dot_fn, txt_fn = idx_spec
+                one_idx = box_row(st, f"{dot_fn('•')} " + txt_fn(truncate_width(idx_line, body_w - 2)), inner_w)
+                tail = [one_idx] + tail[len(idx_rows) :]
+        compact_pager = paged and room() < 3
+        max_items = max(1, room() - (1 if compact_pager else 2)) if paged else len(chosen)
         max_offset = max(0, len(chosen) - max_items)
         offset = max(0, min(offset, max_offset))
 
@@ -6155,11 +6198,19 @@ def tui_confirm_cleanup(
                 f"{st.dim(prof)}{truncate_width(session_title(s, tr), inner_w - 30 - bw - display_width(prof))}",
                 inner_w,
             ))
-        if paged:  # both markers stay reserved so paging never shifts the buttons
+        if paged:
             rem = max_offset - offset
-            items.insert(0, box_row(st, st.dim(f"  ↑ +{offset}"), inner_w) if offset else blank)
-            items.append(box_row(st, st.dim(f"  ↓ +{rem}"), inner_w) if rem else blank)
-        paint_screen(head + items + tail + footer_lines)
+            if compact_pager:
+                # Single merged marker line keeps height constant across first/middle/last pages on 20-row screens.
+                parts = ([f"↑ +{offset}"] if offset else []) + ([f"↓ +{rem}"] if rem else [])
+                items.append(box_row(st, st.dim("  " + "  ·  ".join(parts)), inner_w))
+            else:
+                items.insert(0, box_row(st, st.dim(f"  ↑ +{offset}"), inner_w) if offset else blank)
+                items.append(box_row(st, st.dim(f"  ↓ +{rem}"), inner_w) if rem else blank)
+        page = head + items + tail + footer_lines
+        if len(page) > _term_size()[1]:
+            page = drop_blanks(page, len(page) - _term_size()[1])
+        paint_screen(page)
 
         k = read_key()
         if k in ("esc", "q", "n", "ctrl_c"):
@@ -6271,28 +6322,43 @@ class MenuSnapshot:
     claude_scan_errors: List[str] = field(default_factory=list)
     claude_warnings: List[str] = field(default_factory=list)
     claude_owner_mismatch_error: Optional[str] = None
+    claude_scope: str = "off"
+    has_claude_report: bool = False
 
     @property
     def profiles_busy(self) -> bool:
         return not self.ready_acps and (self.profiles_in_use or bool(self.profiles_unverified_reason))
 
-    def _claude_blocked(self, s: SessionRecord) -> bool:
-        return s.kind == "claude" and bool(self.claude_owner_mismatch_error)
+    def in_scope(self, s: SessionRecord) -> bool:
+        return s.kind != "claude" or (
+            not self.claude_owner_mismatch_error
+            and s.category in CLAUDE_SCOPES[self.claude_scope]
+        )
+
+    @property
+    def claude_discoverable(self) -> List[SessionRecord]:
+        """Actionable Claude sessions across all scopes (used to show discovery hint when scope is off)."""
+        if self.claude_owner_mismatch_error:
+            return []
+        return [
+            s for s in (self.del_old + self.del_recent + self.superseded)
+            if s.kind == "claude" and not s.rollback_buffer and not s.claude_cooldown_blocked
+        ]
 
     @property
     def std_targets(self) -> List[SessionRecord]:
-        return [s for s in self.del_old if not s.rollback_buffer and not self._claude_blocked(s)]
+        return [s for s in self.del_old if not s.rollback_buffer and self.in_scope(s)]
 
     @property
     def deep_targets(self) -> List[SessionRecord]:
         return (
             [
                 s for s in (self.del_old + self.del_recent)
-                if not s.rollback_buffer and not s.claude_cooldown_blocked and not self._claude_blocked(s)
+                if not s.rollback_buffer and not s.claude_cooldown_blocked and self.in_scope(s)
             ]
             + [
                 s for s in self.superseded
-                if not s.agy_blocked and not s.claude_cooldown_blocked and not s.rollback_buffer and not self._claude_blocked(s)
+                if not s.agy_blocked and not s.claude_cooldown_blocked and not s.rollback_buffer and self.in_scope(s)
             ]
         )
 
@@ -6313,9 +6379,10 @@ def _index_usage(
     return False, rep.index_visibility_error or rep.lsof_error or proc_err
 
 
-def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
+def build_menu_snapshot(reports: Sequence[ProfileReport], *, claude_scope: str = "off") -> MenuSnapshot:
     all_s = [s for rep in reports for s in rep.sessions]
     agy_reports = [rep for rep in reports if rep.kind != "claude"]
+    has_claude_report = any(rep.kind == "claude" for rep in reports)
     unchecked_pdirs = [
         rep.acp_dir.parent for rep in agy_reports
         if not (rep.summaries_open or rep.proc_checked)
@@ -6385,6 +6452,8 @@ def build_menu_snapshot(reports: Sequence[ProfileReport]) -> MenuSnapshot:
         claude_scan_errors=claude_scan_errors,
         claude_warnings=claude_warnings,
         claude_owner_mismatch_error=claude_owner_mismatch_error,
+        claude_scope=claude_scope,
+        has_claude_report=has_claude_report,
     )
 
 
@@ -6472,6 +6541,19 @@ def _render_home_card(
         (items_cell("m_del_new", snap.del_recent, half_w, st.orange), idx_cell),
     ):
         buf.append(box_row(st, left + st.border(sep) + right, inner_w))
+    if snap.has_claude_report and not snap.claude_owner_mismatch_error and not snap.claude_scan_errors:
+        if snap.claude_scope == "off" and snap.claude_discoverable:
+            c_line = tr(
+                "home_claude_off_found",
+                n=len(snap.claude_discoverable),
+                sz=format_bytes(sum(s.size_bytes for s in snap.claude_discoverable)),
+            )
+            buf.append(box_row(st, st.accent(truncate_width("◦ " + c_line, body_w)), inner_w))
+        else:
+            lbl_k, desc_k = CLAUDE_SCOPE_KEYS[snap.claude_scope]
+            c_line = tr("home_claude_scope", scope=tr(lbl_k), desc=tr(desc_k))
+            c_fn = st.subtle if snap.claude_scope == "off" else st.accent
+            buf.append(box_row(st, c_fn(truncate_width("◦ " + c_line, body_w)), inner_w))
     warn_texts: List[str] = []
     if snap.owner_mismatch_error:
         warn_texts.append(tr("owner_mismatch_warn", err=snap.owner_mismatch_error))
@@ -6579,7 +6661,16 @@ def run_interactive_menu(
         return 1
 
     h_str = f"{args.min_age:g}"
-    snap = build_menu_snapshot(reports)
+    has_agy = any(r.kind != "claude" for r in reports)
+    has_claude = any(r.kind == "claude" for r in reports)
+    # Default TUI scope: explicit --claude arg wins; else pure-Claude starts at forks, mixed env starts at off.
+    if getattr(args, "claude", None) is not None:
+        claude_scope = str(args.claude)
+    elif has_claude and not has_agy:
+        claude_scope = "forks"
+    else:
+        claude_scope = "off"
+    snap = build_menu_snapshot(reports, claude_scope=claude_scope)
     auto_job = AutoJob() if is_remote_ssh_session() else read_auto_job()
 
     def build_menu_items() -> List[Tuple[str, str, str, Tuple[str, str], bool]]:
@@ -6641,7 +6732,14 @@ def run_interactive_menu(
             ("quit", tr("act_quit"), "", ("", ""), True),
         ]
 
-    cursor = next((i for i, item in enumerate(build_menu_items()[:3]) if item[4]), 4)
+    def default_cursor(items: Sequence[Tuple[str, str, str, Tuple[str, str], bool]]) -> int:
+        for pref in ("std", "deep", "summaries"):
+            idx = next((i for i, it in enumerate(items) if it[0] == pref and it[4]), None)
+            if idx is not None:
+                return idx
+        return next((i for i, it in enumerate(items) if it[0] == "details"), max(0, len(items) - 1))
+
+    cursor = default_cursor(build_menu_items())
     status_notice: Optional[Tuple[str, str]] = None
     session_stdout: List[str] = []
     session_stderr: List[str] = []
@@ -6684,16 +6782,15 @@ def run_interactive_menu(
         try:
             claude_rep, _ = build_claude_plan(
                 t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
-                claude_home=getattr(args, "claude_home", None), claude_enabled=True,
-                include_superseded=args.include_superseded, min_age_hours=args.min_age,
-                strict_circuit_breaker=False, tr=tr,
+                claude_home=getattr(args, "claude_home", None), claude_scope="all",
+                min_age_hours=args.min_age, strict_circuit_breaker=False, tr=tr,
             )
         except Exception as exc:
             c_root, _ = resolve_claude_home(t3_home, getattr(args, "claude_home", None))
             claude_rep = ProfileReport(CLAUDE_PROFILE_LABEL, c_root, kind="claude", claude_scan_error=str(exc))
             add_diag(format_diag(exc))
         reports = agy_reports + ([claude_rep] if claude_rep is not None else [])
-        snap = build_menu_snapshot(reports)
+        snap = build_menu_snapshot(reports, claude_scope=claude_scope)
         note_report_diags(reports)
 
     def run_and_refresh(
@@ -6718,7 +6815,7 @@ def run_interactive_menu(
             reload_plan()
             refreshed = build_menu_items()
             if cursor >= len(refreshed) or not refreshed[cursor][4]:
-                cursor = next((i for i, item in enumerate(refreshed[:3]) if item[4]), 4)
+                cursor = default_cursor(refreshed)
         except KeyboardInterrupt:
             session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
             return None, 130
@@ -6780,19 +6877,37 @@ def run_interactive_menu(
             page = _render_home_card(snap, inner_w, st, tr) + buf + notice_lines + footer_lines
             page = drop_blanks(page, len(page) - rows)
             if len(page) > rows:
-                # A compact card without warnings plus menu and footer needs at most 18 rows; keep one for warnings.
-                rest = drop_blanks(buf, len(buf)) + notice_lines[: rows - 19] + footer_lines
+                # Preserve at least 1 notice line even on 20-row terminals so refresh/error feedback never vanishes.
+                rest = drop_blanks(buf, len(buf)) + notice_lines[: max(1, rows - 20)] + footer_lines
                 page = _render_home_card(snap, inner_w, st, tr, room=rows - len(rest)) + rest
+                if len(page) > rows:
+                    page = drop_blanks(page, len(page) - rows)
             paint_screen(page)
 
             k = read_key()
-            if k not in ("esc", "q", "ctrl_c", "l", "r", "up", "k", "down", "j", "enter"):
+            if k not in ("esc", "q", "ctrl_c", "l", "r", "c", "up", "k", "down", "j", "enter"):
                 continue
             status_notice = None
             if k in ("esc", "q", "ctrl_c"):
                 break
             if k == "l":
                 tr.toggle_and_save()
+                continue
+            if k == "c":
+                if snap.has_claude_report and not snap.claude_owner_mismatch_error and not snap.claude_scan_errors:
+                    claude_scope = CLAUDE_SCOPE_ORDER[(CLAUDE_SCOPE_ORDER.index(claude_scope) + 1) % len(CLAUDE_SCOPE_ORDER)]
+                    snap.claude_scope = claude_scope
+                    refreshed = build_menu_items()
+                    # Only auto-focus Deep when switching into forks/all unlocks actual Claude compaction forks;
+                    # if the current item became disabled, fall back to non-destructive View all sessions (never Deep).
+                    if claude_scope in ("forks", "all") and any(
+                        s.kind == "claude" and s.category == "SUPERSEDED" for s in snap.deep_targets
+                    ):
+                        deep_idx = next((i for i, it in enumerate(refreshed) if it[0] == "deep" and it[4]), None)
+                        if deep_idx is not None:
+                            cursor = deep_idx
+                    elif cursor >= len(refreshed) or not refreshed[cursor][4]:
+                        cursor = next((i for i, it in enumerate(refreshed) if it[0] == "details"), max(0, len(refreshed) - 1))
                 continue
             if k == "r":
                 try:
@@ -7413,7 +7528,7 @@ class AutoSettings:
     superseded: bool = False
     unknown: bool = False
     index: bool = True
-    claude: bool = False
+    claude: str = "off"  # off | forks | deleted | all
 
     def run_times(self) -> List[Tuple[int, int]]:
         # Fixed clock times in both modes: launchd drops elapsed-time intervals that pass during sleep.
@@ -7452,19 +7567,24 @@ def _write_auto_json(name: str, data: dict) -> None:
 
 
 def load_auto_settings(config_dir: Path) -> AutoSettings:
-    """Load the saved settings; tolerates missing newer optional fields (claude=False) while rejecting unknown ones."""
+    """Load the saved settings; tolerates missing optional claude field (default 'off') while rejecting unknown ones."""
     raw = json.loads((config_dir / "schedule.json").read_text(encoding="utf-8"))
     default = AutoSettings()
     if not isinstance(raw, dict):
         raise ValueError("unexpected fields")
     normalized = dict(raw)
     if "claude" not in normalized:
-        normalized["claude"] = False
+        normalized["claude"] = "off"
     if set(normalized) != set(vars(default)):
         raise ValueError("unexpected fields")
     if any(type(normalized[k]) is not type(v) for k, v in vars(default).items()):
         raise ValueError("unexpected value type")
-    if normalized["mode"] not in ("daily", "interval") or normalized["every"] not in AUTO_INTERVALS or not AUTO_TIME_RE.fullmatch(normalized["time"]):
+    if (
+        normalized["mode"] not in ("daily", "interval")
+        or normalized["every"] not in AUTO_INTERVALS
+        or not AUTO_TIME_RE.fullmatch(normalized["time"])
+        or normalized["claude"] not in CLAUDE_SCOPES
+    ):
         raise ValueError("unexpected value")
     return AutoSettings(**normalized)
 
@@ -7637,7 +7757,7 @@ def enable_auto_clean(
         raise RuntimeError(tr("auto_err_git"))
     verify_t3_contract(t3_home / "userdata")
     pinned_claude: Optional[Path] = None
-    if settings.claude or claude_home is not None:
+    if settings.claude != "off" or claude_home is not None:
         pinned_claude, _ = resolve_claude_home(t3_home, claude_home)
     command = _auto_command(t3_home, claude_home=pinned_claude)
     if any(CTRL_CHAR_RE.search(a) for a in command + list(_auto_env().values())):
@@ -7734,11 +7854,11 @@ def run_auto_clean(
         )
         agy_reports = list(reports)
         claude_issue_diag = ""
-        if cfg.claude:
+        if cfg.claude != "off":
             try:
                 c_rep, _ = build_claude_plan(
                     t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
-                    claude_home=claude_home, claude_enabled=True, include_superseded=cfg.superseded,
+                    claude_home=claude_home, claude_scope=cfg.claude,
                     min_age_hours=min_age, strict_circuit_breaker=True, tr=tr,
                 )
                 if c_rep is not None:
@@ -7868,7 +7988,7 @@ def _auto_warnings(
     if job_t3_home and job_t3_home != str(t3_home.resolve()):
         out.append(tr("auto_warn_home", path=escape_display_path(job_t3_home)))
     job_claude_home = _auto_cmd_opt(job.command, "--claude-home")
-    if job_claude_home and (cfg is not None and cfg.claude or claude_home is not None):
+    if job_claude_home and ((cfg is not None and cfg.claude != "off") or claude_home is not None):
         expected_claude, _ = resolve_claude_home(t3_home, claude_home)
         if job_claude_home != str(expected_claude.resolve()):
             out.append(tr("auto_warn_claude_home", path=escape_display_path(job_claude_home)))
@@ -7907,9 +8027,10 @@ def run_schedule_command(
                 ("m_super", settings.superseded),
                 ("m_unknown", settings.unknown),
                 ("m_index", settings.index),
-                ("auto_claude", settings.claude),
             ) if on
         ]
+        if settings.claude != "off":
+            scope.append(f"{tr('auto_claude')}: {tr(CLAUDE_SCOPE_KEYS[settings.claude][0])}")
         cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_24")
         print("  " + tr("auto_scope", what=" · ".join(scope) + f" ({cooldown})"))
     job_t3_home = _auto_cmd_opt(job.command, "--t3-home") or (job.command[5] if len(job.command) > 5 else "")
@@ -7951,6 +8072,10 @@ def tui_auto_clean(
             draft.time = f"{total // 60:02d}:{total % 60:02d}"
         elif key == "every":
             draft.every = AUTO_INTERVALS[(AUTO_INTERVALS.index(draft.every) + delta) % len(AUTO_INTERVALS)]
+        elif key == "claude":
+            # Clamp at both ends so pressing left on 'off' never wraps straight to 'all'.
+            idx = CLAUDE_SCOPE_ORDER.index(draft.claude)
+            draft.claude = CLAUDE_SCOPE_ORDER[max(0, min(len(CLAUDE_SCOPE_ORDER) - 1, idx + delta))]
         else:
             setattr(draft, key, not getattr(draft, key))
 
@@ -7967,7 +8092,7 @@ def tui_auto_clean(
             ("superseded", tr("m_super"), tr("on" if draft.superseded else "off"), tr("auto_super_desc")),
             ("unknown", tr("m_unknown"), tr("on" if draft.unknown else "off"), tr("auto_unknown_desc")),
             ("index", tr("m_index"), tr("on" if draft.index else "off"), tr("auto_index_desc")),
-            ("claude", tr("auto_claude"), tr("on" if draft.claude else "off"), tr("auto_claude_desc")),
+            ("claude", tr("auto_claude"), tr(CLAUDE_SCOPE_KEYS[draft.claude][0]), tr(CLAUDE_SCOPE_KEYS[draft.claude][1])),
         ]
         buttons = [("save", tr("auto_save_on" if job.state in ("off", "idle") else "auto_save"))]
         if job.state != "off":
@@ -8506,8 +8631,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("-n", "--dry-run", action="store_true", help="Print a static read-only report without opening the TUI or changing files.")
     parser.add_argument("--apply", action="store_true", help="Execute cleanup directly from the CLI (prompts unless -y is set).")
     parser.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt in --apply CLI mode.")
-    parser.add_argument("--claude", action="store_true", help="In CLI mode, also include T3-created Claude Code session leftovers.")
-    parser.add_argument("--include-superseded", action="store_true", help="In CLI mode, also include superseded segments of live threads (and Claude compaction forks when --claude is set).")
+    parser.add_argument(
+        "--claude", choices=("forks", "deleted", "all"), default=None,
+        help="Also include T3-created Claude Code sessions in addition to Antigravity (forks: old compaction chains only; deleted: deleted threads only; all: both).",
+    )
+    parser.add_argument("--include-superseded", action="store_true", help="In CLI mode, also include superseded Antigravity segments of live threads.")
     parser.add_argument("--include-unknown", action="store_true", help="In CLI mode, also include unreferenced UNKNOWN Antigravity sessions (use with caution).")
     parser.add_argument("--min-age", type=parse_min_age, default=24.0, metavar="HOURS", help="Cooldown window in hours (default: 24).")
     parser.add_argument("--prune-summaries", action="store_true", help="Also prune stale rows in conversation_summaries.db (requires no active Antigravity agy process; backs up to Trash first).")
@@ -8538,7 +8666,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--update cannot be combined with -n/--dry-run, --apply, or -i/--interactive.")
     if args.schedule is not None and (
         args.update or args.ssh is not None or args.dry_run or args.apply or args.interactive or args.yes
-        or args.claude or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
+        or args.claude is not None or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
     ):
         parser.error("--schedule can only be combined with --t3-home, --claude-home, --lang and --no-color.")
     if args.ssh is not None and args.update:
@@ -8574,20 +8702,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_unknown=args.include_unknown, min_age_hours=args.min_age,
             skip_lsof=args.skip_lsof, probe_index=probe_index,
         )
-        scan_claude = is_tui or args.dry_run or (not args.apply) or args.claude
+        claude_scope_cli = args.claude or "off"
+        scan_claude = is_tui or args.dry_run or (not args.apply) or (claude_scope_cli != "off")
         if scan_claude:
             try:
                 c_rep, _ = build_claude_plan(
                     t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
                     claude_home=claude_home,
-                    claude_enabled=(is_tui or args.claude),
-                    include_superseded=args.include_superseded,
+                    claude_scope=("all" if is_tui else claude_scope_cli),
                     min_age_hours=args.min_age,
-                    strict_circuit_breaker=(args.apply and args.claude),
+                    strict_circuit_breaker=(args.apply and claude_scope_cli != "off"),
                     tr=tr,
                 )
             except Exception as exc:
-                if args.apply and args.claude:
+                if args.apply and claude_scope_cli != "off":
                     raise
                 c_root, _ = resolve_claude_home(t3_home, claude_home)
                 c_rep = ProfileReport(CLAUDE_PROFILE_LABEL, c_root, kind="claude", claude_scan_error=str(exc))

@@ -43,16 +43,18 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
   <img src="./assets/tui-select-en.png" alt="t3-session-cleaner per-session selector" width="760" />
 </p>
 
-- **Standard clean** — cleans deleted threads past the 24h cooldown (Antigravity, including their subagent artifacts, plus T3-created deleted Claude Code threads and their attempts in the TUI).
-- **Deep clean** — cleans all deleted threads (ignoring cooldown, unless Claude live-session probing fails) plus **superseded** segments (older native sessions left after a rewind, `/clear`, failed resume, or Claude background compaction; Claude compaction chains keep the latest 1 ancestor as a rollback buffer except 2-gen root files, and superseded Claude forks enforce a fixed 24h guard).
+- **Standard clean** — cleans deleted threads past the 24h cooldown (Antigravity, including their subagent artifacts; includes T3-created deleted Claude Code threads when TUI Claude scope is `Deleted` or `All`).
+- **Deep clean** — cleans all deleted threads (ignoring cooldown, unless Claude live-session probing fails) plus **superseded** segments (Antigravity rewind/`/clear`/failed-resume segments; includes Claude compaction forks when TUI Claude scope is `Forks` or `All`, keeping the latest 1 ancestor as a rollback buffer except 2-gen root files with a fixed 24h guard).
 - **Prune index** — removes stale `conversation_summaries.db` rows (and matching `jetbox_summaries_proto.pb` cache entries) for any profile with no active Antigravity (`agy`) session, even while T3 Code stays open.
 - **Unlinked sessions** — sessions on disk with no T3 thread record; never auto-cleaned by default (pick via **Select manually…** or CLI `--include-unknown`, or opt in under **Auto clean…**; blocked for a profile if its `conversation_summaries.db` cannot be read).
+- **Claude scope (`c`)** — in mixed Antigravity + Claude setups, TUI defaults to `Off` (cleans Antigravity only; pure-Claude machines default to `Forks`). Press `c` on the dashboard to cycle `Off → Forks → Deleted → All` live (or launch with `--claude forks|deleted|all`).
 
 | Key | Action |
 | --- | --- |
 | `↑` / `↓` or `j` / `k` | Move cursor / scroll (`PgUp` / `PgDn` pages long lists) |
 | `Space` | Toggle session selection (picker) |
 | `a` / `n` / `s` | Select all deleted (incl. cooldown) / clear / show active (picker) |
+| `c` | Cycle Claude cleanup scope (`Off` / `Forks` / `Deleted` / `All`) on dashboard |
 | `p` | Toggle `conversation_summaries.db` sync (when `agy` is idle) |
 | `Enter` | Confirm / open view (`y` quick-confirms on confirm screen) |
 | `r` | Rescan disk & running status |
@@ -64,7 +66,7 @@ Running `t3-session-cleaner` in a terminal opens the dashboard, where you can in
 Open **Auto clean…** on the dashboard, choose when it runs, and turn it on. Cleanup then happens in the background without opening the tool:
 
 - **When** — daily at a fixed time (12:00 by default), or every 1 / 3 / 6 / 12 hours counted from midnight.
-- **What** — always deleted threads, with a 24h cooldown you can choose to ignore. Superseded, unlinked, and **Claude Code** sessions are off by default, each with its own switch (enabling Claude Code pins the resolved Claude dir into the job; superseded Claude forks also require Superseded enabled and always respect the fixed 24h guard). Stale index rows are pruned by default; profiles with `agy` running are skipped until the next run.
+- **What** — always cleans deleted Antigravity threads, with a 24h cooldown you can choose to ignore. Superseded (Antigravity), unlinked, and **Claude Code** (`Off` / `Forks` / `Deleted` / `All`, independent of Antigravity Superseded) are off by default, each with its own switch (any Claude scope other than `Off` pins the resolved Claude dir into the job; compaction forks always enforce the fixed 24h guard). Stale index rows are pruned by default; profiles with `agy` running are skipped until the next run.
 - **Same safety checks** — uses the same protections as a manual clean. If an overall check fails, nothing is cleaned; if a single item fails, only that item is skipped. `--schedule status` shows the last result and the kind of problem. Runs with nothing to clean leave no empty bundle in Trash.
 - **Trash still needs emptying** — files only move to Trash; space is freed once you empty it.
 
@@ -82,8 +84,9 @@ The job runs on the system's own launchd (macOS) or a systemd user timer (Linux)
 t3-session-cleaner -n                                        # Read-only preview (incl. Claude leftover hint)
 t3-session-cleaner -n -v                                     # Preview including active protected sessions
 t3-session-cleaner --apply                                   # Clean deleted Antigravity sessions older than 24h (to Trash)
-t3-session-cleaner --apply --claude --include-superseded     # Also clean T3-created deleted Claude sessions & old compaction forks
-t3-session-cleaner --apply --min-age 0 --include-superseded  # Deep clean via CLI
+t3-session-cleaner --apply --claude forks                    # Also clean old Claude compaction forks (keeps deleted Claude chats)
+t3-session-cleaner --apply --claude all                      # Also clean both deleted Claude chats & old compaction forks
+t3-session-cleaner --apply --min-age 0 --include-superseded  # Deep clean Antigravity via CLI
 t3-session-cleaner --apply --prune-summaries                 # Also prune stale index rows (requires agy idle)
 t3-session-cleaner --claude-home ~/.claude -n                # Override Claude Code data directory
 t3-session-cleaner --update                                  # Update to the latest GitHub Release (SHA-256 verified)
@@ -112,7 +115,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ## Safety & Restore
 
 - **Minimal scope** — for Antigravity, only manages `conversations/`, `brain/`, `annotations/`, and (when `agy` is idle) `conversation_summaries.db` + `jetbox_summaries_proto.pb` (never touching `implicit/`). For Claude Code, only handles sessions backed by both T3 DB evidence and pure `t3-code` entrypoint markers under `projects/`, `session-env/`, and `file-history/` — **native Claude Code / Desktop sessions are completely ignored**, with no unlinked cleanup for Claude.
-- **Claude compaction fork safety** — an older session is classified as a superseded fork only when recorded by the same live thread's `run_attempts` AND continuously reachable via `forkedFrom` from that thread's active head; `forkedFrom` only expands protection and never deletion. Keeps the latest 1 ancestor as a K=1 rollback buffer by default (root files with no `forkedFrom` exempt; buffers remain manually selectable in the TUI picker), moves only `.jsonl` for superseded forks so companion `tool-results` referenced by active heads stay intact (those kept companion directories are not auto-reclaimed later), enforces a fixed 24h guard floor (also applied to `<24h` deleted Claude sessions if live-session probing fails, even with `--min-age 0`), recursively scans all retained `.jsonl` files (including nested `subagents/*.jsonl`) before moving companion directories of deleted Claude threads and their attempts (keeping them on any reference or incomplete scan), and runs a full-file entrypoint check before moving to avoid sessions manually resumed in native Claude Code. When T3 configures multiple distinct Claude instance directories, only the first directory is scanned with a warning.
+- **Claude compaction fork safety** — an older session is classified as a superseded fork only when recorded by the same live thread's `run_attempts` AND continuously reachable via `forkedFrom` from that thread's active head; `forkedFrom` only expands protection and never deletion. `forks` scope targets only superseded forks of live threads (leaving deleted Claude threads and their historical attempts untouched; note Claude Code itself may expire old sessions under its own retention policy). Keeps the latest 1 ancestor as a K=1 rollback buffer by default (root files with no `forkedFrom` exempt; buffers remain manually selectable in the TUI picker after switching Claude scope with `c` to `Forks` or `All`), moves only `.jsonl` for superseded forks so companion `tool-results` referenced by active heads stay intact (those kept companion directories are not auto-reclaimed later), enforces a fixed 24h guard floor (also applied to `<24h` deleted Claude sessions if live-session probing fails, even with `--min-age 0`), recursively scans all retained `.jsonl` files (including nested `subagents/*.jsonl`) before moving companion directories of deleted Claude threads and their attempts (keeping them on any reference or incomplete scan), and runs a full-file entrypoint check before moving to avoid sessions manually resumed in native Claude Code. When T3 configures multiple distinct Claude instance directories, only the first directory is scanned with a warning.
 - **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open file handles, and enforces a **24h cooldown**. While `agy` is running (or cannot be ruled out), superseded and unlinked sessions touched within 24 hours are always kept, even if you ignore the cooldown.
 - **Readable deleted titles** — when T3 scrubs a deleted thread's title to `"Deleted thread"`, recovers the original title from `nativeMetadata.title` or `conversation_summaries.db` for safer review.
 - **One-bundle Trash & restore** — moves cleaned files into a single timestamped folder in system Trash (macOS Trash or Linux `~/.local/share/Trash`) with `manifest.json` and a conflict-safe `restore.sh`.

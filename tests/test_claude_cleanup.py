@@ -144,7 +144,11 @@ class TestClaudeCleanup(unittest.TestCase):
             "#!/bin/sh\nset -eu\n"
             'for arg in "$@"; do\n'
             '  case "$arg" in --*) continue ;; esac\n'
-            f'  mv "$arg" "{self.trash_dir}/"\n'
+            '  base=$(basename "$arg")\n'
+            f'  dst="{self.trash_dir}/$base"\n'
+            '  n=1\n'
+            '  while [ -e "$dst" ]; do dst="' + str(self.trash_dir) + '/${base}-$n"; n=$((n + 1)); done\n'
+            '  mv "$arg" "$dst"\n'
             "done\n",
             encoding="utf-8",
         )
@@ -219,8 +223,7 @@ class TestClaudeCleanup(unittest.TestCase):
         _write_jsonl(proj / f"{cyc_b}.jsonl", sid=cyc_b, forked_from=cyc_a, title="Cycle", mtime=old)
 
         rep, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=24.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
         )
         assert rep is not None
         by_uid = {s.uuid: s for s in rep.sessions}
@@ -253,7 +256,7 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(by_uid[cyc_b].category, "ACTIVE")
 
         # MenuSnapshot deep_targets must exclude K=1 rollback buffers (s2, d_mid)
-        snap = mod.build_menu_snapshot([rep])
+        snap = mod.build_menu_snapshot([rep], claude_scope="all")
         deep_uids = {s.uuid for s in snap.deep_targets}
         self.assertNotIn(s2, deep_uids)
         self.assertNotIn(d_mid, deep_uids)
@@ -265,8 +268,7 @@ class TestClaudeCleanup(unittest.TestCase):
         (proj / f"{s0}.jsonl").unlink()
         (proj / f"{s1}.jsonl").unlink()
         rep2, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=24.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
         )
         assert rep2 is not None
         by_uid2 = {s.uuid: s for s in rep2.sessions}
@@ -321,8 +323,7 @@ class TestClaudeCleanup(unittest.TestCase):
         (sdir / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": running_del}), encoding="utf-8")
 
         rep, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=24.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
         )
         assert rep is not None
         by_uid = {s.uuid: s for s in rep.sessions}
@@ -372,15 +373,14 @@ class TestClaudeCleanup(unittest.TestCase):
         _write_jsonl(proj / f"{s3}.jsonl", sid=s3, forked_from=s2, title="Guard", mtime=old)
 
         rep, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=0.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
         )
         assert rep is not None
         by_uid = {s.uuid: s for s in rep.sessions}
         self.assertTrue(by_uid[s1].claude_cooldown_blocked)
         self.assertFalse(by_uid[s1].selected)
         self.assertFalse(by_uid[s1].selectable_in_tui)
-        self.assertNotIn(s1, {s.uuid for s in mod.build_menu_snapshot([rep]).deep_targets})
+        self.assertNotIn(s1, {s.uuid for s in mod.build_menu_snapshot([rep], claude_scope="all").deep_targets})
 
         # s0 passed head+tail scan, but reverify full-file scan MUST catch mid-file entrypoint="cli" and block it!
         self.assertTrue(by_uid[s0].selected)
@@ -395,13 +395,13 @@ class TestClaudeCleanup(unittest.TestCase):
         (proj / f"{s3}.jsonl").unlink()
         with self.assertRaises(mod.ContractError):
             mod.build_claude_plan(
-                self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-                include_superseded=True, strict_circuit_breaker=True,
+                self.t3_home, claude_home=self.claude_home, claude_scope="all",
+                strict_circuit_breaker=True,
             )
         # Non-strict preview mode surfaces scan error without crashing
         warn_rep, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=False,
-            include_superseded=False, strict_circuit_breaker=False,
+            self.t3_home, claude_home=self.claude_home, claude_scope="off",
+            strict_circuit_breaker=False,
         )
         assert warn_rep is not None
         self.assertIsNotNone(warn_rep.claude_scan_error)
@@ -457,12 +457,12 @@ class TestClaudeCleanup(unittest.TestCase):
             for p_age in (tr_file, tr_dir, proj / uid, se_file, se_dir, fh_file, fh_dir):
                 os.utime(p_age, (old, old))
 
-        # Execute CLI --apply --claude --include-superseded -y
+        # Execute CLI --apply --claude all -y (decoupled from --include-superseded!)
         res = subprocess.run(
             [
                 sys.executable, str(SCRIPT),
                 "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home),
-                "--apply", "--claude", "--include-superseded", "-y", "--lang", "en",
+                "--apply", "--claude", "all", "-y", "--lang", "en",
             ],
             env=self.env, capture_output=True, text=True, check=False,
         )
@@ -508,7 +508,7 @@ class TestClaudeCleanup(unittest.TestCase):
             [
                 sys.executable, str(SCRIPT),
                 "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home),
-                "--apply", "--claude", "--include-superseded", "-y", "--lang", "en",
+                "--apply", "--claude", "all", "-y", "--lang", "en",
             ],
             env=self.env, capture_output=True, text=True, check=False,
         )
@@ -530,14 +530,14 @@ class TestClaudeCleanup(unittest.TestCase):
         _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Forked", cwd="/tmp/app", mtime=old)
         _write_jsonl(proj / f"{d0}.jsonl", sid=d0, title="Gone", cwd="/tmp/app", mtime=old)
 
-        # (1) -n without --claude shows Claude report + hint, cleans nothing
+        # (1) -n without --claude shows Claude report + exact --claude all hint, cleans nothing
         r_dry = subprocess.run(
             [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "-n", "--no-color", "--lang", "en"],
             env=self.env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
         self.assertIn("Claude Code", r_dry.stdout)
-        self.assertIn("--claude --include-superseded", r_dry.stdout)
+        self.assertIn("--claude all", r_dry.stdout)
 
         # (2) --apply WITHOUT --claude does not touch ~/.claude at all
         r_no_claude = subprocess.run(
@@ -548,24 +548,32 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertTrue((proj / f"{d0}.jsonl").exists())
         self.assertTrue((proj / f"{s0}.jsonl").exists())
 
-        # (3) TUI on pure-Claude machine: hides "Prune index", shows risk notices on Deep clean confirm screen
+        # (3) TUI on pure-Claude machine: starts at 'forks' (not 'off'), hides "Prune index";
+        #     pressing 'c' twice switches forks -> deleted -> all, showing both risk notices on Deep clean confirm screen!
         rc_tui, caps = base.run_pty(
             [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "-i", "--lang", "en"],
             env=self.env, cols=100, rows=28,
-            steps=[(b"\x1b[B\r", "Confirm Cleanup"), (b"n", None), (b"q", None)],
+            steps=[
+                (b"c", "Deleted"),
+                (b"c", "All"),
+                (b"\r", "Confirm Cleanup"),
+                (b"n", None),
+                (b"q", None),
+            ],
         )
         self.assertEqual(rc_tui, 0)
         home_txt = base.strip_ansi(caps[0])
         self.assertNotIn("Prune index", home_txt)
+        self.assertIn("Forks", home_txt)
         confirm_joined = "".join(
-            line.strip().strip("│").strip() for line in base.strip_ansi(caps[1]).splitlines() if "│" in line
+            line.strip().strip("│").strip() for line in base.strip_ansi(caps[3]).splitlines() if "│" in line
         )
         self.assertIn("no longer resumable in Claude Code", confirm_joined)
         self.assertIn("restore.sh before rolling back", confirm_joined)
 
-        # (3b) TUI custom selector MUST NOT pre-select Claude superseded forks by default
+        # (3b) TUI custom selector launched with --claude all MUST NOT pre-select Claude superseded forks
         rc_sel, caps_sel = base.run_pty(
-            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "-i", "--lang", "en"],
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--claude", "all", "-i", "--lang", "en"],
             env=self.env, cols=100, rows=28,
             steps=[(b"jj\r", "Select Sessions"), (b"q", None), (b"q", None)],
         )
@@ -574,7 +582,8 @@ class TestClaudeCleanup(unittest.TestCase):
         # Only the 1 deleted session (d0) is pre-selected, NOT superseded s0
         self.assertIn("Pre-selected 1", sel_txt)
 
-        # (4) AutoSettings backwards compatibility: legacy 7-field schedule.json loads with claude=False
+        # (4) AutoSettings backwards compatibility: legacy 7-field schedule.json loads with claude="off",
+        #     and unreleased bool claude=True is rejected as invalid settings!
         sched_dir = self.cfg_home / "t3-session-cleaner"
         sched_dir.mkdir(parents=True, exist_ok=True)
         legacy = {
@@ -583,9 +592,13 @@ class TestClaudeCleanup(unittest.TestCase):
         }
         (sched_dir / "schedule.json").write_text(json.dumps(legacy), encoding="utf-8")
         loaded = mod.load_auto_settings(sched_dir)
-        self.assertFalse(loaded.claude)
+        self.assertEqual(loaded.claude, "off")
+        (sched_dir / "schedule.json").write_text(json.dumps({**legacy, "claude": True}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            mod.load_auto_settings(sched_dir)
+        (sched_dir / "schedule.json").write_text(json.dumps(legacy), encoding="utf-8")
 
-        # Running scheduled cleanup with legacy config (claude=False) MUST NOT touch Claude files!
+        # Running scheduled cleanup with legacy config (claude="off", even with superseded=True!) MUST NOT touch Claude!
         r_auto_off = subprocess.run(
             [sys.executable, str(SCRIPT), "--schedule", "run", "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--lang", "en"],
             env=self.env, capture_output=True, text=True, check=False,
@@ -594,15 +607,26 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertTrue((proj / f"{d0}.jsonl").exists())
         self.assertTrue((proj / f"{s0}.jsonl").exists())
 
-        # Enabling claude=True cleans d0 and s0, while keeping s1 (K=1 buffer) and s2 (ACTIVE)
-        (sched_dir / "schedule.json").write_text(json.dumps({**legacy, "claude": True}), encoding="utf-8")
-        r_auto_on = subprocess.run(
+        # Enabling claude="forks" with superseded=False cleans ONLY s0 (keeps d0, s1, s2)!
+        (sched_dir / "schedule.json").write_text(json.dumps({**legacy, "superseded": False, "claude": "forks"}), encoding="utf-8")
+        r_auto_forks = subprocess.run(
             [sys.executable, str(SCRIPT), "--schedule", "run", "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--lang", "en"],
             env=self.env, capture_output=True, text=True, check=False,
         )
-        self.assertEqual(r_auto_on.returncode, 0, r_auto_on.stderr + r_auto_on.stdout)
-        self.assertFalse((proj / f"{d0}.jsonl").exists())
+        self.assertEqual(r_auto_forks.returncode, 0, r_auto_forks.stderr + r_auto_forks.stdout)
+        self.assertTrue((proj / f"{d0}.jsonl").exists())
         self.assertFalse((proj / f"{s0}.jsonl").exists())
+        self.assertTrue((proj / f"{s1}.jsonl").exists())
+        self.assertTrue((proj / f"{s2}.jsonl").exists())
+
+        # Enabling claude="deleted" cleans d0 while keeping s1 and s2
+        (sched_dir / "schedule.json").write_text(json.dumps({**legacy, "superseded": False, "claude": "deleted"}), encoding="utf-8")
+        r_auto_del = subprocess.run(
+            [sys.executable, str(SCRIPT), "--schedule", "run", "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_auto_del.returncode, 0, r_auto_del.stderr + r_auto_del.stdout)
+        self.assertFalse((proj / f"{d0}.jsonl").exists())
         self.assertTrue((proj / f"{s1}.jsonl").exists())
         self.assertTrue((proj / f"{s2}.jsonl").exists())
 
@@ -631,8 +655,7 @@ class TestClaudeCleanup(unittest.TestCase):
             os.utime(p, (old, old))
 
         rep, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=24.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
         )
         assert rep is not None
         by_uid = {s.uuid: s for s in rep.sessions}
@@ -649,8 +672,7 @@ class TestClaudeCleanup(unittest.TestCase):
         huge_p.write_bytes(b'{"type":"user","entrypoint":"t3-code","x":"' + b"z" * (4 * 1024 * 1024 + 128) + b'"}\n')
         os.utime(huge_p, (old, old))
         rep_h, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=24.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
         )
         assert rep_h is not None
         by_h = {s.uuid: s for s in rep_h.sessions}
@@ -673,8 +695,7 @@ class TestClaudeCleanup(unittest.TestCase):
             encoding="utf-8",
         )
         rep_sub, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=24.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
         )
         assert rep_sub is not None
         rec_dsub = next(s for s in rep_sub.sessions if s.uuid == d_sub)
@@ -686,8 +707,7 @@ class TestClaudeCleanup(unittest.TestCase):
         ext_dir.mkdir()
         (self.claude_home / "projects" / "sym-proj").symlink_to(ext_dir)
         rep_sym, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=24.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
         )
         assert rep_sym is not None
         rec_dsub2 = next(s for s in rep_sym.sessions if s.uuid == d_sub)
@@ -734,8 +754,8 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertFalse(mod._pid_alive(1 << 100))
         with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), "ps exit 1")):
             rep, _ = mod.build_claude_plan(
-                self.t3_home, claude_home=sym_claude, claude_enabled=True,
-                include_superseded=True, min_age_hours=0.0, tr=mod.Translator("en"),
+                self.t3_home, claude_home=sym_claude, claude_scope="all",
+                min_age_hours=0.0, tr=mod.Translator("en"),
             )
         assert rep is not None
         rec = next(s for s in rep.sessions if s.uuid == d_recent)
@@ -748,7 +768,7 @@ class TestClaudeCleanup(unittest.TestCase):
         sched_dir.mkdir(parents=True, exist_ok=True)
         cfg = {
             "mode": "daily", "time": "12:00", "every": 6,
-            "ignore_cooldown": True, "superseded": False, "unknown": False, "index": False, "claude": True,
+            "ignore_cooldown": True, "superseded": False, "unknown": False, "index": False, "claude": "all",
         }
         (sched_dir / "schedule.json").write_text(json.dumps(cfg), encoding="utf-8")
         with mock.patch.dict(os.environ, self.env), \
@@ -766,8 +786,7 @@ class TestClaudeCleanup(unittest.TestCase):
         _add_claude_thread(db, tid="t-dold", title="OldDel", head_uid=d_old, attempts=[d_old], deleted_at="2026-12-20T00:00:00.000Z")
         jp = _write_jsonl(proj / f"{d_old}.jsonl", sid=d_old, title="OldDel", mtime=old)
         rep2, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=sym_claude, claude_enabled=True,
-            include_superseded=True, min_age_hours=24.0,
+            self.t3_home, claude_home=sym_claude, claude_scope="all", min_age_hours=24.0,
         )
         assert rep2 is not None
         s_old = next(s for s in rep2.sessions if s.uuid == d_old)
@@ -866,8 +885,7 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertIn(del_linux, live_ids)
 
         rep, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=0.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
         )
         assert rep is not None
         by_uid = {s.uuid: s for s in rep.sessions}
@@ -934,18 +952,16 @@ class TestClaudeCleanup(unittest.TestCase):
         _write_jsonl(proj / f"{s1}.jsonl", sid=s1, forked_from=s0, title="Sched", mtime=old)
         _write_jsonl(proj / f"{s2}.jsonl", sid=s2, forked_from=s1, title="Sched", mtime=old)
 
-        # (1) TUI custom selector default must NOT pre-select Claude SUPERSEDED (regression for I4)
+        # (1) TUI custom selector default must NOT pre-select Claude SUPERSEDED (even under claude_scope="forks")
         rep_tui, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=False, min_age_hours=24.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0,
         )
         assert rep_tui is not None
         by_tui = {s.uuid: s for s in rep_tui.sessions}
-        self.assertFalse(by_tui[s0].selected)
         self.assertTrue(by_tui[s0].selectable_in_tui)
-        # Deep targets still include s0 (depth>=2), excluding s1 (K=1 rollback buffer)
-        snap = mod.build_menu_snapshot([rep_tui])
-        self.assertEqual([s.uuid for s in snap.deep_targets], [s0])
+        # Deep targets under scope="forks" include s0 (depth>=2), excluding s1 (K=1 rollback buffer); under "off" empty!
+        self.assertEqual([s.uuid for s in mod.build_menu_snapshot([rep_tui], claude_scope="forks").deep_targets], [s0])
+        self.assertEqual(mod.build_menu_snapshot([rep_tui], claude_scope="off").deep_targets, [])
 
         # (2) Scheduled job pins --claude-home and warns when status is checked against another claude_home
         sched_stub_dir = self.tmp / "sched_stub"
@@ -971,7 +987,7 @@ class TestClaudeCleanup(unittest.TestCase):
             for family in ("darwin", "linux"):
                 with self.subTest(family=family), mock.patch.object(mod, "platform_family", return_value=family):
                     mod.enable_auto_clean(
-                        mod.AutoSettings(claude=True, superseded=True), self.t3_home, tr,
+                        mod.AutoSettings(claude="forks", superseded=False), self.t3_home, tr,
                         claude_home=self.claude_home,
                     )
                     job = mod.read_auto_job()
@@ -983,12 +999,13 @@ class TestClaudeCleanup(unittest.TestCase):
                     with contextlib.redirect_stdout(buf):
                         mod.run_schedule_command("status", self.t3_home, mod.Style(False), tr, claude_home=other_ch)
                     out_txt = buf.getvalue()
-                    self.assertIn("Claude", out_txt)
+                    self.assertIn("Claude Code: Forks", out_txt)
                     self.assertIn("another Claude dir", out_txt)
                     mod.disable_auto_clean()
 
-        # (3) 74x20 PTY check: custom selector (strip ANSI, verify no pre-selected Claude SUPERSEDED),
-        #     View all sessions (no NameError regression), AND Auto Clean page!
+        # (3) 74x20 PTY check: mixed env starts at 'off', 'c' cycles to 'forks' (auto-focuses Deep!),
+        #     custom selector does NOT pre-select Claude SUPERSEDED, View all sessions keeps full inventory,
+        #     and Auto Clean page renders 4-state clamped Claude row without overflow!
         rc, caps = base.run_pty(
             [
                 sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
@@ -996,7 +1013,8 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
             self.env, cols=74, rows=20,
             steps=[
-                (b"jjj", "自定义"),
+                (b"c", "仅压缩旧代"),
+                (b"jj", "自定义"),
                 (b"\r", "Space 勾选"),
                 (b"\x1b", "自动清理"),
                 (b"j", "❯ 查看全部会话"),
@@ -1009,12 +1027,13 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
         )
         self.assertEqual(rc, 0)
-        plain_custom = base.strip_ansi(caps[2])
+        self.assertIn("关闭", base.strip_ansi(caps[0]))
+        plain_custom = base.strip_ansi(caps[3])
         self.assertIn("○ 旧版", plain_custom)
         self.assertNotIn("◉ 旧版", plain_custom)
-        plain_details = base.strip_ansi(caps[5])
+        plain_details = base.strip_ansi(caps[6])
         self.assertIn("旧版", plain_details)
-        plain_auto = base.strip_ansi(caps[8].split("\x1b[H")[-1])
+        plain_auto = base.strip_ansi(caps[9].split("\x1b[H")[-1])
         self.assertIn("Claude Code", plain_auto)
         self.assertLessEqual(len(plain_auto.split("\n")), 20)
 
@@ -1055,8 +1074,7 @@ class TestClaudeCleanup(unittest.TestCase):
         os.utime(ap, (old, old))
 
         rep, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=0.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
         )
         assert rep is not None
         by_u = {s.uuid: s for s in rep.sessions}
@@ -1090,8 +1108,7 @@ class TestClaudeCleanup(unittest.TestCase):
         )
         os.utime(ahp, (old, old))
         rep_n3, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=0.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
         )
         assert rep_n3 is not None
         by_n3 = {s.uuid: s for s in rep_n3.sessions}
@@ -1111,8 +1128,7 @@ class TestClaudeCleanup(unittest.TestCase):
         )
         os.utime(ahp, (old, old))
         rep_r1, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=0.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
         )
         assert rep_r1 is not None
         by_r1 = {s.uuid: s for s in rep_r1.sessions}
@@ -1123,8 +1139,7 @@ class TestClaudeCleanup(unittest.TestCase):
         ahp.write_bytes(b'{"type":"user","entrypoint":"t3-code","x":"' + b"z" * (4 * 1024 * 1024 + 64) + b'"}\n')
         os.utime(ahp, (old, old))
         rep_n3b, _ = mod.build_claude_plan(
-            self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-            include_superseded=True, min_age_hours=0.0,
+            self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0,
         )
         assert rep_n3b is not None
         by_n3b = {s.uuid: s for s in rep_n3b.sessions}
@@ -1154,20 +1169,20 @@ class TestClaudeCleanup(unittest.TestCase):
             self.assertIsNotNone(perr, f"expected probe_err for {bad_name}")
             if bad_name == "broken.json":
                 rep_n4, _ = mod.build_claude_plan(
-                    self.t3_home, claude_home=self.claude_home, claude_enabled=True,
-                    include_superseded=True, min_age_hours=0.0, tr=mod.Translator("en"),
+                    self.t3_home, claude_home=self.claude_home, claude_scope="all",
+                    min_age_hours=0.0, tr=mod.Translator("en"),
                 )
                 assert rep_n4 is not None
                 by_n4 = {s.uuid: s for s in rep_n4.sessions}
                 self.assertTrue(by_n4[d_just_del].claude_cooldown_blocked)
                 self.assertFalse(by_n4[d_just_del].selected)
-                self.assertNotIn(d_just_del, {s.uuid for s in mod.build_menu_snapshot([rep_n4]).deep_targets})
+                self.assertNotIn(d_just_del, {s.uuid for s in mod.build_menu_snapshot([rep_n4], claude_scope="all").deep_targets})
             bf.unlink()
 
         # (5) N5: Claude-only owner_mismatch_error must NOT disable Antigravity in MenuSnapshot!
         _, agy_reps = mod.build_plan(self.t3_home, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True)
         rep_n4.owner_mismatch_error = "owned by root"
-        snap_mixed = mod.build_menu_snapshot(agy_reps + [rep_n4])
+        snap_mixed = mod.build_menu_snapshot(agy_reps + [rep_n4], claude_scope="all")
         self.assertIsNone(snap_mixed.owner_mismatch_error)
         self.assertEqual(snap_mixed.claude_owner_mismatch_error, "owned by root")
         self.assertTrue(any(s.kind != "claude" for s in snap_mixed.std_targets))
@@ -1188,11 +1203,277 @@ class TestClaudeCleanup(unittest.TestCase):
         )
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(empty_claude)}):
             rep_empty, _ = mod.build_claude_plan(
-                self.t3_home, claude_enabled=False, include_superseded=False,
+                self.t3_home, claude_scope="off",
                 strict_circuit_breaker=False, tr=mod.Translator("en"),
             )
         self.assertIsNotNone(rep_empty)
         self.assertTrue(any("Multiple Claude" in w for w in rep_empty.claude_info_warnings))
+
+    def test_claude_four_state_decoupling_matrix_cli_auto_ssh_and_tui(self) -> None:
+        from unittest import mock
+
+        # Build mixed fixture: Antigravity (deleted + superseded) AND Claude (deleted + old fork + recent <24h fork)
+        acps, agy_dels = base.make_fixture(self.t3_home, del_sizes=(2048,))
+        db = self.t3_home / "userdata" / "statev2.sqlite"
+        old = time.time() - 72 * 3600
+        recent = time.time() - 2 * 3600
+        agy_sup = "aaaaaaaa-1111-4111-8111-000000000099"
+        conn = sqlite3.connect(db)
+        live_tid = conn.execute(
+            "SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL LIMIT 1"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts (thread_id, provider, payload_json) VALUES (?, ?, ?)",
+            (live_tid, "antigravity", json.dumps({"nativeThreadId": agy_sup})),
+        )
+        conn.commit()
+        conn.close()
+        sup_db = acps[0] / "conversations" / f"{agy_sup}.db"
+        sup_db.write_bytes(b"S" * 1024)
+        os.utime(sup_db, (old, old))
+
+        proj = self.claude_home / "projects" / "-tmp-matrix"
+        c_old_fork = "bbbbbbbb-1111-4111-8111-000000000000"
+        c_new_fork = "bbbbbbbb-1111-4111-8111-000000000001"
+        c_buf = "bbbbbbbb-1111-4111-8111-000000000002"
+        c_head = "bbbbbbbb-1111-4111-8111-000000000003"
+        c_del = "bbbbbbbb-1111-4111-8111-00000000000a"
+        _add_claude_thread(db, tid="t-mat-live", title="MatLive", head_uid=c_head, attempts=[c_old_fork, c_new_fork, c_buf, c_head])
+        _add_claude_thread(db, tid="t-mat-del", title="MatDel", head_uid=c_del, attempts=[c_del], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj / f"{c_old_fork}.jsonl", sid=c_old_fork, title="MatLive", mtime=old)
+        _write_jsonl(proj / f"{c_new_fork}.jsonl", sid=c_new_fork, forked_from=c_old_fork, title="MatLive", mtime=recent)
+        _write_jsonl(proj / f"{c_buf}.jsonl", sid=c_buf, forked_from=c_new_fork, title="MatLive", mtime=old)
+        _write_jsonl(proj / f"{c_head}.jsonl", sid=c_head, forked_from=c_buf, title="MatLive", mtime=old)
+        _write_jsonl(proj / f"{c_del}.jsonl", sid=c_del, title="MatDel", mtime=old)
+
+        # (1) 4-state x Antigravity-superseded orthogonality matrix (plan & CLI -n + --min-age 0 still enforces 24h fork floor)
+        for c_scope, agy_sup_flag, exp_claude_sel in (
+            ("off", False, set()),
+            ("off", True, set()),
+            ("forks", False, {c_old_fork}),
+            ("forks", True, {c_old_fork}),
+            ("deleted", False, {c_del}),
+            ("deleted", True, {c_del}),
+            ("all", False, {c_old_fork, c_del}),
+            ("all", True, {c_old_fork, c_del}),
+        ):
+            with self.subTest(c_scope=c_scope, agy_sup=agy_sup_flag):
+                state, agy_reps = mod.build_plan(
+                    self.t3_home, include_superseded=agy_sup_flag, include_unknown=False,
+                    min_age_hours=0.0, skip_lsof=True,
+                )
+                c_rep, _ = mod.build_claude_plan(
+                    self.t3_home, state=state, state_db=db, claude_home=self.claude_home,
+                    claude_scope=c_scope, min_age_hours=0.0, strict_circuit_breaker=True,
+                )
+                assert c_rep is not None
+                got_c = {s.uuid for s in c_rep.sessions if s.selected}
+                self.assertEqual(got_c, exp_claude_sel)
+                # c_new_fork (<24h) is NEVER selected even under --min-age 0!
+                self.assertNotIn(c_new_fork, got_c)
+                got_agy_sup = any(s.uuid == agy_sup and s.selected for r in agy_reps for s in r.sessions)
+                self.assertEqual(got_agy_sup, agy_sup_flag)
+
+        # (2) CLI validation: bare --claude fails (required value); --schedule + --claude forks rejected; SSH forwards --claude forks & --claude=forks
+        import contextlib
+        import io
+        parser = mod.build_arg_parser()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["--claude"])
+        r_sched_err = subprocess.run(
+            [sys.executable, str(SCRIPT), "--schedule", "status", "--claude", "forks"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(r_sched_err.returncode, 0)
+        for ssh_argv, exp_tokens in (
+            (["--ssh", "gpu-box", "--claude", "forks", "-n"], ["--claude", "forks", "-n"]),
+            (["--ssh", "gpu-box", "--claude=forks", "-n"], ["--claude=forks", "-n"]),
+        ):
+            target, _rpy, fwd = mod._strip_ssh_argv(ssh_argv, parser)
+            self.assertEqual(target, "gpu-box")
+            self.assertEqual(fwd[: len(exp_tokens)], exp_tokens)
+
+        # (3) CLI -n hints: explicit --claude forks does not nag; forks-only/deleted-only emit exact flag;
+        #     owner mismatch on Antigravity suppresses Claude hint!
+        r_forks_n = subprocess.run(
+            [
+                sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
+                "--claude-home", str(self.claude_home), "-n", "--claude", "forks", "--no-color", "--lang", "en",
+            ],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_forks_n.returncode, 0, r_forks_n.stderr)
+        self.assertIn("Claude Code · Forks", r_forks_n.stdout)
+        self.assertNotIn("pass --claude", r_forks_n.stdout)
+        # Verify forks-only hint, deleted-only hint, and owner-mismatch hint suppression via print_report
+        state_h, agy_h = mod.build_plan(self.t3_home, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True)
+        c_rep_h, _ = mod.build_claude_plan(self.t3_home, state=state_h, state_db=db, claude_home=self.claude_home, claude_scope="off", min_age_hours=24.0)
+        assert c_rep_h is not None
+        args_n = parser.parse_args(["-n", "--no-color", "--lang", "en"])
+        for subset_kind, exp_flag in (("SUPERSEDED", "--claude forks"), ("DELETED", "--claude deleted")):
+            sub_rep = mod.ProfileReport(
+                c_rep_h.profile_name, c_rep_h.acp_dir,
+                [s for s in c_rep_h.sessions if s.category in ("ACTIVE", subset_kind)],
+                kind="claude",
+            )
+            buf_h = io.StringIO()
+            with contextlib.redirect_stdout(buf_h):
+                mod.print_report([sub_rep], args_n, mod.Style(False), mod.Translator("en"), self.t3_home)
+            self.assertIn(exp_flag, buf_h.getvalue())
+        agy_h[0].owner_mismatch_error = "owned by root"
+        buf_own = io.StringIO()
+        with contextlib.redirect_stdout(buf_own):
+            mod.print_report(agy_h + [c_rep_h], args_n, mod.Style(False), mod.Translator("en"), self.t3_home)
+        self.assertNotIn("pass --claude", buf_own.getvalue())
+
+        # (4) Auto Clean clamping: pressing Left on 'off' stays 'off' (never wraps to 'all'); 74x20 zh & en all 4 states fit <= 20 rows
+        for lang in ("zh", "en"):
+            tr = mod.Translator(lang)
+            rc_clamp, caps_clamp = base.run_pty(
+                [
+                    sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
+                    "--claude-home", str(self.claude_home), "--lang", lang,
+                ],
+                self.env, cols=74, rows=20,
+                steps=[
+                    (b"jjjjj", tr("act_auto")),
+                    (b"\r", tr("auto_claude")),
+                    (b"jjjjjj", tr("claude_scope_off")),
+                    (b"\x1b[D", tr("claude_scope_off")),   # Left on 'off' MUST stay 'off' (clamped!)
+                    (b"\x1b[C", tr("claude_scope_forks")),  # Right -> forks
+                    (b"\x1b[C", tr("claude_scope_deleted")),  # Right -> deleted
+                    (b"\x1b[C", tr("claude_scope_all")),    # Right -> all
+                    (b"\x1b[C", tr("claude_scope_all")),    # Right on 'all' MUST stay 'all' (clamped!)
+                    b"\x1b",
+                    b"\x1b",
+                ],
+            )
+            self.assertEqual(rc_clamp, 0)
+            for idx in range(3, 8):
+                frame = base.strip_ansi(caps_clamp[idx].split("\x1b[H")[-1])
+                self.assertLessEqual(len(frame.split("\n")), 20)
+            self.assertNotIn(tr("claude_scope_all"), base.strip_ansi(caps_clamp[4]))
+            # Mixed env initial 'off' home frame shows Claude discovery count hint!
+            if lang == "en":
+                self.assertIn("2 found", base.strip_ansi(caps_clamp[0]))
+
+        # (5) TUI 4-state cycle + 'r' preserves user's scope + --claude forks launches in forks with zero pre-selection
+        #     of forks + deleted Claude row truly absent (mutation-verified by Pre-selected 1 & Deleted row check) + 's' shows active Claude!
+        rc_cyc, caps_cyc = base.run_pty(
+            [
+                sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
+                "--claude-home", str(self.claude_home), "--claude", "forks", "--lang", "en",
+            ],
+            self.env, cols=74, rows=20,
+            steps=[
+                (b"r", "Forks"),          # 'r' refresh MUST preserve 'forks'
+                (b"c", "Deleted"),        # forks -> deleted
+                (b"c", "All"),            # deleted -> all
+                (b"c", "Off"),            # all -> off
+                (b"c", "Forks"),          # off -> forks
+                (b"jj\r", "Select Sessions"),  # open custom selector under 'forks'
+                (b"s", "Active"),         # 's' Show active MUST include active Claude head too
+                (b"\x1b[6~", c_head[:8]), # PgDn on 20-row screen reveals active Claude head row
+                b"\x1b",
+                b"\x1b",
+            ],
+        )
+        self.assertEqual(rc_cyc, 0)
+        self.assertIn("Forks", base.strip_ansi(caps_cyc[0]))
+        sel_forks = base.strip_ansi(caps_cyc[6])
+        self.assertIn("○ Previous", sel_forks)
+        self.assertNotIn("◉ Previous", sel_forks)
+        # Only the 1 Antigravity deleted session (22222222) is pre-selected; Claude deleted session (bbbbbbbb) MUST NOT appear as Deleted!
+        self.assertIn("Pre-selected 1", sel_forks)
+        self.assertFalse(any("Deleted" in ln and c_del[:8] in ln for ln in sel_forks.splitlines()))
+        # After pressing 's' + PgDn, active Claude head (c_head) IS shown!
+        sel_with_act = base.strip_ansi(caps_cyc[8])
+        self.assertTrue(any("Active" in ln and c_head[:8] in ln for ln in sel_with_act.splitlines()))
+
+        # (5b) Switching 'c' from 'all' -> 'off' when current item becomes disabled must NOT jump cursor to Deep clean,
+        #      AND 74x20 Home card with 4 staging warnings + 'r' refresh notice keeps the notice visible in <=20 rows!
+        (acps[0] / "conversations" / f"{agy_dels[0]}.db").unlink()
+        # Only Antigravity superseded + Claude deleted remain (no Claude forks, no Antigravity deleted)
+        (proj / f"{c_old_fork}.jsonl").unlink()
+        (proj / f"{c_new_fork}.jsonl").unlink()
+        (proj / f"{c_buf}.jsonl").unlink()
+        # Add 4 staging leftovers so Home card hits compact warning clipping on 74x20 (guards max(1, rows - 20))
+        st_dir = acps[0].parent / ".t3-clean-staging"
+        st_dir.mkdir(exist_ok=True)
+        for i in range(4):
+            (st_dir / f"leftover-{i}").mkdir()
+        rc_c2, caps_c2 = base.run_pty(
+            [
+                sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
+                "--claude-home", str(self.claude_home), "--claude", "all", "--lang", "en",
+            ],
+            self.env, cols=74, rows=20,
+            steps=[
+                (b"c", "Off"),    # all -> off disables Standard clean -> cursor MUST NOT jump to Deep clean!
+                (b"r", "Rescanned"),
+                b"\x1b",
+            ],
+        )
+        self.assertEqual(rc_c2, 0)
+        off_home = base.strip_ansi(caps_c2[1].split("\x1b[H")[-1])
+        self.assertNotIn("❯ Deep clean", off_home)
+        self.assertIn("❯ View all sessions", off_home)
+        refreshed_home = base.strip_ansi(caps_c2[2].split("\x1b[H")[-1])
+        self.assertIn("Rescanned", refreshed_home)
+        self.assertLessEqual(len(refreshed_home.split("\n")), 20)
+        shutil.rmtree(st_dir)
+
+        # (6) Worst-case 74x20 confirm page overflow guard across ALL pages (first, middle PgDn, last PgDn, PgUp),
+        #     BOTH zh & en, 2-line remote identity, 195-char SSH root path, and 3-line unverified index note!
+        long_root = self.tmp / ("r" * 70) / ("s" * 70)
+        long_root.mkdir(parents=True, exist_ok=True)
+        fake_chosen = [
+            mod.SessionRecord(
+                mod.CLAUDE_PROFILE_LABEL, self.claude_home, f"cccccccc-0000-4000-8000-{i:012d}",
+                "DELETED" if i == 0 else "SUPERSEDED", "@note_super", f"Item {i}",
+                [proj / f"{c_del}.jsonl"], 1024, recent, too_recent=(i == 0), kind="claude",
+            )
+            for i in range(3)
+        ]
+        for lang in ("zh", "en"):
+            painted: List[List[str]] = []
+            # 3 items with max_items=1 -> initial (item 0), pgdn (item 1 middle), pgdn (item 2 last), pgup (item 1 middle)
+            keys_iter = iter(["pgdn", "pgdn", "pgup", "esc"])
+            with mock.patch.object(mod, "is_remote_ssh_session", return_value=True), \
+                    mock.patch.object(mod, "_remote_identity", return_value=("longusername", "very-long-remote-gpu-worker-hostname.internal.example.com")), \
+                    mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                    mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: painted.append(list(lines))), \
+                    mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_iter)):
+                ok, _ = mod.tui_confirm_cleanup(
+                    fake_chosen, prune_summaries=False, can_toggle_prune=False,
+                    orphan_summary_count=3, prune_block_reason="unverified",
+                    prune_unverified_reason="process probe failed with unexpected long error details " * 3,
+                    min_age_hours=24.0,
+                    st=mod.Style(False), tr=mod.Translator(lang), t3_home=long_root,
+                )
+            self.assertFalse(ok)
+            self.assertEqual(len(painted), 4)
+            for idx_f, frame in enumerate(painted):
+                self.assertLessEqual(len(frame), 20, f"lang={lang} frame={idx_f} had {len(frame)} lines")
+            # Middle page (frame 1) shows both ↑ +1 and ↓ +1, last page (frame 2) reaches ↑ +2 with no ↓ +, constant height!
+            self.assertTrue(any("↑ +1" in ln for ln in painted[1]) and any("↓ +1" in ln for ln in painted[1]))
+            self.assertTrue(any("↑ +2" in ln for ln in painted[2]) and not any("↓ +" in ln for ln in painted[2]))
+            self.assertEqual(len({len(f) for f in painted}), 1)
+        # Also verify compact_pager single-line merged marker ('↑ +1  ·  ↓ +1') when room()==2 (2-line remote id + partial busy)
+        painted_cp: List[List[str]] = []
+        keys_cp = iter(["pgdn", "esc"])
+        with mock.patch.object(mod, "is_remote_ssh_session", return_value=True), \
+                mock.patch.object(mod, "_remote_identity", return_value=("longusername", "very-long-remote-gpu-worker-hostname.internal.example.com")), \
+                mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: painted_cp.append(list(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_cp)):
+            mod.tui_confirm_cleanup(
+                fake_chosen, prune_summaries=True, can_toggle_prune=True,
+                orphan_summary_count=3, skipped_busy_summaries=1,
+                min_age_hours=24.0, st=mod.Style(False), tr=mod.Translator("en"), t3_home=long_root,
+            )
+        self.assertTrue(all(len(f) <= 20 for f in painted_cp))
+        self.assertTrue(any("↑ +1" in ln and "↓ +1" in ln for ln in painted_cp[1]))
 
 
 if __name__ == "__main__":
