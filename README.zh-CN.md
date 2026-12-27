@@ -191,6 +191,6 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 python3 -m unittest discover -s tests -v
 ```
 
-全部测试在隔离临时目录中运行，使用模拟 `trash` / `/proc` 夹具，不会触碰真实 `~/.t3`、`~/.config` 或系统废纸篓。
+全部测试在隔离临时目录中运行，使用模拟 `trash` / `/proc` 夹具，不会触碰真实 `~/.t3`、`~/.claude`、`~/.config` 或系统废纸篓。
 
 基于 [MIT 协议](./LICENSE) 开源。

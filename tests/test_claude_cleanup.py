@@ -769,6 +769,9 @@ class TestClaudeCleanup(unittest.TestCase):
         (sdir / "huge.json").write_text(json.dumps({"pid": 1 << 100, "sessionId": d_recent}), encoding="utf-8")
 
         self.assertFalse(mod._pid_alive(1 << 100))
+        _, huge_err = mod._detect_live_claude_sessions(real_claude)
+        self.assertIsNotNone(huge_err)
+        (sdir / "huge.json").unlink()
         with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), "ps exit 1")):
             rep, _ = mod.build_claude_plan(
                 self.t3_home, claude_home=sym_claude, claude_scope="all",
@@ -2278,6 +2281,340 @@ class TestClaudeCleanup(unittest.TestCase):
             for idx_f, fr in enumerate(c_frames):
                 self.assertLessEqual(len(fr), 20, f"confirm lang={lang} frame={idx_f} had {len(fr)} lines")
                 self.assertLessEqual(max(mod.display_width(base.strip_ansi(ln)) for ln in fr), 74)
+
+    def test_cross_feature_audit_surrogates_toctou_diag_and_auto_clean(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        db = _make_empty_t3_db(self.t3_home)
+        old = time.time() - 72 * 3600
+        recent = time.time() - 3600
+        proj = self.claude_home / "projects" / "-tmp-audit"
+
+        # (1) Lone UTF-16 surrogate in Claude customTitle (e.g. JS-truncated emoji) MUST NOT crash -n, TUI, or --apply!
+        sur_u = "a1000000-0000-4000-8000-000000000001"
+        _add_claude_thread(db, tid="t-sur", title="Deleted thread", head_uid=sur_u, attempts=[sur_u], deleted_at="2026-12-20T00:00:00.000Z")
+        sur_p = proj / f"{sur_u}.jsonl"
+        sur_p.parent.mkdir(parents=True, exist_ok=True)
+        sur_p.write_text(
+            json.dumps({"type": "user", "sessionId": sur_u, "entrypoint": "t3-code", "cwd": "/tmp/audit"}) + "\n"
+            + '{"type":"custom-title","customTitle":"ab\\ud83d"}\n',
+            encoding="utf-8",
+        )
+        os.utime(sur_p, (old, old))
+        self.assertEqual(mod.sanitize_display_text("ab\ud83dcd"), "abcd")
+        r_sur_n = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "-n", "--no-color", "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_sur_n.returncode, 0, r_sur_n.stderr)
+        self.assertIn("ab", r_sur_n.stdout)
+        r_sur_apply = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--apply", "--claude", "all", "-y", "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_sur_apply.returncode, 0, r_sur_apply.stderr)
+        self.assertFalse(sur_p.exists())
+
+        # (2) Post-ref-scan TOCTOU re-check blocks sessions revived / started / companion-modified during ref scan,
+        #     and vanished expected_stats JSONL raises RuntimeError instead of creating an empty Trash bundle!
+        d_live = "a2000000-0000-4000-8000-000000000001"
+        d_rest = "a2000000-0000-4000-8000-000000000002"
+        d_cmod = "a2000000-0000-4000-8000-000000000003"
+        d_van = "a2000000-0000-4000-8000-000000000004"
+        for i, uid in enumerate((d_live, d_rest, d_cmod, d_van)):
+            _add_claude_thread(db, tid=f"t-toc-{i}", title=f"Toc{i}", head_uid=uid, attempts=[uid], deleted_at="2026-12-20T00:00:00.000Z")
+            _write_jsonl(proj / f"{uid}.jsonl", sid=uid, title=f"Toc{i}", mtime=old)
+            cf = proj / uid / "tool-results" / "out.txt"
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            cf.write_text("ok", encoding="utf-8")
+            for pp in (cf, cf.parent, proj / uid):
+                os.utime(pp, (old, old))
+
+        rep_toc, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=24.0)
+        assert rep_toc is not None
+        by_toc = {s.uuid: s for s in rep_toc.sessions}
+        orig_find_ref = mod._find_referenced_claude_companions
+        sdir = self.claude_home / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+
+        def _inject_during_ref(*a, **kw):
+            res = orig_find_ref(*a, **kw)
+            # (a) d_live becomes live via sessions/<pid>.json with our live PID
+            (sdir / "live.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": d_live}), encoding="utf-8")
+            # (b) d_rest has deleted_at restored to NULL in T3 DB
+            c = sqlite3.connect(db)
+            c.execute("UPDATE orchestration_v2_projection_threads SET deleted_at = NULL WHERE thread_id = 't-toc-1'")
+            c.commit()
+            c.close()
+            # (c) d_cmod gets a new file written inside its companion directory
+            (proj / d_cmod / "tool-results" / "new.txt").write_text("fresh", encoding="utf-8")
+            return res
+
+        with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=_inject_during_ref):
+            appr_t, blk_t, exp_t = mod.reverify_claude_before_execute(
+                self.t3_home, mod.Translator("en"), [by_toc[d_live], by_toc[d_rest], by_toc[d_cmod], by_toc[d_van]],
+                claude_home=self.claude_home, min_age_hours=24.0,
+            )
+        self.assertEqual([s.uuid for s in appr_t], [d_van])
+        # Because siblings were retained during post-scan check, d_van conservatively keeps its companion dir!
+        self.assertEqual(appr_t[0].paths, [proj / f"{d_van}.jsonl"])
+        self.assertEqual({s.uuid for s, _ in blk_t}, {d_live, d_rest, d_cmod})
+        # Vanishing d_van's JSONL right before trash_profile_bundle MUST raise (no empty bundle!)
+        (proj / f"{d_van}.jsonl").unlink()
+        with self.assertRaises(RuntimeError) as van_ctx:
+            mod.trash_profile_bundle(
+                appr_t[0].acp_dir, appr_t, mod.Translator("en"), ts="2026-12-27_000000",
+                multi_profile=False, kind="claude", state_db=db, expected_stats=exp_t,
+            )
+        self.assertIn("vanished", str(van_ctx.exception))
+        self.assertTrue((proj / d_van / "tool-results" / "out.txt").exists())
+        (sdir / "live.json").unlink()
+
+        # (3) Non-strict Claude scan/breaker emits Report code in CLI -n & TUI; invalid PID (0/-1/huge) triggers probe_err
+        #     and run_auto_clean records state="attention" with | claude_probe!
+        for bad_pid in (0, -5, 1 << 100):
+            pf = sdir / "badpid.json"
+            pf.write_text(json.dumps({"pid": bad_pid, "sessionId": d_live}), encoding="utf-8")
+            _, perr = mod._detect_live_claude_sessions(self.claude_home)
+            self.assertIsNotNone(perr, f"expected probe_err for pid={bad_pid}")
+            pf.unlink()
+        # Deeply nested sessions/*.json triggers probe_err instead of RecursionError
+        (sdir / "deep.json").write_text("[" * 4000 + "]" * 4000, encoding="utf-8")
+        _, perr_deep = mod._detect_live_claude_sessions(self.claude_home)
+        self.assertIsNotNone(perr_deep)
+
+        sched_dir = self.cfg_home / "t3-session-cleaner"
+        sched_dir.mkdir(parents=True, exist_ok=True)
+        (sched_dir / "schedule.json").write_text(
+            json.dumps({"mode": "daily", "time": "12:00", "every": 6, "ignore_cooldown": True, "superseded": False, "unknown": False, "index": False, "claude": "all"}),
+            encoding="utf-8",
+        )
+        # Put a recent deleted Claude session so probe_err blocks it -> run_auto_clean MUST report attention + claude_probe!
+        d_rec_p = "a2000000-0000-4000-8000-000000000099"
+        _add_claude_thread(db, tid="t-rec-p", title="RecP", head_uid=d_rec_p, attempts=[d_rec_p], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(proj / f"{d_rec_p}.jsonl", sid=d_rec_p, title="RecP", mtime=recent)
+        with mock.patch.dict(os.environ, self.env):
+            rc_p = mod.run_auto_clean(self.t3_home, mod.Style(False), mod.Translator("en"), claude_home=self.claude_home)
+        self.assertEqual(rc_p, 0)
+        last_p = json.loads((sched_dir / "schedule-last.json").read_text(encoding="utf-8"))
+        self.assertEqual(last_p["state"], "attention")
+        self.assertIn(" | claude_probe", last_p["err_diag"])
+        (sdir / "deep.json").unlink()
+
+        # Non-strict breaker in CLI -n prints Report code with | claude_breaker
+        t3_brk = self.tmp / "t3_brk_diag"
+        db_brk = _make_empty_t3_db(t3_brk)
+        _add_claude_thread(db_brk, tid="t-brk", title="Brk", head_uid="a3000000-0000-4000-8000-000000000001", attempts=["a3000000-0000-4000-8000-000000000001"])
+        r_brk = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(t3_brk), "--claude-home", str(self.claude_home), "-n", "--no-color", "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_brk.returncode, 0, r_brk.stderr)
+        self.assertIn("Report code:", r_brk.stdout)
+        self.assertIn(" | claude_breaker", r_brk.stdout)
+
+        # (4) Deeply nested schedule.json & schedule-last.json never crash with RecursionError;
+        #     English 74x20 tui_auto_clean with long contract diag + warning stays <= 20 lines!
+        (sched_dir / "schedule.json").write_text("[" * 4000 + "]" * 4000, encoding="utf-8")
+        (sched_dir / "schedule-last.json").write_text("[" * 4000 + "]" * 4000, encoding="utf-8")
+        self.assertIsNone(mod._auto_settings_or_none(sched_dir))
+        self.assertIn("none yet", mod._auto_last_line(sched_dir, mod.Translator("en")))
+
+        # Render worst-case English 74x20 tui_auto_clean with long contract diag + Claude dir mismatch warning
+        (sched_dir / "schedule.json").write_text(
+            json.dumps({"mode": "daily", "time": "12:00", "every": 6, "ignore_cooldown": False, "superseded": True, "unknown": False, "index": True, "claude": "forks"}),
+            encoding="utf-8",
+        )
+        (sched_dir / "schedule-last.json").write_text(
+            json.dumps({
+                "started": time.time() - 600, "state": "contract", "sessions": 12, "bytes": 98765432, "rows": 35,
+                "err_at": time.time() - 600,
+                "err_diag": "0.7.1 | darwin 27.3.0 arm64 | py 3.12.7 | sqlite 3.45.3 | ContractError | tables=conversation_summaries_v5_meta | _run_cleanup_locked:7612 > prune_summaries_db:4050 > verify_summaries_contract:3555",
+            }),
+            encoding="utf-8",
+        )
+        fake_job = mod.AutoJob(
+            state="on",
+            command=[sys.executable, str(SCRIPT), "--schedule", "run", "--t3-home", str(self.t3_home.resolve()), "--claude-home", "/tmp/other-claude-dir"],
+            config_dir=sched_dir,
+        )
+        auto_frames: List[List[str]] = []
+        with mock.patch.object(mod, "read_auto_job", return_value=fake_job), \
+                mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: auto_frames.append(list(lines))), \
+                mock.patch.object(mod, "read_key", return_value="esc"):
+            mod.tui_auto_clean(self.t3_home, mod.Style(False), mod.Translator("en"), claude_home=self.claude_home)
+        self.assertEqual(len(auto_frames), 1)
+        self.assertLessEqual(len(auto_frames[0]), 20, f"tui_auto_clean rendered {len(auto_frames[0])} lines")
+        self.assertTrue(any("⚠" in ln for ln in auto_frames[0]))
+
+        # (5) Corrupt statev2.sqlite on --schedule on is caught cleanly (no raw traceback)
+        t3_bad_db = self.tmp / "t3_bad_db"
+        (t3_bad_db / "userdata").mkdir(parents=True)
+        (t3_bad_db / "userdata" / "statev2.sqlite").write_bytes(b"not a sqlite file")
+        fake_bin = self.tmp / "installed" / "t3-session-cleaner"
+        fake_bin.parent.mkdir(parents=True)
+        shutil.copy2(SCRIPT, fake_bin)
+        err_buf = io.StringIO()
+        with mock.patch.object(mod, "__file__", str(fake_bin)), contextlib.redirect_stderr(err_buf):
+            rc_bdb = mod.run_schedule_command("on", t3_bad_db, mod.Style(False), mod.Translator("en"))
+        self.assertEqual(rc_bdb, 1)
+        self.assertIn("Report code:", err_buf.getvalue())
+        self.assertNotIn("Traceback", err_buf.getvalue())
+
+        # (6) Idle job rollback on interrupted/failed enable stops any newly started job, removes new Linux wants link,
+        #     AND preserves the original idle job files byte-for-byte!
+        sched_stub_dir = self.tmp / "idle_rb_stub"
+        sched_stub_dir.mkdir()
+        stub = sched_stub_dir / "stub"
+        stub.write_text(
+            f"#!/bin/sh\ndir={sched_stub_dir}\n"
+            'case "$*" in '
+            'print*) [ -e "$dir/active" ] || exit 113 ;; '
+            '*is-active*) [ -e "$dir/active" ] || { echo inactive; exit 3; } ;; '
+            'bootout*|*" stop "*) rm -f "$dir/active" ;; '
+            'bootstrap*|*" start "*) touch "$dir/active"; [ ! -e "$dir/fail_start" ] || exit 1 ;; '
+            '*" enable "*) mkdir -p "$HOME/.config/systemd/user/timers.target.wants"; '
+            'ln -sf "../t3-session-cleaner-auto.timer" "$HOME/.config/systemd/user/timers.target.wants/t3-session-cleaner-auto.timer" ;; '
+            'esac\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        for family in ("darwin", "linux"):
+            fh = self.tmp / f"idle_home_{family}"
+            fh.mkdir()
+            (sched_stub_dir / "active").unlink() if (sched_stub_dir / "active").exists() else None
+            (sched_stub_dir / "fail_start").unlink() if (sched_stub_dir / "fail_start").exists() else None
+            env_i = {**self.env, "HOME": str(fh), "XDG_CONFIG_HOME": str(fh / ".config"), "T3_CLEAN_SCHEDULER_BIN": str(stub)}
+            with mock.patch.dict(os.environ, env_i), mock.patch.object(mod, "__file__", str(fake_bin)), \
+                    mock.patch.object(mod, "platform_family", return_value=family):
+                mod.enable_auto_clean(mod.AutoSettings(time="09:00"), self.t3_home, mod.Translator("en"))
+                # Transition to idle (files kept, active flag removed, wants link removed on Linux)
+                (sched_stub_dir / "active").unlink()
+                wants_p = fh / ".config" / "systemd" / "user" / "timers.target.wants" / "t3-session-cleaner-auto.timer"
+                if wants_p.exists() or wants_p.is_symlink():
+                    wants_p.unlink()
+                orig_files = {p: p.read_bytes() for p in mod._auto_job_files()}
+                self.assertEqual(mod.read_auto_job().state, "idle")
+                # Fail right after start marks job active (simulates interrupt/failure after start or enable)
+                (sched_stub_dir / "fail_start").write_text("1", encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    mod.enable_auto_clean(mod.AutoSettings(time="15:30"), self.t3_home, mod.Translator("en"))
+                self.assertEqual(mod.read_auto_job().state, "idle")
+                self.assertFalse((sched_stub_dir / "active").exists())
+                for p, content in orig_files.items():
+                    self.assertEqual(p.read_bytes(), content)
+                if family == "linux":
+                    self.assertFalse(os.path.lexists(wants_p))
+
+        # (7) Post-scan TOCTOU: active head change or sibling block re-runs chain guard so child fork is also blocked!
+        t3_pc = self.tmp / "t3_post_chain"
+        db_pc = _make_empty_t3_db(t3_pc)
+        cl_pc = self.tmp / "cl_post_chain"
+        pp_pc = cl_pc / "projects" / "-tmp-pc"
+        pc0, pc1, pc2, pc3 = (f"b0000000-0000-4000-8000-00000000000{i}" for i in range(4))
+        pc_del = "b1000000-0000-4000-8000-000000000001"
+        _add_claude_thread(db_pc, tid="t-pc", title="PC", head_uid=pc3, attempts=[pc0, pc1, pc2, pc3])
+        _add_claude_thread(db_pc, tid="t-pc-del", title="PCDel", head_uid=pc_del, attempts=[pc_del], deleted_at="2026-12-20T00:00:00.000Z")
+        _write_jsonl(pp_pc / f"{pc0}.jsonl", sid=pc0, title="PC", mtime=old)
+        _write_jsonl(pp_pc / f"{pc1}.jsonl", sid=pc1, forked_from=pc0, title="PC", mtime=old)
+        _write_jsonl(pp_pc / f"{pc2}.jsonl", sid=pc2, forked_from=pc1, title="PC", mtime=old)
+        _write_jsonl(pp_pc / f"{pc3}.jsonl", sid=pc3, forked_from=pc2, title="PC", mtime=old)
+        _write_jsonl(pp_pc / f"{pc_del}.jsonl", sid=pc_del, title="PCDel", mtime=old)
+        pc_cf = pp_pc / pc_del / "tool-results" / "t.txt"
+        pc_cf.parent.mkdir(parents=True, exist_ok=True)
+        pc_cf.write_text("x", encoding="utf-8")
+        for x in (pc_cf, pc_cf.parent, pp_pc / pc_del):
+            os.utime(x, (old, old))
+        rep_pc, _ = mod.build_claude_plan(t3_pc, claude_home=cl_pc, claude_scope="all", min_age_hours=24.0)
+        assert rep_pc is not None
+        by_pc = {s.uuid: s for s in rep_pc.sessions}
+        sdir_pc = cl_pc / "sessions"
+        sdir_pc.mkdir(parents=True, exist_ok=True)
+
+        def _revive_pc0_during_ref(*a, **kw):
+            r = orig_find_ref(*a, **kw)
+            (sdir_pc / "pc0.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": pc0}), encoding="utf-8")
+            return r
+
+        with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=_revive_pc0_during_ref):
+            appr_pc, blk_pc, exp_pc = mod.reverify_claude_before_execute(
+                t3_pc, mod.Translator("en"), [by_pc[pc0], by_pc[pc1], by_pc[pc_del]],
+                claude_home=cl_pc, min_age_hours=24.0,
+            )
+        # pc0 became live -> blocked, AND re-running chain guard cascades to block pc1 too!
+        self.assertEqual([s.uuid for s in appr_pc], [pc_del])
+        self.assertEqual({s.uuid for s, _ in blk_pc}, {pc0, pc1})
+        self.assertEqual(set(exp_pc.keys()), {(pp_pc / f"{pc_del}.jsonl").resolve()})
+        (sdir_pc / "pc0.json").unlink()
+
+        # (8) Missing-on-disk active head MUST NOT false-block unchanged batches;
+        #     rolling back active head pc3 -> pc2 during ref scan blocks newly promoted buffer pc1 (rev_claude_buf);
+        #     inserting a brand-new unparsed active head during ref scan blocks the batch (rev_modified)!
+        _add_claude_thread(
+            db_pc, tid="t-missing-hd", title="MissingOnDisk",
+            head_uid="b2000000-0000-4000-8000-000000000099", attempts=["b2000000-0000-4000-8000-000000000099"],
+        )
+        rep_miss, _ = mod.build_claude_plan(t3_pc, claude_home=cl_pc, claude_scope="all", min_age_hours=24.0)
+        assert rep_miss is not None
+        by_miss = {s.uuid: s for s in rep_miss.sessions}
+        appr_ok, blk_ok, _ = mod.reverify_claude_before_execute(
+            t3_pc, mod.Translator("en"), [by_miss[pc0], by_miss[pc1], by_miss[pc_del]],
+            claude_home=cl_pc, min_age_hours=24.0,
+        )
+        self.assertEqual(blk_ok, [])
+        self.assertEqual({s.uuid for s in appr_ok}, {pc0, pc1, pc_del})
+
+        def _rollback_head_to_pc2(*a, **kw):
+            r = orig_find_ref(*a, **kw)
+            c = sqlite3.connect(db_pc)
+            c.execute(
+                "UPDATE orchestration_v2_projection_provider_threads SET provider_thread_id = ?, payload_json = ? WHERE thread_id = 't-pc'",
+                (pc2, json.dumps({"nativeThreadRef": {"nativeId": pc2}})),
+            )
+            c.commit()
+            c.close()
+            return r
+
+        with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=_rollback_head_to_pc2):
+            appr_rb, blk_rb, _ = mod.reverify_claude_before_execute(
+                t3_pc, mod.Translator("en"), [by_miss[pc0], by_miss[pc1], by_miss[pc_del]],
+                claude_home=cl_pc, min_age_hours=24.0,
+            )
+        blk_rb_map = {s.uuid: reason.lower() for s, reason in blk_rb}
+        self.assertIn("rollback buffer", blk_rb_map.get(pc1, ""))
+        self.assertIn(pc_del, {s.uuid for s in appr_rb})
+
+        # Restore head to pc3, then inject brand-new unparsed active head during ref scan -> blocks all with rev_modified
+        c_rst = sqlite3.connect(db_pc)
+        c_rst.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET provider_thread_id = ?, payload_json = ? WHERE thread_id = 't-pc'",
+            (pc3, json.dumps({"nativeThreadRef": {"nativeId": pc3}})),
+        )
+        c_rst.commit()
+        c_rst.close()
+        rep_unp, _ = mod.build_claude_plan(t3_pc, claude_home=cl_pc, claude_scope="all", min_age_hours=24.0)
+        assert rep_unp is not None
+        by_unp = {s.uuid: s for s in rep_unp.sessions}
+
+        def _inject_unparsed_head(*a, **kw):
+            r = orig_find_ref(*a, **kw)
+            _add_claude_thread(
+                db_pc, tid="t-brand-new", title="BrandNew",
+                head_uid="b3000000-0000-4000-8000-000000000088", attempts=["b3000000-0000-4000-8000-000000000088"],
+            )
+            return r
+
+        with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=_inject_unparsed_head):
+            appr_unp, blk_unp, exp_unp = mod.reverify_claude_before_execute(
+                t3_pc, mod.Translator("en"), [by_unp[pc0], by_unp[pc1], by_unp[pc_del]],
+                claude_home=cl_pc, min_age_hours=24.0,
+            )
+        self.assertEqual(appr_unp, [])
+        self.assertEqual(exp_unp, {})
+        self.assertEqual({s.uuid for s, _ in blk_unp}, {pc0, pc1, pc_del})
 
 
 if __name__ == "__main__":

@@ -169,7 +169,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 **Paths**
 
 - Managed data roots: `${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/` (`conversations/`, `brain/`, `annotations/`, `conversation_summaries.db`, `jetbox_summaries_proto.pb`) and the resolved Claude Code directory (`--claude-home` > T3 `settings.json` `homePath` > `CLAUDE_CONFIG_DIR` > `~/.claude`; only T3-created sessions under `projects/`, `session-env/`, `file-history/`)
-- Saved preferences: `~/.config/t3-session-cleaner/config.json` (display language auto-detected from system locale on first run, plus local TUI Claude scope — the Claude scope setting is ignored by CLI `--apply` and Auto clean, and remote `--ssh` neither reads nor writes `config.json`)
+- Saved preferences: `~/.config/t3-session-cleaner/config.json` (display language auto-detected from system locale on first run, plus local TUI Claude scope — the Claude scope setting is ignored by CLI `--apply` and Auto clean, and remote `--ssh` sessions neither read nor write remote `config.json`)
 - Auto clean: `schedule.json` (settings) and `schedule-last.json` (last result — time, status, counts, size — plus the most recent failure's allowlisted diagnostic line: versions, error type, code location, and schema hint, with no paths, titles, or UUIDs; errors also print a `Report code:` line you can copy when reporting an issue) in the same directory; the job lives in `~/Library/LaunchAgents/t3-session-cleaner.auto.plist` (macOS) or `~/.config/systemd/user/t3-session-cleaner-auto.{service,timer}` (Linux)
 - Linux Trash directory: `${XDG_DATA_HOME:-~/.local/share}/Trash/` (private `0700` owner-verified same-filesystem atomic move; cross-filesystem uses `gio trash` only, or point `XDG_DATA_HOME` to a private directory on the data filesystem)
 
@@ -191,6 +191,6 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 python3 -m unittest discover -s tests -v
 ```
 
-All tests run in isolated temporary directories with mock `trash` / `/proc` fixtures and never touch `~/.t3`, `~/.config`, or system Trash.
+All tests run in isolated temporary directories with mock `trash` / `/proc` fixtures and never touch `~/.t3`, `~/.claude`, `~/.config`, or system Trash.
 
 Licensed under the [MIT License](./LICENSE).
