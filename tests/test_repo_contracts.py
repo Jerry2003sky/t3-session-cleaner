@@ -125,11 +125,16 @@ class TestRepoContracts(unittest.TestCase):
         import base64 as _b64
         import hashlib as _hl
         import json as _js
-        import zlib as _zl
+
+        try:
+            import zlib as _zl
+        except Exception:
+            _zl = None
 
         small_src = "print('ok')\n"
         big_src = ("# filler_line_for_size_invariance\n" * 65000) + "print('big_sentinel_value')\n"
         long_arg = "/remote/path/" + ("segment_" * 120) + "arg_sentinel_value"
+        max_py = "/" + ("p" * (self.mod.SSH_REMOTE_PYTHON_MAX_LEN - 1))
 
         launch_real = self.mod._build_remote_ssh_launch(
             "gpu-box", "python3", ["-n", "--lang", "en", "--t3-home", "/tmp/t3"], expect_pty=False
@@ -142,6 +147,14 @@ class TestRepoContracts(unittest.TestCase):
         )
         launch_big = self.mod._build_remote_ssh_launch(
             "gpu-box", "python3", ["-n", "--t3-home", long_arg], expect_pty=False, script_source=big_src
+        )
+        launch_max_py = self.mod._build_remote_ssh_launch(
+            "gpu-box", max_py, ["-n"], expect_pty=False, script_source=small_src
+        )
+        self.assertLess(
+            len(launch_max_py.command.encode("utf-8")) + 1,
+            self.mod.SSH_BOOTSTRAP_CMD_MAX_BYTES,
+            "1024-char --remote-python bootstrap must stay under hard limit",
         )
 
         for launch in (launch_real, launch_pty, launch_small, launch_big):
@@ -163,7 +176,7 @@ class TestRepoContracts(unittest.TestCase):
             self.assertTrue(outer.isascii(), "outer SSH bootstrap must be pure ASCII")
             for forbidden in ("'", "$", "!", "\\", "`", "\n", "\r"):
                 self.assertNotIn(forbidden, outer, f"outer SSH bootstrap must not contain {forbidden!r}")
-            tree = ast.parse(outer)
+            tree = ast.parse(outer, feature_version=(3, 7))
             for node in ast.walk(tree):
                 self.assertNotIsInstance(node, ast.JoinedStr, "outer SSH bootstrap must not use f-strings (Python <3.6)")
                 if hasattr(ast, "NamedExpr"):
@@ -174,11 +187,18 @@ class TestRepoContracts(unittest.TestCase):
                 digest = self.mod._ssh_token_digest(launch.nonce, tag)
                 self.assertNotIn(digest, cmd)
 
-            # Decode stage1 and verify it parses cleanly as valid Python 3.8+ syntax.
+            # Decode stage1, verify valid Python 3.8 syntax, and check embedded lengths/digests match actual wires.
             m = re.search(r'b64decode\("([A-Za-z0-9+/=]+)"\)', outer)
             self.assertIsNotNone(m, "outer command must embed base64 stage1 loader")
             stage1_src = _b64.b64decode(m.group(1)).decode("ascii")
-            ast.parse(stage1_src)
+            ast.parse(stage1_src, feature_version=(3, 8))
+            exp_n_sha = _hl.sha256(launch.n_wire).hexdigest()
+            self.assertIn(f"_t3_s1_nl=int('{len(launch.n_wire):010d}')", stage1_src)
+            self.assertIn(f"_t3_s1_ns='{exp_n_sha}'", stage1_src)
+            if launch.z_wire is not None:
+                exp_z_sha = _hl.sha256(launch.z_wire).hexdigest()
+                self.assertIn(f"_t3_s1_zl=int('{len(launch.z_wire):010d}')", stage1_src)
+                self.assertIn(f"_t3_s1_zs='{exp_z_sha}'", stage1_src)
 
         # Size-invariance: fixed-width metadata keeps command length identical regardless of script/argv size.
         self.assertEqual(len(launch_small.command), len(launch_big.command))
@@ -192,10 +212,9 @@ class TestRepoContracts(unittest.TestCase):
         self.assertEqual(sep_n, b"\n")
         self.assertEqual(_js.loads(hdr_n.decode("ascii"))["argv"], ["-n", "--t3-home", long_arg])
         self.assertEqual(src_n.decode("utf-8"), big_src)
-        if launch_big.z_wire is not None:
+        if launch_big.z_wire is not None and _zl is not None:
             raw_z = _zl.decompress(_b64.b64decode(launch_big.z_wire, validate=True))
             self.assertEqual(raw_z, raw_n)
-            self.assertEqual(len(_hl.sha256(launch_big.z_wire).hexdigest()), 64)
 
     def test_messages_i18n_keys_and_placeholders_match(self) -> None:
         messages = self.mod.MESSAGES

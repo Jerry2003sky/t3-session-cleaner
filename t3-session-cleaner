@@ -6015,6 +6015,7 @@ class RawTerminalSession:
         _ACTIVE_TUI_TR = self.tr
         self.old_settings = termios.tcgetattr(self.fd)
         tty.setcbreak(self.fd)
+        _flush_tty_input()
         if hasattr(signal, "SIGWINCH"):
             r_fd, w_fd = os.pipe()
             os.set_blocking(r_fd, False)
@@ -8789,6 +8790,8 @@ class _SSHTransportResult:
     term_signal: int = 0
     local_timeout: bool = False
     handshake_failed: bool = False
+    transport_failed: bool = False
+    stdout_write_err: str = ""
     diag_tail: bytes = b""
 
 
@@ -8814,10 +8817,10 @@ def _build_stage1_source(
     p_lit = 1 if expect_pty else 0
     zl_s = f"{z_len:010d}"
     nl_s = f"{n_len:010d}"
-    to_s = f"{max(1, min(9999, int(idle_timeout))):04d}"
+    to_s = f"{idle_timeout:04d}"
     zs = z_sha if z_len > 0 else ("0" * 64)
     return "\n".join((
-        "import base64 as _t3_s1_b64,errno as _t3_s1_er,hashlib as _t3_s1_hl,json as _t3_s1_js,os as _t3_s1_os,signal as _t3_s1_sg",
+        "import base64 as _t3_s1_b64,hashlib as _t3_s1_hl,json as _t3_s1_js,os as _t3_s1_os,signal as _t3_s1_sg",
         f"_t3_s1_n={nonce!r};_t3_s1_p={p_lit};_t3_s1_to=int({to_s!r})",
         f"_t3_s1_zl=int({zl_s!r});_t3_s1_zs={zs!r};_t3_s1_nl=int({nl_s!r});_t3_s1_ns={n_sha!r}",
         f"if _t3_s1_p and not(_t3_s1_os.isatty(0) and _t3_s1_os.isatty(1)):sys.exit({SSH_EXIT_NO_PTY})",
@@ -8853,13 +8856,15 @@ def _build_stage1_source(
         " _t3_s1_wr(_t3_s1_tok('loaded'))",
         " _t3_s1_go=_t3_s1_rd(17)",
         f" if _t3_s1_go!=b'G'+_t3_s1_n[:16].encode('ascii'):sys.exit({SSH_EXIT_HANDSHAKE})",
+        " if _t3_s1_ot is not None and _t3_s1_tm is not None:",
+        "  _t3_s1_tm.tcsetattr(0,_t3_s1_tm.TCSAFLUSH,_t3_s1_ot)",
         " _t3_s1_ok=True",
         "except SystemExit:\n raise",
         f"except Exception:\n sys.exit({SSH_EXIT_HANDSHAKE})",
         "finally:",
         " if hasattr(_t3_s1_sg,'alarm'):_t3_s1_sg.alarm(0)",
         " if _t3_s1_oa is not None:\n  try:\n   _t3_s1_sg.signal(_t3_s1_sg.SIGALRM,_t3_s1_oa)\n  except Exception:\n   pass",
-        " if _t3_s1_ot is not None and _t3_s1_tm is not None:",
+        " if (not _t3_s1_ok) and _t3_s1_ot is not None and _t3_s1_tm is not None:",
         "  try:\n   _t3_s1_tm.tcsetattr(0,_t3_s1_tm.TCSAFLUSH,_t3_s1_ot)\n  except (_t3_s1_tm.error,OSError):\n   pass",
         "if hasattr(_t3_s1_sg,'SIGHUP'):_t3_s1_sg.signal(_t3_s1_sg.SIGHUP,_t3_s1_sg.SIG_IGN)",
         "sys.argv=['t3-session-cleaner']+_t3_s1_hd['argv']",
@@ -8867,7 +8872,7 @@ def _build_stage1_source(
         "globals()['_T3_REMOTE_SSH_TARGET']=_t3_s1_hd['remote_label']",
         "_t3_s1_rtok=_t3_s1_tok('run')",
         "try:",
-        " _t3_s1_wr(_t3_s1_rtok)",
+        " try:\n  _t3_s1_wr(_t3_s1_rtok)\n except OSError:\n  sys.exit(" + str(SSH_EXIT_HANDSHAKE) + ")",
         " for _t3_s1_k in [k for k in list(globals()) if k.startswith('_t3_s1_') and k!='_t3_s1_code']:\n  globals().pop(_t3_s1_k,None)",
         " globals().pop('_t3_s1_k',None)",
         " exec(globals().pop('_t3_s1_code'),globals())",
@@ -8911,7 +8916,8 @@ def _build_remote_ssh_launch(
         z_sha = ""
 
     run_nonce = nonce if nonce is not None else secrets.token_hex(16)
-    to_val = SSH_STAGE1_IDLE_TIMEOUT if idle_timeout is None else max(1, int(idle_timeout))
+    raw_to = SSH_STAGE1_IDLE_TIMEOUT if idle_timeout is None else int(idle_timeout)
+    to_val = max(1, min(9999, raw_to))
     stage1_src = _build_stage1_source(
         run_nonce,
         expect_pty=bool(expect_pty),
@@ -9004,13 +9010,14 @@ class _TokenScanner:
 
 
 class _LineSanitizer:
-    """Chunk-safe UTF-8 line sanitizer that strips ANSI/control chars while preserving newlines."""
+    """Chunk-safe UTF-8 line sanitizer with bounded pending line and total byte budget."""
 
-    def __init__(self, max_bytes: int = 16384) -> None:
+    def __init__(self, max_bytes: int = 16384, max_line_chars: int = 4096) -> None:
         self._dec = codecs.getincrementaldecoder("utf-8")("replace")
         self._pending = ""
         self._emitted = 0
         self._max_bytes = max_bytes
+        self._max_line_chars = max_line_chars
 
     def _clean_line(self, line: str) -> str:
         s = ANSI_ESC_RE.sub("", line)
@@ -9020,12 +9027,16 @@ class _LineSanitizer:
 
     def feed(self, data: bytes, *, final: bool = False) -> bytes:
         if self._emitted >= self._max_bytes:
+            self._pending = ""
             return b""
         text = self._pending + self._dec.decode(data, final=final)
         out_parts: List[str] = []
         while "\n" in text:
             line, text = text.split("\n", 1)
-            out_parts.append(self._clean_line(line) + "\n")
+            out_parts.append(self._clean_line(line[: self._max_line_chars]) + "\n")
+        if len(text) > self._max_line_chars:
+            out_parts.append(self._clean_line(text[: self._max_line_chars]) + "\n")
+            text = ""
         if final and text:
             out_parts.append(self._clean_line(text))
             text = ""
@@ -9189,28 +9200,31 @@ def _run_ssh_transport(
         pre_sanitizer = _LineSanitizer()
         to_remote = bytearray()
         to_local = bytearray()
+        to_stderr = bytearray()
         diag_tail = bytearray()
         go_buf = launch.go_frame
         go_off = 0
         go_sent = False
         saw_run = False
         local_raw = False
-        local_isig = False
         pending_ctrl_c = False
         local_timeout = False
         handshake_failed = False
+        transport_failed = False
+        stdout_write_err = ""
 
         master_read_open = use_pty and master_fd is not None
         remote_in_open = remote_in_fd is not None
         ssh_out_open = True
         stdin_open = use_pty
         stdout_closed = False
+        stderr_closed = False
 
-        proxy_saw_raw = False
         proxy_paused = False
         proxy_probe_errs = 0
 
         wire_len = 0
+        base_timeout = float(launch.idle_timeout) + 5.0
         phase_deadline: Optional[float] = None
         last_progress = time.monotonic()
 
@@ -9221,13 +9235,29 @@ def _run_ssh_transport(
             if len(diag_tail) > 4096:
                 del diag_tail[: len(diag_tail) - 4096]
 
-        def _write_stderr_best_effort(data: bytes) -> None:
-            if not data:
+        def _queue_stderr(data: bytes) -> None:
+            if not data or stderr_closed:
+                return
+            room = 16384 - len(to_stderr)
+            if room > 0:
+                to_stderr.extend(data[:room])
+
+        def _flush_stderr_step() -> None:
+            nonlocal stderr_closed
+            if not to_stderr or stderr_closed:
                 return
             try:
-                os.write(stderr_fd, data)
-            except OSError:
-                pass
+                w = os.write(stderr_fd, bytes(to_stderr[:pipe_chunk]))
+            except BlockingIOError:
+                return
+            except OSError as exc:
+                if getattr(exc, "errno", None) in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    return
+                stderr_closed = True
+                to_stderr.clear()
+                return
+            if w > 0:
+                del to_stderr[:w]
 
         def _close_remote_stdin() -> None:
             nonlocal remote_in_open, remote_in_fd
@@ -9242,48 +9272,59 @@ def _run_ssh_transport(
                 remote_in_fd = None
 
         def _restore_local_cooked() -> None:
-            nonlocal local_raw, local_isig
+            nonlocal local_raw
             if use_pty and orig_local_t is not None and local_raw:
                 try:
                     termios.tcsetattr(stdin_fd, termios.TCSANOW, orig_local_t)
                 except (termios.error, OSError):
                     pass
                 local_raw = False
-                local_isig = False
 
         def _sync_proxy_mode() -> bool:
-            """Mirror local OpenSSH client's proxy slave ICANON state; returns False on persistent probe error."""
-            nonlocal proxy_saw_raw, proxy_paused, proxy_probe_errs, local_raw, local_isig
+            """Mirror local OpenSSH client's proxy slave ICANON state; pauses whenever cooked or unreadable."""
+            nonlocal proxy_paused, proxy_probe_errs, local_raw
             if not use_pty or master_fd is None or proc is None or proc.poll() is not None:
                 return True
             icanon = _probe_proxy_icanon(master_fd)
             if icanon is None:
+                proxy_paused = True
                 proxy_probe_errs += 1
-                if proxy_probe_errs >= 5 and local_raw:
+                if proxy_probe_errs >= 5:
                     _restore_local_cooked()
                     return False
                 return True
             proxy_probe_errs = 0
             if not icanon:
-                proxy_saw_raw = True
                 if proxy_paused:
                     proxy_paused = False
                     if state in ("SEND_GO", "WAIT_RUN", "RUN") and not local_raw:
                         try:
                             _set_local_raw_mode(stdin_fd, keep_isig=(state != "RUN"), flush=False)
                             local_raw = True
-                            local_isig = state != "RUN"
                         except (termios.error, OSError):
                             return False
-            elif proxy_saw_raw:
+            else:
                 if not proxy_paused:
                     proxy_paused = True
                     _restore_local_cooked()
             return True
 
+        def _route_scanner_tail(tail: bytes) -> None:
+            if state == "PRE":
+                if use_pty:
+                    if tail and not stdout_closed:
+                        to_local.extend(tail)
+                else:
+                    _queue_stderr(pre_sanitizer.feed(tail, final=True))
+            elif state == "RUN":
+                if tail and not stdout_closed:
+                    to_local.extend(tail)
+            elif tail:
+                _append_diag(tail)
+
         def _handle_ssh_stdout_bytes(chunk: bytes) -> None:
             nonlocal state, wire_len, phase_deadline, last_progress, saw_run
-            nonlocal local_raw, local_isig, pending_ctrl_c, handshake_failed
+            nonlocal local_raw, pending_ctrl_c, handshake_failed
             data = chunk
             while data:
                 if state == "RUN":
@@ -9297,7 +9338,7 @@ def _run_ssh_transport(
                             if not stdout_closed:
                                 to_local.extend(emit)
                         else:
-                            _write_stderr_best_effort(pre_sanitizer.feed(emit))
+                            _queue_stderr(pre_sanitizer.feed(emit))
                     else:
                         _append_diag(emit)
                 if matched is None:
@@ -9313,43 +9354,50 @@ def _run_ssh_transport(
                     else:
                         wire = launch.n_wire
                     if not use_pty:
-                        _write_stderr_best_effort(pre_sanitizer.feed(b"", final=True))
+                        _queue_stderr(pre_sanitizer.feed(b"", final=True))
                     wire_len = len(wire)
                     to_remote.extend(wire)
                     state = "SEND"
                     scanner.set_targets([launch.loaded_token])
                     last_progress = now
-                    phase_deadline = now + max(float(launch.idle_timeout) + 5.0, 65.0 + wire_len / 1024.0)
-                elif state in ("SEND", "WAIT_LOADED"):
-                    if matched == launch.loaded_token:
-                        state = "ARM"
-                        scanner.set_targets([launch.run_token])
-                        last_progress = now
-                        phase_deadline = now + max(float(launch.idle_timeout) + 5.0, 65.0)
-                elif state in ("ARM", "SEND_GO", "WAIT_RUN"):
-                    if matched == launch.run_token:
-                        saw_run = True
-                        state = "RUN"
-                        phase_deadline = None
-                        if use_pty:
-                            try:
-                                termios.tcflush(stdin_fd, termios.TCIFLUSH)
+                    phase_deadline = now + base_timeout
+                elif state == "WAIT_LOADED" or (state == "SEND" and not to_remote):
+                    if matched != launch.loaded_token:
+                        handshake_failed = True
+                        return
+                    state = "ARM"
+                    scanner.set_targets([launch.run_token])
+                    last_progress = now
+                    phase_deadline = now + base_timeout
+                elif state == "WAIT_RUN" and go_sent:
+                    if matched != launch.run_token:
+                        handshake_failed = True
+                        return
+                    saw_run = True
+                    state = "RUN"
+                    phase_deadline = None
+                    if use_pty:
+                        try:
+                            termios.tcflush(stdin_fd, termios.TCIFLUSH)
+                            if not proxy_paused:
                                 _set_local_raw_mode(stdin_fd, keep_isig=False, flush=False)
                                 local_raw = True
-                                local_isig = False
-                            except (termios.error, OSError):
-                                _restore_local_cooked()
-                                handshake_failed = True
-                                return
-                            if pending_ctrl_c:
-                                pending_ctrl_c = False
-                                to_remote.extend(b"\x03")
-                        if data and not stdout_closed:
-                            to_local.extend(data)
-                        return
+                        except (termios.error, OSError):
+                            _restore_local_cooked()
+                            handshake_failed = True
+                            return
+                        if pending_ctrl_c:
+                            pending_ctrl_c = False
+                            to_remote.extend(b"\x03")
+                    if data and not stdout_closed:
+                        to_local.extend(data)
+                    return
+                else:
+                    handshake_failed = True
+                    return
 
         def _flush_to_local_step() -> None:
-            nonlocal stdout_closed
+            nonlocal stdout_closed, stdout_write_err
             if not to_local or stdout_closed:
                 return
             chunk = bytes(to_local[:pipe_chunk])
@@ -9359,10 +9407,10 @@ def _run_ssh_transport(
                 return
             except (BrokenPipeError, OSError) as exc:
                 err_no = getattr(exc, "errno", None)
-                if err_no in (errno.EAGAIN, errno.EWOULDBLOCK):
+                if err_no in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                     return
-                if err_no == errno.EINTR:
-                    return
+                if err_no not in (errno.EPIPE, errno.EBADF) and not stdout_write_err:
+                    stdout_write_err = sanitize_display_text(str(exc)) or f"stdout write failed (errno {err_no})"
                 stdout_closed = True
                 to_local.clear()
                 return
@@ -9400,11 +9448,10 @@ def _run_ssh_transport(
                     try:
                         _set_local_raw_mode(stdin_fd, keep_isig=(state != "RUN"), flush=False)
                         local_raw = True
-                        local_isig = state != "RUN"
                     except (termios.error, OSError):
                         pass
 
-            if term_signal or handshake_failed:
+            if term_signal or handshake_failed or transport_failed:
                 break
 
             if interrupted:
@@ -9430,20 +9477,18 @@ def _run_ssh_transport(
                     break
             elif state == "RUN":
                 if not _sync_proxy_mode():
+                    transport_failed = True
                     break
 
             if state == "ARM":
                 if interrupted or term_signal:
                     _close_remote_stdin()
                     break
-                if use_pty and proxy_paused:
-                    pass
-                else:
+                if not (use_pty and proxy_paused):
                     if use_pty:
                         try:
                             _set_local_raw_mode(stdin_fd, keep_isig=True, flush=True)
                             local_raw = True
-                            local_isig = True
                         except (termios.error, OSError):
                             handshake_failed = True
                             break
@@ -9452,7 +9497,7 @@ def _run_ssh_transport(
                         break
                     state = "SEND_GO"
                     go_off = 0
-                    phase_deadline = time.monotonic() + max(float(launch.idle_timeout) + 5.0, 65.0)
+                    phase_deadline = time.monotonic() + base_timeout
 
             if proc.poll() is not None:
                 break
@@ -9480,16 +9525,24 @@ def _run_ssh_transport(
                     wlist.append(remote_in_fd)
             if to_local and not stdout_closed:
                 wlist.append(stdout_fd)
+            if to_stderr and not stderr_closed:
+                wlist.append(stderr_fd)
 
             try:
                 readable, writable, _ = select.select(rlist, wlist, [], 0.1)
             except InterruptedError:
                 continue
             except OSError as exc:
-                if exc.errno == errno.EBADF and stdout_fd in wlist:
-                    stdout_closed = True
-                    to_local.clear()
-                    continue
+                if exc.errno == errno.EBADF:
+                    if stdout_fd in wlist:
+                        stdout_closed = True
+                        to_local.clear()
+                        continue
+                    if stderr_fd in wlist:
+                        stderr_closed = True
+                        to_stderr.clear()
+                        continue
+                transport_failed = True
                 break
 
             if master_fd is not None and master_fd in readable:
@@ -9517,38 +9570,40 @@ def _run_ssh_transport(
                 if chunk is not None:
                     if not chunk:
                         ssh_out_open = False
-                        tail = scanner.flush()
-                        if tail:
-                            if state == "PRE":
-                                if use_pty:
-                                    if not stdout_closed:
-                                        to_local.extend(tail)
-                                else:
-                                    _write_stderr_best_effort(pre_sanitizer.feed(tail, final=True))
-                            elif state == "RUN":
-                                if not stdout_closed:
-                                    to_local.extend(tail)
-                            else:
-                                _append_diag(tail)
+                        _route_scanner_tail(scanner.flush())
                     else:
                         _handle_ssh_stdout_bytes(chunk)
 
             if stdin_fd in readable and state == "RUN" and not proxy_paused:
                 if not _sync_proxy_mode():
+                    transport_failed = True
                     break
                 if not proxy_paused:
+                    kdata: Optional[bytes] = None
                     try:
                         kdata = os.read(stdin_fd, 4096)
+                    except BlockingIOError:
+                        kdata = None
                     except OSError as exc:
-                        if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            kdata = None
+                        else:
                             stdin_open = False
-                        kdata = b""
-                    if not kdata:
+                    if kdata == b"":
                         stdin_open = False
-                    else:
+                    elif kdata:
                         to_remote.extend(kdata)
 
             if remote_in_fd is not None and remote_in_fd in writable and not proxy_paused:
+                if use_pty:
+                    if not _sync_proxy_mode():
+                        if state == "RUN":
+                            transport_failed = True
+                        else:
+                            handshake_failed = True
+                        break
+                    if proxy_paused:
+                        continue
                 if state == "SEND_GO" and go_off < len(go_buf):
                     old_mask = None
                     if is_main_thread and crit_sigs and hasattr(signal, "pthread_sigmask"):
@@ -9566,28 +9621,26 @@ def _run_ssh_transport(
                                 w = 0
                             else:
                                 remote_in_open = False
+                                handshake_failed = True
                                 w = 0
                         if w > 0:
                             go_off += w
                             last_progress = time.monotonic()
+                            phase_deadline = last_progress + base_timeout
                             if go_off >= len(go_buf):
                                 go_sent = True
                                 state = "WAIT_RUN"
-                                phase_deadline = last_progress + max(float(launch.idle_timeout) + 5.0, 65.0)
+                                phase_deadline = last_progress + base_timeout
                                 if not use_pty:
                                     _close_remote_stdin()
                     finally:
                         if old_mask is not None:
                             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                    if handshake_failed:
+                        break
                 elif to_remote:
-                    if use_pty and state == "SEND":
-                        if not _sync_proxy_mode():
-                            handshake_failed = True
-                            break
-                        if proxy_paused:
-                            continue
                     try:
-                        w = os.write(remote_in_fd, memoryview(to_remote)[:16384])
+                        w = os.write(remote_in_fd, bytes(to_remote[:16384]))
                     except BlockingIOError:
                         w = 0
                     except OSError as exc:
@@ -9595,19 +9648,35 @@ def _run_ssh_transport(
                             w = 0
                         else:
                             remote_in_open = False
+                            if not go_sent:
+                                handshake_failed = True
                             w = 0
                     if w > 0:
                         del to_remote[:w]
                         last_progress = time.monotonic()
-                        if state == "SEND" and not to_remote:
-                            state = "WAIT_LOADED"
-                            phase_deadline = last_progress + max(float(launch.idle_timeout) + 5.0, 65.0 + wire_len / 1024.0)
+                        if state == "SEND":
+                            if not to_remote:
+                                state = "WAIT_LOADED"
+                                phase_deadline = last_progress + base_timeout + (wire_len / 1024.0)
+                            else:
+                                phase_deadline = last_progress + base_timeout
+                    if handshake_failed:
+                        break
 
             if stdout_fd in writable:
                 _flush_to_local_step()
+            if stderr_fd in writable:
+                _flush_stderr_step()
 
-        # Terminate ssh child if we exited due to local interrupt, signal, timeout, or handshake error.
-        if proc.poll() is None and (term_signal or local_timeout or handshake_failed or (interrupted and not go_sent) or (interrupted and not use_pty)):
+        # Terminate ssh child if we exited due to local interrupt, signal, timeout, or transport/handshake error.
+        if proc.poll() is None and (
+            term_signal
+            or local_timeout
+            or handshake_failed
+            or transport_failed
+            or (interrupted and not go_sent)
+            or (interrupted and not use_pty)
+        ):
             _terminate_ssh_bounded(proc)
 
         # Bounded final drain of ssh_stdout through the active scanner so fast GO -> RUN -> exit 80 is never missed.
@@ -9628,25 +9697,30 @@ def _run_ssh_transport(
                 except BlockingIOError:
                     break
                 except OSError:
+                    _route_scanner_tail(scanner.flush())
                     break
                 if not chunk:
-                    tail = scanner.flush()
-                    if tail:
-                        if state == "PRE":
-                            if use_pty and not stdout_closed:
-                                to_local.extend(tail)
-                            elif not use_pty:
-                                _write_stderr_best_effort(pre_sanitizer.feed(tail, final=True))
-                        elif state == "RUN" and not stdout_closed:
-                            to_local.extend(tail)
-                        else:
-                            _append_diag(tail)
+                    _route_scanner_tail(scanner.flush())
                     break
                 drained += len(chunk)
                 _handle_ssh_stdout_bytes(chunk)
+            else:
+                _route_scanner_tail(scanner.flush())
 
-        # Flush remaining buffered application output without a short timeout so slow pagers (| less) are not truncated.
-        while to_local and not stdout_closed and not term_signal:
+        # Best-effort bounded flush of queued PRE stderr diagnostics (never blocks exit).
+        if to_stderr and not stderr_closed:
+            se_deadline = time.monotonic() + 0.1
+            while to_stderr and not stderr_closed and time.monotonic() < se_deadline:
+                try:
+                    _, w_se, _ = select.select([], [stderr_fd], [], max(0.0, se_deadline - time.monotonic()))
+                except (InterruptedError, OSError):
+                    break
+                if stderr_fd not in w_se:
+                    break
+                _flush_stderr_step()
+
+        # Flush remaining buffered application output without a short timeout (unless interrupted/terminated).
+        while to_local and not stdout_closed and not term_signal and not interrupted:
             r_fl = [wakeup_r] if wakeup_r is not None else []
             try:
                 _, w_fl, _ = select.select(r_fl, [stdout_fd], [], 0.1)
@@ -9666,16 +9740,18 @@ def _run_ssh_transport(
 
         rc = proc.poll()
         if rc is None:
-            rc = proc.wait()
+            rc = _terminate_ssh_bounded(proc)
 
         return _SSHTransportResult(
             rc=rc,
             go_sent=go_sent,
             saw_run=saw_run,
-            local_interrupted=interrupted,
+            local_interrupted=(interrupted or pending_ctrl_c),
             term_signal=term_signal,
             local_timeout=local_timeout,
             handshake_failed=handshake_failed,
+            transport_failed=transport_failed,
+            stdout_write_err=stdout_write_err,
             diag_tail=bytes(diag_tail),
         )
     finally:
@@ -9756,7 +9832,7 @@ def run_remote_ssh(
 
     try:
         res = _run_ssh_transport(cmd, launch, use_pty=use_pty)
-    except OSError as exc:
+    except (OSError, termios.error) as exc:
         print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_exec', err=sanitize_display_text(str(exc)))}", file=sys.stderr)
         return 1
 
@@ -9765,19 +9841,33 @@ def run_remote_ssh(
             return
         clean = sanitize_message_text(res.diag_tail.decode("utf-8", errors="replace"))
         if clean:
-            print(f"  {clean[:512]}", file=sys.stderr)
+            print(f"  {clean[-512:]}", file=sys.stderr)
 
+    mapped_run = {
+        SSH_EXIT_OK: 0,
+        SSH_EXIT_ERR: 1,
+        SSH_EXIT_FAIL_CLOSED: 2,
+        SSH_EXIT_INTERRUPTED: 130,
+    }
     if res.term_signal:
         key = "ssh_err_interrupted_unknown" if res.go_sent else "ssh_err_interrupted_not_run"
         print(f"{st.bold_red('ERROR: ')}{tr(key)}", file=sys.stderr)
         return 128 + res.term_signal
+
+    # If remote already returned a verified completion code before a local interrupt during final flush, keep it.
+    if res.go_sent and res.saw_run and res.rc in mapped_run and not res.transport_failed:
+        out_rc = mapped_run[res.rc]
+        if res.stdout_write_err:
+            print(f"{st.bold_red('ERROR: ')}{res.stdout_write_err}", file=sys.stderr)
+            return out_rc if out_rc != 0 else 1
+        return out_rc
 
     if res.local_interrupted:
         key = "ssh_err_interrupted_unknown" if res.go_sent else "ssh_err_interrupted_not_run"
         print(f"{st.bold_red('ERROR: ')}{tr(key)}", file=sys.stderr)
         return 130
 
-    if res.local_timeout or res.handshake_failed:
+    if res.local_timeout or res.handshake_failed or res.transport_failed:
         _emit_diag_tail()
         if res.go_sent:
             print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_unknown_status', code=str(res.rc))}", file=sys.stderr)
@@ -9786,22 +9876,8 @@ def run_remote_ssh(
         return 2
 
     rc = res.rc
-    if res.go_sent and res.saw_run:
-        mapped = {
-            SSH_EXIT_OK: 0,
-            SSH_EXIT_ERR: 1,
-            SSH_EXIT_FAIL_CLOSED: 2,
-            SSH_EXIT_INTERRUPTED: 130,
-        }
-        if rc in mapped:
-            return mapped[rc]
-        if rc == 255:
-            print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_transport')}", file=sys.stderr)
-            return 255
-        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_unknown_status', code=str(rc))}", file=sys.stderr)
-        return 1
-
     if res.go_sent:
+        _emit_diag_tail()
         if rc == 255:
             print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_transport')}", file=sys.stderr)
             return 255

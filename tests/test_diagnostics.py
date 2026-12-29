@@ -446,6 +446,7 @@ class TestDiagnostics(unittest.TestCase):
         launch = mod._build_remote_ssh_launch(
             "box", "python3", ["-n", "--no-color", "--lang", "en", "--t3-home", str(t)],
             expect_pty=False, script_source=self.script.read_text(encoding="utf-8"),
+            idle_timeout=15,
         )
         outer = launch.command[len("python3 -B -c ") + 1 : -1]
         with subprocess.Popen(
@@ -453,21 +454,27 @@ class TestDiagnostics(unittest.TestCase):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env,
         ) as proc:
             assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-            ready = proc.stdout.read(len(launch.ready_z_token))
-            self.assertIn(ready, (launch.ready_z_token, launch.ready_n_token))
-            wire = launch.z_wire if ready == launch.ready_z_token else launch.n_wire
-            assert wire is not None
-            proc.stdin.write(wire)
-            proc.stdin.flush()
-            loaded = proc.stdout.read(len(launch.loaded_token))
-            self.assertEqual(loaded, launch.loaded_token)
-            proc.stdin.write(launch.go_frame)
-            proc.stdin.close()
-            run_tok = proc.stdout.read(len(launch.run_token))
-            self.assertEqual(run_tok, launch.run_token)
-            _ = proc.stdout.read()
-            rem_err = proc.stderr.read().decode("utf-8", errors="replace")
-            rem_rc = proc.wait()
+            try:
+                ready = proc.stdout.read(len(launch.ready_z_token))
+                self.assertIn(ready, (launch.ready_z_token, launch.ready_n_token))
+                wire = launch.z_wire if ready == launch.ready_z_token else launch.n_wire
+                assert wire is not None
+                proc.stdin.write(wire)
+                proc.stdin.flush()
+                loaded = proc.stdout.read(len(launch.loaded_token))
+                self.assertEqual(loaded, launch.loaded_token)
+                proc.stdin.write(launch.go_frame)
+                proc.stdin.close()
+                proc.stdin = None
+                run_tok = proc.stdout.read(len(launch.run_token))
+                self.assertEqual(run_tok, launch.run_token)
+                _, rem_err_b = proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+            rem_err = rem_err_b.decode("utf-8", errors="replace")
+            rem_rc = proc.returncode
         self.assertEqual(rem_rc, mod.SSH_EXIT_ERR, rem_err)
 
         pat = re.compile(r"Report code:\s*(.+)")

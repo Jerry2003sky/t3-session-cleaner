@@ -108,9 +108,9 @@ t3-session-cleaner --ssh gpu-box --claude-home '~/custom-claude' -n
 t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ```
 
-- **单连接、远端零残留** — 通过单次 `ssh` 调用在远端内存中运行（尊重 `~/.ssh/config` 与 `known_hosts`），不在远端落盘临时文件或写入配置。
+- **单连接、远端零残留** — 通过单次 `ssh` 会话将脚本与透传参数流式送入远端内存运行（尊重 `~/.ssh/config` 与 `known_hosts`），不在远端落盘临时文件或写入配置。
 - **实时确认远端身份** — 写入前始终展示远端 `user@hostname` 与解析后的数据根目录；若服务端使用自定义 `T3CODE_HOME`，请显式传入 `--t3-home`。
-- **保守的异常语义** — 须登录到与 T3/agy 相同的系统账号与 PID namespace；一旦断网或未收到专用完成码，一律非零退出，避免盲目重试（请先用 `-n` 核对）。
+- **保守的异常语义** — 须登录到与 T3/agy 相同的系统账号与 PID namespace；远端执行开始前的故障会明确告知「未执行任何清理」，开始执行后一旦断网或未收到专用完成码，一律非零退出，避免盲目重试（请先用 `-n` 核对）。
 
 ## 安全机制与还原
 
@@ -157,9 +157,9 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 <details>
 <summary><strong>技术参考：远程 SSH 传输细节</strong></summary>
 
-- **SSH 路径与服务端限制** — 优先调用当前进程 `PATH` 中首个可执行 `ssh`（找不到时回退 `/usr/bin/ssh`，不适用交互式 shell 的 alias/函数），绝不关闭主机指纹校验。不支持 Dropbear 等严格限制 exec 命令长度的服务端（本地安全上限 120 KiB），也不支持 `ForceCommand` / `RemoteCommand` 冲突目标。
-- **双 TTY 镜像与非 PTY 中断** — 仅当本机 `stdin` 和 `stdout` 同为 TTY 时申请远端 PTY（`-t`），否则传 `-T`（且仅在 `stdin` 非 TTY 时加 `-o BatchMode=yes`，因此终端重定向 `stdout` 仍可完成 SSH 认证与指纹确认；同时「终端 `stdin` + 重定向 `stdout`」拒绝交互确认，「管道 `stdin` + 终端 `stdout`」关闭颜色）。非 PTY 模式下本机中断后，已开始的远端清理仍可能继续跑完；`ForceCommand` 返回 `0` 但缺少专用完成码时按「远端结果未知」非零退出。
-- **进程可见性口径** — 经 base64 编码的引导命令（含本开源脚本与透传参数/路径）在远端 `ps` 与命令审计日志中可见，「远端零残留」严格指远端磁盘零投递临时文件与零配置写入。
+- **SSH 路径与服务端限制** — 优先调用当前进程 `PATH` 中首个可执行 `ssh`（找不到时回退 `/usr/bin/ssh`，不适用交互式 shell 的 alias/函数），绝不关闭主机指纹校验。远端命令行仅传递固定大小的短引导器，脚本正文与透传参数改走加密通道流式送达，不再受旧版 120 KiB 命令长度限制。不支持 `ForceCommand` / `RemoteCommand` 冲突目标，也不支持远端 `.bashrc` 调用 `read` 等会话内前置交互。
+- **双 TTY 镜像与非 PTY 中断** — 仅当本机 `stdin` 和 `stdout` 同为 TTY 时申请远端 PTY（`-t -e none`，通过本地代理转发终端数据与 `SIGWINCH`、禁用 OpenSSH `~` 转义序列，同时保留原生 `/dev/tty` 认证与主机指纹确认）；否则传 `-T`（且仅在 `stdin` 非 TTY 时加 `-o BatchMode=yes`，因此终端重定向 `stdout` 仍可完成 SSH 认证与指纹确认；同时「终端 `stdin` + 重定向 `stdout`」拒绝交互确认，「管道 `stdin` + 终端 `stdout`」关闭颜色）。远端 `GO` 提交闸门前的故障明确提示「未执行任何清理」（包含 `ForceCommand` 未经握手直接退出 `0` 或 `80`）；执行开始后断连或中断按「远端结果未知」非零退出并提示先用 `-n` 核对。
+- **进程可见性口径** — 远端 `ps` 与 shell 命令日志仅可见固定短引导器与 `--remote-python` 路径，脚本正文与透传 CLI 参数均经加密 SSH 数据流传输；「远端零残留」严格指远端磁盘零投递临时文件与零配置写入。
 
 </details>
 
@@ -181,7 +181,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 | `1` | 运行时错误 |
 | `2` | Fail-closed 安全/结构契约校验拦截 |
 | `130` | 用户中断（`Ctrl-C`） |
-| `255` | SSH 连接、认证或服务端命令限制失败（`--ssh`） |
+| `255` | SSH 连接、认证或 PTY 分配失败（`--ssh`） |
 
 </details>
 

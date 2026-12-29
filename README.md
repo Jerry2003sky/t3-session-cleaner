@@ -108,9 +108,9 @@ t3-session-cleaner --ssh gpu-box --claude-home '~/custom-claude' -n
 t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ```
 
-- **Single-connection, zero remote footprint** — runs this script in remote memory over one `ssh` call (respecting `~/.ssh/config` and `known_hosts`), leaving no delivered files or remote config behind.
+- **Single-connection, zero remote footprint** — streams this script and forwarded arguments into remote memory over a single `ssh` session (respecting `~/.ssh/config` and `known_hosts`), leaving no delivered files or remote config behind.
 - **Live remote confirmation** — always displays the live remote `user@hostname` and resolved data root before writing; pass `--t3-home` explicitly if a service uses a custom `T3CODE_HOME`.
-- **Conservative failure handling** — run as the same OS account and PID namespace as T3/agy; if SSH disconnects or exits without a cleaner completion code, the tool exits non-zero so you can re-check with `-n` instead of retrying blindly.
+- **Conservative failure handling** — run as the same OS account and PID namespace as T3/agy; failures before remote execution starts report clearly that no cleanup ran, while disconnects after execution starts exit non-zero so you can re-check with `-n` instead of retrying blindly.
 
 ## Safety & Restore
 
@@ -157,9 +157,9 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 <details>
 <summary><strong>Reference: Remote SSH Transport Details</strong></summary>
 
-- **SSH binary &amp; command limits** — uses the first executable `ssh` on `PATH` (falling back to `/usr/bin/ssh`; shell aliases/functions do not apply) and never disables host-key verification. Servers with tight exec length limits (such as Dropbear; local cap is 120 KiB) or `ForceCommand` / `RemoteCommand` overrides are unsupported.
-- **TTY mirroring &amp; non-PTY interrupts** — allocates a remote PTY (`-t`) only when both local `stdin` and `stdout` are TTYs; otherwise passes `-T` (adding `-o BatchMode=yes` only when `stdin` is not a TTY, so redirecting `stdout` from a terminal still permits SSH auth/host-key prompts, while TTY `stdin` + redirected `stdout` declines interactive confirmation and piped `stdin` + TTY `stdout` disables color). Under non-PTY mode, interrupting locally may still let an already-started remote cleanup finish; `ForceCommand` exiting `0` without a cleaner completion code is treated as an unknown remote outcome.
-- **Process visibility** — the base64-encoded bootstrap command (containing this open-source script and forwarded CLI arguments) is visible in remote `ps` and command audit logs; "zero remote footprint" applies strictly to remote disk files and config.
+- **SSH binary &amp; command limits** — uses the first executable `ssh` on `PATH` (falling back to `/usr/bin/ssh`; shell aliases/functions do not apply) and never disables host-key verification. Only a fixed-size short bootstrap loader is passed to the remote shell while the script body and forwarded arguments stream over the encrypted channel, removing the legacy 120 KiB command-length limit. Targets with `ForceCommand` / `RemoteCommand` overrides or in-band pre-exec stdin prompts (e.g. interactive `read` in `.bashrc`) are unsupported.
+- **TTY mirroring &amp; non-PTY interrupts** — allocates a remote PTY (`-t -e none`) via a local raw-mode proxy only when both local `stdin` and `stdout` are TTYs (disabling OpenSSH `~` escapes in PTY mode while forwarding `SIGWINCH` and preserving native `/dev/tty` auth/host-key prompts); otherwise passes `-T` (adding `-o BatchMode=yes` only when `stdin` is not a TTY, so redirecting `stdout` from a terminal still permits SSH auth/host-key prompts, while TTY `stdin` + redirected `stdout` declines interactive confirmation and piped `stdin` + TTY `stdout` disables color). Failures before the remote `GO` commit gate report clearly that no cleanup ran (including `ForceCommand` exiting `0` or `80` without completing handshake); disconnects or interrupts after execution starts report an unknown remote outcome so you can verify with `-n`.
+- **Process visibility** — only the short fixed bootstrap loader and `--remote-python` path appear in remote `ps` and shell command logs; the script body and forwarded CLI arguments travel over the encrypted SSH data stream, and "zero remote footprint" applies strictly to remote disk files and config.
 
 </details>
 
@@ -181,7 +181,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 | `1` | Runtime error |
 | `2` | Fail-closed safety / schema contract violation |
 | `130` | Interrupted (`Ctrl-C`) |
-| `255` | SSH transport / authentication / server command-limit failure (`--ssh`) |
+| `255` | SSH transport / authentication / PTY failure (`--ssh`) |
 
 </details>
 
