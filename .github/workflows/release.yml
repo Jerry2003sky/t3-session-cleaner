@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    name: Verify tag matches __version__
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check script __version__ matches Git tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import ast
+          import os
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"]
+          tree = ast.parse(Path("t3-session-cleaner").read_text(encoding="utf-8"))
+          version = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          version = ast.literal_eval(node.value)
+              elif isinstance(node, ast.AnnAssign):
+                  if isinstance(node.target, ast.Name) and node.target.id == "__version__" and node.value is not None:
+                      version = ast.literal_eval(node.value)
+          if not isinstance(version, str):
+              sys.exit("Could not find __version__ in t3-session-cleaner")
+          expected = f"v{version}"
+          if tag != expected:
+              sys.exit(f"Tag mismatch: tag={tag!r}, expected={expected!r} (from __version__={version!r})")
+          print(f"Verified tag {tag} matches __version__={version}")
+          PY
+
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  draft-release:
+    name: Create draft release
+    needs: [verify-tag, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compute SHA256SUMS.txt
+        run: |
+          sha256sum t3-session-cleaner > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if state=$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [ "$state" != "true" ]; then
+              echo "Refusing to modify already-published release $TAG_NAME" >&2
+              exit 1
+            fi
+            gh release upload "$TAG_NAME" t3-session-cleaner SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG_NAME" \
+              t3-session-cleaner SHA256SUMS.txt \
+              --draft \
+              --title "$TAG_NAME" \
+              --generate-notes
+          fi

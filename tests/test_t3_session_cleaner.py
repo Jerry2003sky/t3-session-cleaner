@@ -7035,8 +7035,9 @@ class TestT3SessionCleaner(unittest.TestCase):
             )
             self.assertEqual(rc_cli, 0)
             cli_txt = strip_ansi("".join(caps_cli))
-            self.assertIn(exp_id, cli_txt)
-            self.assertIn(str(dep.resolve()), cli_txt)
+            cli_joined = re.sub(r"[\r\n]+", "", cli_txt)
+            self.assertIn(exp_id, cli_joined)
+            self.assertIn(str(dep.resolve()), cli_joined)
             self.assertTrue((acp / "conversations" / f"{uid}.db").exists())
 
             rc_tui, caps_tui = run_pty(
@@ -7046,13 +7047,13 @@ class TestT3SessionCleaner(unittest.TestCase):
             )
             self.assertEqual(rc_tui, 0)
             confirm_txt = strip_ansi(caps_tui[1])
-            self.assertIn(exp_id, confirm_txt)
-            # Rejoin wrapped box body lines to verify full resolved root path is displayed without truncation.
+            # Rejoin wrapped box body lines to verify full identity and resolved root path without truncation.
             joined_box = "".join(
                 line.strip().strip("│").strip()
                 for line in confirm_txt.splitlines()
                 if "│" in line
             )
+            self.assertIn(exp_id, joined_box)
             self.assertIn(str(dep.resolve()), joined_box)
             self.assertBoxAligned(caps_tui[1], 100, "remote confirm box")
             self.assertTrue((acp / "conversations" / f"{uid}.db").exists())

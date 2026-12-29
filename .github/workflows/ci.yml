@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: ${{ matrix.label }}
+    if: >-
+      github.event_name != 'push' ||
+      github.ref != 'refs/heads/main' ||
+      !startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Ubuntu 24.04 / Python 3.8
+            os: ubuntu-24.04
+            python-version: "3.8"
+            python-bin: python3
+          - label: Ubuntu / Python 3.12
+            os: ubuntu-latest
+            python-version: "3.12"
+            python-bin: python3
+          - label: macOS / System Python 3.9
+            os: macos-latest
+            python-version: ""
+            python-bin: /usr/bin/python3
+          - label: macOS / Python 3.12
+            os: macos-latest
+            python-version: "3.12"
+            python-bin: python3
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        if: matrix.python-version != ''
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Print runtime info
+        run: |
+          "${{ matrix.python-bin }}" -c "import platform, sqlite3, sys; print(sys.executable, sys.version.split()[0], 'sqlite3', sqlite3.sqlite_version, platform.platform())"
+
+      - name: Run full test suite
+        run: |
+          "${{ matrix.python-bin }}" tests/run_parallel.py -j 4 "${{ matrix.python-bin }}"
