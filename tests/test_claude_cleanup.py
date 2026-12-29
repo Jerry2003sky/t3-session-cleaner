@@ -1449,12 +1449,12 @@ class TestClaudeCleanup(unittest.TestCase):
                 "DELETED" if i == 0 else "SUPERSEDED", "@note_super", f"Item {i}",
                 [proj / f"{c_del}.jsonl"], 1024, recent, too_recent=(i == 0),
             )
-            for i in range(3)
+            for i in range(9)
         ]
         for lang in ("zh", "en"):
             painted: List[List[str]] = []
-            # 3 items with max_items=1 -> initial (item 0), pgdn (item 1 middle), pgdn (item 2 last), pgup (item 1 middle)
-            keys_iter = iter(["pgdn", "pgdn", "pgup", "esc"])
+            # 9 items across 3+ pages -> initial, pgdn (middle page), pgdn/pgdn (last page), pgup (middle page)
+            keys_iter = iter(["pgdn", "pgdn", "pgdn", "pgdn", "pgup", "esc"])
             with mock.patch.object(mod, "is_remote_ssh_session", return_value=True), \
                     mock.patch.object(mod, "_remote_identity", return_value=("longusername", "very-long-remote-gpu-worker-hostname.internal.example.com")), \
                     mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
@@ -1468,28 +1468,36 @@ class TestClaudeCleanup(unittest.TestCase):
                     st=mod.Style(False), tr=mod.Translator(lang), t3_home=long_root,
                 )
             self.assertFalse(ok)
-            self.assertEqual(len(painted), 4)
             for idx_f, frame in enumerate(painted):
                 self.assertLessEqual(len(frame), 20, f"lang={lang} frame={idx_f} had {len(frame)} lines")
-            # Middle page (frame 1) shows both ↑ +1 and ↓ +1, last page (frame 2) reaches ↑ +2 with no ↓ +, constant height!
-            self.assertTrue(any("↑ +1" in ln for ln in painted[1]) and any("↓ +1" in ln for ln in painted[1]))
-            self.assertTrue(any("↑ +2" in ln for ln in painted[2]) and not any("↓ +" in ln for ln in painted[2]))
+            # Middle page (frame 1) shows both ↑ + and ↓ +, last page (frame -2) reaches ↑ + with no ↓ +, constant height!
+            self.assertTrue(any("↑ +" in ln for ln in painted[1]) and any("↓ +" in ln for ln in painted[1]))
+            self.assertTrue(any("↑ +" in ln for ln in painted[-2]) and not any("↓ +" in ln for ln in painted[-2]))
             self.assertEqual(len({len(f) for f in painted}), 1)
-        # Also verify compact_pager single-line merged marker ('↑ +1  ·  ↓ +1') when room()==2 (2-line remote id + partial busy)
+        # Also verify compact_pager single-line merged marker ('↑ +…  ·  ↓ +…') when room()==2 (multi-provider + SSH + partial busy)
+        cp_chosen = [
+            mod.SessionRecord(
+                "antigravity", "prof0001", self.t3_home,
+                "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000001",
+                "DELETED", "@note_deleted_on:12-20", "AG Item",
+                [self.t3_home / "a.db"], 1024, recent,
+            ),
+            *fake_chosen,
+        ]
         painted_cp: List[List[str]] = []
         keys_cp = iter(["pgdn", "esc"])
         with mock.patch.object(mod, "is_remote_ssh_session", return_value=True), \
                 mock.patch.object(mod, "_remote_identity", return_value=("longusername", "very-long-remote-gpu-worker-hostname.internal.example.com")), \
-                mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "_term_size", return_value=(74, 17)), \
                 mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: painted_cp.append(list(lines))), \
                 mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_cp)):
             mod.tui_confirm_cleanup(
-                fake_chosen, prune_summaries=True, can_toggle_prune=True,
+                cp_chosen, prune_summaries=True, can_toggle_prune=True,
                 orphan_summary_count=3, skipped_busy_summaries=1,
                 min_age_hours=24.0, st=mod.Style(False), tr=mod.Translator("en"), t3_home=long_root,
             )
-        self.assertTrue(all(len(f) <= 20 for f in painted_cp))
-        self.assertTrue(any("↑ +1" in ln and "↓ +1" in ln for ln in painted_cp[1]))
+        self.assertTrue(all(len(f) <= 17 for f in painted_cp))
+        self.assertTrue(any("↑ +" in ln and "↓ +" in ln for ln in painted_cp[1]))
 
     def test_claude_perf_lazy_load_dynamic_stats_and_config_persistence(self) -> None:
         from unittest import mock

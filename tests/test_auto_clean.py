@@ -1341,6 +1341,62 @@ class TestSchedule(AutoCleanCase):
         self.assertIn("Enable at least one provider", "\n".join(painted))
         self.assertEqual(mod.read_auto_job().state, "off")
 
+        # (3) Review #3 regressions:
+        #     (a) Pinned --claude-home / --pi-home MUST survive env change on re-save AND off -> on roundtrip!
+        cl_a = self.root / "cl_pin_a"
+        cl_b = self.root / "cl_pin_b"
+        pi_b = self.root / "pi_pin_b"
+        for d_p in (cl_a, cl_b, pi_b):
+            d_p.mkdir()
+        s_both = mod.AutoSettings(claude="forks", pi_enabled=True, pi_deleted=True)
+        mod.enable_auto_clean(s_both, t, self.tr, claude_home=cl_a, pi_home=pi_home)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cl_b), "PI_CODING_AGENT_DIR": str(pi_b)}):
+            # Re-saving time change without explicit paths MUST keep cl_a and pi_home!
+            s_time = mod.AutoSettings(time="08:00", claude="forks", pi_enabled=True, pi_deleted=True)
+            mod.enable_auto_clean(s_time, t, self.tr)
+            job_resaved = mod.read_auto_job()
+            self.assertEqual(mod._auto_cmd_opt(job_resaved.command, "--claude-home"), str(cl_a.resolve()))
+            self.assertEqual(mod._auto_cmd_opt(job_resaved.command, "--pi-home"), str(pi_home.resolve()))
+            # Off -> On without explicit paths MUST still restore cl_a and pi_home!
+            mod.disable_auto_clean()
+            mod.enable_auto_clean(s_time, t, self.tr)
+            job_re = mod.read_auto_job()
+            self.assertEqual(mod._auto_cmd_opt(job_re.command, "--claude-home"), str(cl_a.resolve()))
+            self.assertEqual(mod._auto_cmd_opt(job_re.command, "--pi-home"), str(pi_home.resolve()))
+        mod.disable_auto_clean()
+        (self.cfg / "schedule-homes.json").unlink(missing_ok=True)
+
+        #     (b) Opening tui_auto_clean on v1 claude="off" MUST NOT show "Unsaved changes", and corrupt schedule shows auto_bad!
+        (self.cfg / "schedule.json").write_text(json.dumps(mod.AutoSettings(claude="off").to_v1_dict()), encoding="utf-8")
+        p_clean: list = []
+        with mock.patch.object(mod, "paint_screen", side_effect=lambda buf: p_clean.append("\n".join(buf))), \
+                mock.patch.object(mod, "read_key", return_value="esc"):
+            mod.tui_auto_clean(t, mod.Style(False), self.tr)
+        self.assertNotIn("Unsaved changes", p_clean[0])
+
+        # Corrupt schedule.json while job is on -> frame 1 shows auto_bad, NOT "Unsaved changes"!
+        mod.enable_auto_clean(mod.AutoSettings(), t, self.tr)
+        (self.cfg / "schedule.json").write_text("{corrupt", encoding="utf-8")
+        p_bad: list = []
+        with mock.patch.object(mod, "paint_screen", side_effect=lambda buf: p_bad.append("\n".join(buf))), \
+                mock.patch.object(mod, "read_key", return_value="esc"):
+            mod.tui_auto_clean(t, mod.Style(False), self.tr)
+        self.assertIn(self.tr("auto_bad"), p_bad[0])
+        self.assertNotIn("Unsaved changes", p_bad[0])
+        mod.disable_auto_clean()
+
+        #     (c) Enabling Claude with zero scopes MUST be refused on Save (never silently saved as claude="off")!
+        (self.cfg / "schedule.json").unlink(missing_ok=True)
+        p_cl0: list = []
+        # Slots: 0=mode, 1=time, 2=cooldown, 3=ag, 4=claude, 5=pi, 6=save
+        # Move to Claude (4), Space ON (gets default superseded), Enter drawer -> down to Superseded, Space OFF, Enter commit -> down*2 to save, Enter -> refused!
+        keys_cl0 = iter(["down", "down", "down", "down", "space", "enter", "down", "space", "enter", "down", "down", "enter", "esc"])
+        with mock.patch.object(mod, "paint_screen", side_effect=lambda buf: p_cl0.append("\n".join(buf))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_cl0)):
+            mod.tui_auto_clean(t, mod.Style(False), self.tr)
+        self.assertIn("Enable at least one provider", "\n".join(p_cl0))
+        self.assertEqual(mod.read_auto_job().state, "off")
+
 
 if __name__ == "__main__":
     base.unittest.main()

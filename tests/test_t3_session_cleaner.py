@@ -1163,6 +1163,21 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(c.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 2)
         c.close()
 
+        # Review #3 regression: allowed_orphan_ids strictly bounds _index_jobs so newly appearing orphans are NEVER pruned!
+        t_bnd = self.root / "t_idx_bound"
+        u_conf = "33333333-3333-3333-3333-0000000000a1"
+        u_new = "33333333-3333-3333-3333-0000000000a2"
+        acps_b, _ = make_fixture(t_bnd, del_sizes=(), orphan_ids=(u_conf, u_new))
+        jobs_b = list(
+            mod._index_jobs(
+                t_bnd, {}, mod.Translator("en"),
+                only_cleaned=False, min_age_hours=24.0,
+                allowed_orphan_ids={acps_b[0].resolve(): {u_conf}},
+            )
+        )
+        self.assertEqual(len(jobs_b), 1)
+        self.assertEqual(jobs_b[0][1], [u_conf], "Unconfirmed newly appearing orphan must be excluded")
+
         # Once holder exits, tool's own read-only connections must NOT trigger false positive
         r_ok = subprocess.run([str(SCRIPT), "--t3-home", str(t), "--apply", "-y", "--prune-summaries"], env=self.env, capture_output=True, text=True)
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)

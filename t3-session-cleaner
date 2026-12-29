@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Safely preview, interactively select, and clean orphaned Antigravity and Claude Code
-sessions left behind by T3 Code on macOS and Linux.
+"""Safely preview, interactively select, and clean orphaned Antigravity, Claude Code,
+and Pi sessions left behind by T3 Code on macOS and Linux.
 
 Design invariants (fail-closed):
   1. Never clean if a newer T3 state DB (e.g. statev3.sqlite) exists or expected
      SQLite tables/columns are missing.
-  2. Never clean if live Antigravity (or Claude) threads exist in T3 yet 0 disk
-     sessions match the parsed active whitelist (guards against T3 schema drift).
+  2. Never clean if live provider threads exist in T3 yet 0 disk sessions match
+     the parsed active whitelist (guards against T3 schema drift).
   3. Wide whitelist (live + archived threads, nested native subagents, pending
      handoffs/transfers/outbox, open file handles, cooldown window) + narrow
      evidence-based deletion. While `agy` may be running, superseded and unlinked
@@ -16,15 +16,22 @@ Design invariants (fail-closed):
      protected by default (root files excluded), superseded forks keep a fixed
      24h cooldown floor and leave companion directories intact, and deleted
      sessions keep companion directories whenever any retained `.jsonl` cites them.
+     For Pi, sessions are keyed by canonical path, v1 allows only DELETED sessions
+     with complete turn purity and convergent reference closure (`parentSession` /
+     `spillPath`), a fixed 24h floor on max(deleted_at, mtime, ctime), and active
+     `pi` process cwd checks; superseded rollback targets, native Pi sessions, and
+     `pi-subagents` subdirectories are permanently protected.
   4. Real-time re-verification right before touching disk (prevents TOCTOU races),
-     including full-file entrypoint verification on Claude candidates.
+     including full-file entrypoint verification on Claude candidates and full
+     disk/DB/blobs snapshot drift checks on Pi candidates.
   5. Default CLI cleanup is pure file-only bundled Trash (manifest.json +
      restore.sh) for Antigravity; mutating ~/.claude requires explicit
-     --claude {forks,deleted,all} (or AutoSettings.claude != "off" in scheduled
-     mode, decoupled from Antigravity's superseded switch). conversation_summaries.db (and
-     jetbox_summaries_proto.pb, if present) is only mutated when requested and no
-     active `agy` process or open index handle holds the target profile, after
-     schema verification and a WAL-merged snapshot backup in Trash.
+     --claude {forks,deleted,all}, mutating Pi requires explicit --pi deleted
+     (or enabled in v2 schedule.json with pinned --claude-home/--pi-home).
+     conversation_summaries.db (and jetbox_summaries_proto.pb, if present) is only
+     mutated when requested and no active `agy` process or open index handle holds
+     the target profile, after schema verification and a WAL-merged snapshot
+     backup in Trash.
 """
 
 from __future__ import annotations
@@ -281,6 +288,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_forks": "保留已删 Claude 对话",
         "auto_claude_desc_deleted": "保留压缩旧代",
         "auto_claude_desc_all": "已删对话与压缩旧代",
+        "scope_claude_del_desc": "清理 T3 产生的已删 Claude 对话及历史 attempt",
+        "scope_claude_super_desc": "清理活跃线程压缩旧代（留近 1 代缓冲，固定 24h）",
         "auto_dirty": "有未保存的修改",
         "auto_save_on": "开启自动清理",
         "auto_save": "保存修改",
@@ -385,6 +394,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_unverified": "无法确认 Antigravity 是否已空闲（{err}），暂不清理对应的 {n} 条索引",
         "v_confirm_idx_staging": "存在暂存残留，暂不清理对应的 summaries.db 索引",
         "v_confirm_idx_staging_err": "无法检查暂存目录，暂不清理对应的 summaries.db 索引",
+        "v_confirm_idx_read_err": "索引读取失败，暂跳过 summaries.db 同步",
+        "v_confirm_more_notices": "另有 {n} 条提示",
         "v_confirm_ok": "确认清理并打包移入废纸篓",
         "v_confirm_ok_idx": "确认备份并清理失效索引",
         "v_confirm_cancel": "取消，返回主菜单",
@@ -578,7 +589,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_clean_desc_idx_only": "移除 summaries.db 失效索引",
         "act_clean_empty_desc": "请先在上方按 Space 启用 Provider",
         "prov_off_hint": "未启用 · Space 开启",
-        "prov_cli_disabled": "已通过 --disable 停用",
+        "prov_cli_disabled": "已由命令行停用",
         "prov_blocked_short": "⚠ 不可用",
         "prov_clean_short": "已干净",
         "prov_idx_only_stat": "{n} 条索引",
@@ -599,7 +610,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_provider_scan": "正在扫描 {name} 会话…",
         "notice_no_clean": "当前已启用范围内没有可清理的项目。",
         "notice_enable_provider": "请先在上方选中 Provider 并按 Space 启用及配置范围。",
-        "notice_prov_cli_disabled": "{name} 已通过 --disable 命令行参数停用，无法在当前会话启用。",
+        "notice_prov_cli_disabled": "{name} 已由命令行参数停用，无法在当前会话启用。",
+        "cli_all_disabled": "未启用任何 Provider。",
         "notice_remote_prov_temp": "远程会话：Provider 设置仅本次生效（不写入远端配置）。",
         "v_confirm_idx_extra": "另清理 {n} 条既有失效索引（先备份至废纸篓）",
         "v_confirm_prov_sum": "{name}：{n} 项 · {sz}",
@@ -680,6 +692,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_forks": "Keeps deleted Claude chats",
         "auto_claude_desc_deleted": "Keeps old compaction forks",
         "auto_claude_desc_all": "Deleted chats and old forks",
+        "scope_claude_del_desc": "Clean T3-created deleted Claude chats & historical attempts",
+        "scope_claude_super_desc": "Clean live-thread compaction forks (K=1 buffer, fixed 24h)",
         "auto_dirty": "Unsaved changes",
         "auto_save_on": "Turn on auto clean",
         "auto_save": "Save changes",
@@ -784,6 +798,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_unverified": "Cannot verify Antigravity is idle ({err}): {n} matching index row(s) kept",
         "v_confirm_idx_staging": "Staging leftover: matching summaries.db rows kept",
         "v_confirm_idx_staging_err": "Cannot inspect staging dir: matching summaries.db rows kept",
+        "v_confirm_idx_read_err": "Summaries DB unreadable; skipping index sync",
+        "v_confirm_more_notices": "+{n} more notice(s)",
         "v_confirm_ok": "Move bundled folder to Trash",
         "v_confirm_ok_idx": "Back up and prune stale index",
         "v_confirm_cancel": "Cancel and go back",
@@ -977,7 +993,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_clean_desc_idx_only": "Prune stale summaries.db index",
         "act_clean_empty_desc": "Press Space above to enable a provider",
         "prov_off_hint": "Off · Space to enable",
-        "prov_cli_disabled": "Disabled via --disable",
+        "prov_cli_disabled": "Disabled via CLI",
         "prov_blocked_short": "⚠ Blocked",
         "prov_clean_short": "Clean",
         "prov_idx_only_stat": "{n} idx",
@@ -998,7 +1014,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_provider_scan": "Scanning {name} sessions…",
         "notice_no_clean": "No eligible items in the enabled provider scopes.",
         "notice_enable_provider": "Enable at least one provider above with Space and select a scope.",
-        "notice_prov_cli_disabled": "{name} was disabled via --disable and cannot be enabled in this session.",
+        "notice_prov_cli_disabled": "{name} was disabled by CLI flag and cannot be enabled in this session.",
+        "cli_all_disabled": "No providers enabled.",
         "notice_remote_prov_temp": "Remote session: provider changes apply to this run only.",
         "v_confirm_idx_extra": "Also prune {n} pre-existing stale index row(s) (backed up)",
         "v_confirm_prov_sum": "{name}: {n} item(s) · {sz}",
@@ -1119,7 +1136,7 @@ def load_saved_tui_providers(*, allow_legacy_claude: bool = True) -> Dict[str, T
                 enabled=bool(entry["enabled"]),
                 scopes={sk for sk in scope_keys if entry[sk]},
             )
-    if allow_legacy_claude and "claude" not in out:
+    if allow_legacy_claude and "tui_providers" not in data and "claude" not in out:
         legacy = data.get("tui_claude")
         if isinstance(legacy, str) and legacy in CLAUDE_SCOPES:
             if legacy == "off":
@@ -8782,6 +8799,7 @@ def _antigravity_prune_index(
     add_warn: Callable[..., str],
     add_err: Callable[..., None],
     record_diag: Callable[..., str],
+    allowed_orphan_ids: Optional[Dict[Path, Set[str]]] = None,
 ) -> bool:
     """Prune Antigravity summary indexes after all Antigravity file bundles succeed; returns interrupted flag."""
     only_cleaned = index_prune_mode == "only_cleaned"
@@ -8794,6 +8812,7 @@ def _antigravity_prune_index(
         for rep, safe_ids, multi_profile in _index_jobs(
             t3_home, cleaned_by_root, tr, only_cleaned=only_cleaned,
             min_age_hours=min_age_hours, min_rows=min_rows,
+            allowed_orphan_ids=allowed_orphan_ids,
         ):
             idx_state = rep.index
             if not safe_ids and not (idx_state and idx_state.summaries_read_error):
@@ -8883,8 +8902,8 @@ CLAUDE_SPEC = ProviderSpec(
     display_name=CLAUDE_PROFILE_LABEL,
     drivers=("claudeagent", "claude"),
     scope_defs=(
-        ScopeDef("deleted", "m_del_old", "auto_claude_desc_deleted", default_on=False),
-        ScopeDef("superseded", "m_super", "auto_claude_desc_forks", default_on=True),
+        ScopeDef("deleted", "m_del_old", "scope_claude_del_desc", default_on=False),
+        ScopeDef("superseded", "m_super", "scope_claude_super_desc", default_on=True),
     ),
     default_cli_enabled=False,
     default_enable_scopes=frozenset({"superseded"}),
@@ -9156,13 +9175,21 @@ def print_report(
         ))
     print()
     print(box_top(st, inner_w))
-    print(box_split_row(st, st.accent("◆ ") + st.hi("t3-session-cleaner") + "  " + mode_label, meta, inner_w))
+    title_left = st.accent("◆ ") + st.hi("t3-session-cleaner") + "  " + mode_label
+    if display_width(title_left) + 2 + display_width(meta) <= inner_w - 4:
+        print(box_split_row(st, title_left, meta, inner_w))
+    else:
+        print(box_row(st, title_left, inner_w))
+        print(box_row(st, truncate_width(meta, inner_w - 4), inner_w))
     ssh_badge = _format_ssh_header_badge()
     if ssh_badge:
         print(box_row(st, st.bold_cyan(truncate_width(ssh_badge, inner_w - 4)), inner_w))
     print(box_bottom(st, inner_w))
 
     if not reports:
+        if access_map is not None and not any(a.apply for a in access_map.values()):
+            print(f"\n  {st.subtle(tr('cli_all_disabled'))}")
+            return
         profiles_path = escape_display_path(str(t3_home / "userdata" / "providers" / "antigravity"))
         print(f"\n  {st.subtle(tr('no_profiles', path=profiles_path))}")
         return
@@ -9689,9 +9716,12 @@ def tui_per_session_selector(
         elif k == "space" and ordered_sessions and ordered_sessions[cursor].selectable_in_tui:
             checked.symmetric_difference_update({ordered_sessions[cursor].composite_key})
         elif k == "a":
+            c_pref = snap.provider_prefs.get("claude")
+            allow_claude_del = c_pref is None or ("deleted" in c_pref.scopes)
             checked.update(
                 s.composite_key for s in regular
                 if s.category == "DELETED" and s.selectable_in_tui
+                and (s.provider != "claude" or allow_claude_del)
             )
         elif k == "n":
             checked.clear()
@@ -9818,6 +9848,7 @@ def tui_confirm_cleanup(
         head = ["", box_top(st, inner_w, h_left, h_right), blank, *remote_header_lines]
         prov_sum_rows: List[str] = []
         tail: List[str] = []
+        advisory_specs: List[Tuple[str, List[str]]] = []
 
         if chosen:
             head.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
@@ -9827,20 +9858,31 @@ def tui_confirm_cleanup(
                     prov_sum_rows.append(box_row(st, st.subtle("  " + truncate_width(line_p, body_w - 2)), inner_w))
                 head.extend(prov_sum_rows)
             if recent_cnt > 0:
-                head.append(box_row(st, st.yellow("⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)), inner_w))
+                raw_cd = "⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)
+                rows_cd = [box_row(st, st.yellow(wl), inner_w) for wl in wrap_display_lines(raw_cd, body_w)]
+                advisory_specs.append((raw_cd, rows_cd))
+                head.extend(rows_cd)
             buf_cnt = sum(1 for s in chosen if s.provider == "claude" and s.rollback_buffer)
             if any(s.provider == "claude" and s.category == "DELETED" for s in chosen):
-                for wl in wrap_display_lines("⚠ " + tr("confirm_claude_del"), body_w):
-                    head.append(box_row(st, st.yellow(wl), inner_w))
+                raw_cdel = "⚠ " + tr("confirm_claude_del")
+                rows_cdel = [box_row(st, st.yellow(wl), inner_w) for wl in wrap_display_lines(raw_cdel, body_w)]
+                advisory_specs.append((raw_cdel, rows_cdel))
+                head.extend(rows_cdel)
             if buf_cnt > 0:
-                for wl in wrap_display_lines("⚠ " + tr("confirm_claude_buf", n=str(buf_cnt)), body_w):
-                    head.append(box_row(st, st.yellow(wl), inner_w))
+                raw_cbuf = "⚠ " + tr("confirm_claude_buf", n=str(buf_cnt))
+                rows_cbuf = [box_row(st, st.yellow(wl), inner_w) for wl in wrap_display_lines(raw_cbuf, body_w)]
+                advisory_specs.append((raw_cbuf, rows_cbuf))
+                head.extend(rows_cbuf)
             elif any(s.provider == "claude" and s.category == "SUPERSEDED" for s in chosen):
-                for wl in wrap_display_lines("⚠ " + tr("confirm_claude_super"), body_w):
-                    head.append(box_row(st, st.yellow(wl), inner_w))
+                raw_csup = "⚠ " + tr("confirm_claude_super")
+                rows_csup = [box_row(st, st.yellow(wl), inner_w) for wl in wrap_display_lines(raw_csup, body_w)]
+                advisory_specs.append((raw_csup, rows_csup))
+                head.extend(rows_csup)
             if any(s.provider == "pi" and s.category == "DELETED" for s in chosen):
-                for wl in wrap_display_lines("⚠ " + tr("confirm_pi_del"), body_w):
-                    head.append(box_row(st, st.yellow(wl), inner_w))
+                raw_pdel = "⚠ " + tr("confirm_pi_del")
+                rows_pdel = [box_row(st, st.yellow(wl), inner_w) for wl in wrap_display_lines(raw_pdel, body_w)]
+                advisory_specs.append((raw_pdel, rows_pdel))
+                head.extend(rows_pdel)
             head.append(blank)
         elif index_only and orphan_summary_count > 0:
             for wl in wrap_display_lines(tr("v_confirm_body_idx", n=str(orphan_summary_count)), body_w):
@@ -9866,6 +9908,8 @@ def tui_confirm_cleanup(
                 idx_spec = (tr("v_confirm_idx_staging"), st.yellow, st.subtle)
             elif prune_block_reason == "staging_err":
                 idx_spec = (tr("v_confirm_idx_staging_err"), st.yellow, st.subtle)
+            elif prune_block_reason == "read_err":
+                idx_spec = (tr("v_confirm_idx_read_err"), st.yellow, st.subtle)
         idx_rows: List[str] = []
         if idx_spec is not None:
             idx_line, dot_fn, txt_fn = idx_spec
@@ -9874,11 +9918,14 @@ def tui_confirm_cleanup(
                 pfx = f"{dot_fn('•')} " if i == 0 else "  "
                 idx_rows.append(box_row(st, pfx + txt_fn(wl), inner_w))
             tail.extend(idx_rows)
+        part_rows: List[str] = []
+        part_line_raw = ""
         if prune_summaries and (orphan_summary_count > 0 or extra_orphan_count > 0) and skipped_busy_summaries > 0:
-            part_line = tr("v_confirm_idx_partial_busy", n=str(skipped_busy_summaries))
-            for i, wl in enumerate(wrap_display_lines(part_line, body_w - 2)):
+            part_line_raw = tr("v_confirm_idx_partial_busy", n=str(skipped_busy_summaries))
+            for i, wl in enumerate(wrap_display_lines(part_line_raw, body_w - 2)):
                 pfx = f"{st.yellow('•')} " if i == 0 else "  "
-                tail.append(box_row(st, pfx + st.subtle(wl), inner_w))
+                part_rows.append(box_row(st, pfx + st.subtle(wl), inner_w))
+            tail.extend(part_rows)
         tail.extend([box_bottom(st, inner_w), ""])
 
         ok_label = tr("v_confirm_ok_idx" if index_only else "v_confirm_ok")
@@ -9899,19 +9946,58 @@ def tui_confirm_cleanup(
         def room() -> int:
             return _term_size()[1] - len(head) - len(tail) - len(footer_lines)
 
+        def _replace_block(lines: List[str], old_block: List[str], new_block: List[str]) -> bool:
+            if not old_block:
+                return False
+            for idx_p in range(len(lines) - len(old_block) + 1):
+                if lines[idx_p : idx_p + len(old_block)] == old_block:
+                    lines[idx_p : idx_p + len(old_block)] = new_block
+                    return True
+            return False
+
+        target_rows = min(4, len(chosen)) + (2 if len(chosen) > 4 else 0)
         if room() < len(chosen):
             head = drop_blanks(head, min(8, len(chosen)) + 2 - room())
             tail = drop_blanks(tail, min(8, len(chosen)) + 2 - room())
-        # On tight 20-row screens, collapse multi-line per-provider summary into 1 line to keep >=4 session rows visible.
-        if len(chosen) >= 4 and prov_sum_rows and room() < 6:
+        # Progressively compact multi-provider summaries & advisories on tight 20-row screens so list stays visible & never overflows.
+        if prov_sum_rows and room() < target_rows:
             joined = " · ".join(
                 f"{sp.display_name} {len(p_items)} ({format_bytes(sum(x.size_bytes for x in p_items))})"
                 for sp, p_items in involved_provs
             )
             compact_row = box_row(st, st.subtle("  " + truncate_width(joined, body_w - 2)), inner_w)
-            head = [ln for ln in head if ln not in prov_sum_rows]
-            insert_at = next((i + 1 for i, ln in enumerate(head) if tr("v_confirm_body", n="", sz="")[:4] in strip_ansi(ln)), len(head))
-            head.insert(insert_at, compact_row)
+            _replace_block(head, prov_sum_rows, [compact_row])
+            prov_sum_rows = [compact_row]
+        if advisory_specs and room() < target_rows:
+            new_specs: List[Tuple[str, List[str]]] = []
+            for raw_adv, old_adv in advisory_specs:
+                if len(old_adv) > 1:
+                    one_adv = [box_row(st, st.yellow(truncate_width(raw_adv, body_w)), inner_w)]
+                    _replace_block(head, old_adv, one_adv)
+                    new_specs.append((raw_adv, one_adv))
+                else:
+                    new_specs.append((raw_adv, old_adv))
+            advisory_specs = new_specs
+        if len(advisory_specs) > 1 and room() < target_rows:
+            first_raw, first_rows = advisory_specs[0]
+            all_adv_rows = [ln for _, rs in advisory_specs for ln in rs]
+            suffix = " · " + tr("v_confirm_more_notices", n=len(advisory_specs) - 1)
+            compact_adv = box_row(
+                st,
+                st.yellow(truncate_width(first_raw, max(12, body_w - display_width(suffix))) + suffix),
+                inner_w,
+            )
+            _replace_block(head, all_adv_rows, [compact_adv])
+            advisory_specs = [(first_raw, [compact_adv])]
+        if len(idx_rows) > 1 and idx_spec is not None and room() < target_rows:
+            idx_line, dot_fn, txt_fn = idx_spec
+            one_idx = [box_row(st, f"{dot_fn('•')} " + txt_fn(truncate_width(idx_line, body_w - 2)), inner_w)]
+            if _replace_block(tail, idx_rows, one_idx):
+                idx_rows = one_idx
+        if len(part_rows) > 1 and part_line_raw and room() < target_rows:
+            one_part = [box_row(st, f"{st.yellow('•')} " + st.subtle(truncate_width(part_line_raw, body_w - 2)), inner_w)]
+            if _replace_block(tail, part_rows, one_part):
+                part_rows = one_part
         paged = room() < len(chosen)
         if paged:  # the reserved ↑/↓ rows below double as spacers
             head, tail = head[: -1 if head[-1] == blank else None], tail[1 if tail[0] == blank else 0 :]
@@ -9919,11 +10005,21 @@ def tui_confirm_cleanup(
             footer_lines = format_footer_lines(st, footer_pairs, width, margin="     ")
             head = drop_blanks(head, max(0, 3 - room()))
             tail = drop_blanks(tail, max(0, 3 - room()))
-            # If extreme multi-line index note still leaves <2 rows for 1 item + merged pager, clip it to 1 line.
-            if room() < 2 and idx_spec is not None and len(idx_rows) > 1 and tail[: len(idx_rows)] == idx_rows:
+            if room() < 2 and idx_spec is not None and len(idx_rows) > 1:
                 idx_line, dot_fn, txt_fn = idx_spec
-                one_idx = box_row(st, f"{dot_fn('•')} " + txt_fn(truncate_width(idx_line, body_w - 2)), inner_w)
-                tail = [one_idx] + tail[len(idx_rows) :]
+                one_idx = [box_row(st, f"{dot_fn('•')} " + txt_fn(truncate_width(idx_line, body_w - 2)), inner_w)]
+                if _replace_block(tail, idx_rows, one_idx):
+                    idx_rows = one_idx
+            # Last-resort compaction for extreme 20-row SSH + multi-provider combos so >=2 rows remain for 1 item + pager.
+            if room() < 2 and part_rows:
+                _replace_block(tail, part_rows, [])
+                part_rows = []
+            if room() < 2 and advisory_specs:
+                _replace_block(head, [ln for _, rs in advisory_specs for ln in rs], [])
+                advisory_specs = []
+            if room() < 2 and prov_sum_rows:
+                _replace_block(head, prov_sum_rows, [])
+                prov_sum_rows = []
         compact_pager = paged and room() < 3
         max_items = max(1, room() - (1 if compact_pager else 2)) if paged else len(chosen)
         max_offset = max(0, len(chosen) - max_items)
@@ -9952,8 +10048,12 @@ def tui_confirm_cleanup(
                 items.insert(0, box_row(st, st.dim(f"  ↑ +{offset}"), inner_w) if offset else blank)
                 items.append(box_row(st, st.dim(f"  ↓ +{rem}"), inner_w) if rem else blank)
         page = head + items + tail + footer_lines
-        if len(page) > _term_size()[1]:
-            page = drop_blanks(page, len(page) - _term_size()[1])
+        max_rows_h = _term_size()[1]
+        if len(page) > max_rows_h:
+            page = drop_blanks(page, len(page) - max_rows_h)
+        while len(page) > max_rows_h and len(items) > (2 if paged else 1):
+            items.pop(-2 if paged else -1)
+            page = drop_blanks(head + items + tail + footer_lines, max(0, len(head) + len(items) + len(tail) + len(footer_lines) - max_rows_h))
         paint_screen(page)
 
         k = read_key()
@@ -10434,7 +10534,15 @@ def _drawer_scope_stat(
     rep_list: Sequence[ProfileReport],
     snap: Optional[MenuSnapshot],
     tr: Translator,
+    *,
+    enabled: bool = True,
 ) -> str:
+    if not enabled and not rep_list:
+        return tr("off")
+    if any(r.owner_mismatch_error for r in rep_list):
+        return tr("idx_owner") if spec.key == "antigravity" else tr("prov_blocked_short")
+    if any(r.scan_error or r.probe_failed for r in rep_list):
+        return tr("prov_blocked_short")
     if sd.key == "index":
         if snap is None or not snap.any_summaries_db:
             return tr("idx_clean")
@@ -10442,6 +10550,10 @@ def _drawer_scope_stat(
             return tr("idx_owner")
         if snap.prunable_orphan_cnt > 0:
             return f"{tr('rows_cnt', n=snap.prunable_orphan_cnt)} · {tr('idx_ready')}"
+        if snap.staging_leftovers:
+            return tr("idx_staging")
+        if snap.staging_errors:
+            return tr("idx_staging_err")
         if snap.busy_orphan_cnt > 0:
             return f"{tr('rows_cnt', n=snap.busy_orphan_cnt)} · {tr('idx_busy')}"
         if snap.unverified_orphan_cnt > 0:
@@ -10455,6 +10567,7 @@ def _drawer_scope_stat(
     ready = [s for s in all_cat if not s.locked and not s.too_recent and not s.rollback_buffer and s.hard_block_reason is None]
     cool = [s for s in all_cat if not s.locked and s.too_recent and not s.rollback_buffer]
     busy = [s for s in all_cat if s.locked or s.hard_block_reason in ("pi_cwd_busy", "agy_active_24h")]
+    unv_unknown = [s for s in all_cat if s.hard_block_reason == "unknown_unverified"]
     parts: List[str] = []
     if ready:
         parts.append(tr("drawer_ready_stat", n=len(ready)))
@@ -10462,6 +10575,8 @@ def _drawer_scope_stat(
         parts.append(tr("drawer_cool_stat", n=len(cool)))
     if busy:
         parts.append(tr("drawer_busy_stat", n=len(busy)))
+    if unv_unknown:
+        parts.append(tr("idx_read_err"))
     return " · ".join(parts) if parts else tr("drawer_none_stat")
 
 
@@ -10475,8 +10590,9 @@ def tui_provider_scope_drawer(
     st: Style,
     tr: Translator,
 ) -> bool:
-    """Full-screen shared scope drawer for one Provider; returns True if scopes changed."""
+    """Full-screen shared scope drawer for one Provider; commits on Enter and discards on Esc/q."""
     initial_scopes = set(pref.scopes)
+    draft_scopes = set(pref.scopes)
     cursor = 0
     note_keys = {
         "antigravity": "drawer_note_agy",
@@ -10488,8 +10604,8 @@ def tui_provider_scope_drawer(
         ("antigravity", "superseded"): "auto_super_desc",
         ("antigravity", "unknown"): "auto_unknown_desc",
         ("antigravity", "index"): "auto_index_desc",
-        ("claude", "deleted"): "auto_claude_desc_deleted",
-        ("claude", "superseded"): "auto_claude_desc_forks",
+        ("claude", "deleted"): "scope_claude_del_desc",
+        ("claude", "superseded"): "scope_claude_super_desc",
         ("pi", "deleted"): "auto_pi_del_desc",
     }
 
@@ -10507,21 +10623,21 @@ def tui_provider_scope_drawer(
         ]
         lbl_w = max(display_width(tr(sd.label_key)) for sd in defs) if defs else 8
         for idx, sd in enumerate(defs):
-            on = sd.key in pref.scopes
+            on = sd.key in draft_scopes
             is_cur = idx == cursor
             dot = (st.accent_bold("●") if is_cur else st.green("●")) if on else (st.accent("○") if is_cur else st.dim("○"))
             lbl = (st.accent_bold if is_cur else (st.hi if on else st.subtle))(pad_right(tr(sd.label_key), lbl_w))
             if auto_mode:
                 right_raw = tr(auto_desc_keys.get((spec.key, sd.key), sd.desc_key))
             else:
-                right_raw = _drawer_scope_stat(spec, sd, rep_list, snap, tr)
+                right_raw = _drawer_scope_stat(spec, sd, rep_list, snap, tr, enabled=pref.enabled)
             avail_r = max(8, body_w - lbl_w - 6)
             right = (st.soft if is_cur else st.subtle)(truncate_width(right_raw, avail_r))
             gap = " " * max(2, body_w - 2 - lbl_w - display_width(right))
             buf.append(box_focus_row(st, f"{dot} {lbl}{gap}{right}", inner_w, focused=is_cur))
 
         buf.append(box_row(st, "", inner_w))
-        if not pref.scopes:
+        if not draft_scopes:
             for wl in wrap_display_lines("⚠ " + tr("drawer_empty_warn"), body_w):
                 buf.append(box_row(st, st.yellow(wl), inner_w))
         note_k = note_keys.get(spec.key)
@@ -10531,7 +10647,7 @@ def tui_provider_scope_drawer(
         buf.extend([box_bottom(st, inner_w), ""])
         footer_lines = format_footer_lines(
             st,
-            [("↑↓", tr("k_move")), ("Space", tr("k_toggle")), ("Enter / Esc", tr("k_back")), ("l", tr("k_lang"))],
+            [("↑↓", tr("k_move")), ("Space", tr("k_toggle")), ("Enter", tr("k_confirm")), ("Esc", tr("k_back")), ("l", tr("k_lang"))],
             width, margin="     ",
         )
         page = buf + footer_lines
@@ -10540,8 +10656,14 @@ def tui_provider_scope_drawer(
         paint_screen(page)
 
         k = read_key()
-        if k in ("enter", "esc", "q", "ctrl_c"):
-            return pref.scopes != initial_scopes
+        if k == "enter":
+            if draft_scopes != initial_scopes:
+                pref.scopes.clear()
+                pref.scopes.update(draft_scopes)
+                return True
+            return False
+        if k in ("esc", "q", "ctrl_c"):
+            return False
         if k == "l":
             tr.toggle_and_save()
         elif k in ("up", "k") and defs:
@@ -10550,10 +10672,10 @@ def tui_provider_scope_drawer(
             cursor = (cursor + 1) % len(defs)
         elif k == "space" and defs:
             sk = defs[cursor].key
-            if sk in pref.scopes:
-                pref.scopes.remove(sk)
+            if sk in draft_scopes:
+                draft_scopes.remove(sk)
             else:
-                pref.scopes.add(sk)
+                draft_scopes.add(sk)
 
 
 def _render_home_card(
@@ -10726,6 +10848,8 @@ def can_prune_summaries_now(
         return False, 0, "staging"
     if any(rep.staging_error and _has_blocked_idx(rep) for rep in reports):
         return False, 0, "staging_err"
+    if any(rep.index is not None and rep.index.summaries_read_error and (not only_cleaned or bool(chosen_by_root.get(rep.root))) for rep in reports):
+        return False, 0, "read_err"
     return False, 0, None
 
 
@@ -10815,6 +10939,10 @@ def run_interactive_menu(
         else:
             agy_pref = TuiProviderPref(True, agy_scopes)
 
+        any_explicit_prov_cli = bool(
+            getattr(args, "enable", None) or getattr(args, "disable", None)
+            or cli_claude is not None or _resolved_pi_arg(args) is not None
+        )
         if "claude" in cli_disabled_keys:
             cld_pref = TuiProviderPref(False, {"superseded"})
         elif init_claude_scope is not None:
@@ -10823,7 +10951,7 @@ def run_interactive_menu(
             cld_pref = TuiProviderPref(cli_claude != "off", set(_claude_str_to_scopes(cli_claude)) or {"superseded"})
         elif "claude" in saved_provs:
             cld_pref = TuiProviderPref(saved_provs["claude"].enabled, set(saved_provs["claude"].scopes))
-        elif (has_claude or claude_hint_available) and not has_agy:
+        elif (not any_explicit_prov_cli) and (has_claude or claude_hint_available) and agy_pref.enabled and not has_agy:
             cld_pref = TuiProviderPref(True, {"superseded"})
         else:
             cld_pref = TuiProviderPref(False, {"superseded"})
@@ -10984,6 +11112,7 @@ def run_interactive_menu(
         or getattr(args, "disable", None)
         or getattr(args, "include_superseded", False)
         or getattr(args, "include_unknown", False)
+        or getattr(args, "prune_summaries", False)
     )
 
     def persist_prefs_or_notice() -> None:
@@ -10994,7 +11123,10 @@ def run_interactive_menu(
             save_tui_providers(prefs)
 
     def run_and_refresh(
-        chosen: List[SessionRecord], do_prune: bool, only_cleaned: bool
+        chosen: List[SessionRecord],
+        do_prune: bool,
+        only_cleaned: bool,
+        allowed_orphan_ids: Optional[Dict[Path, Set[str]]] = None,
     ) -> Tuple[Optional[CleanupOutcome], Optional[int]]:
         nonlocal cursor, status_notice, executed_any, last_rc
         idx_mode = "none" if not do_prune else ("only_cleaned" if only_cleaned else "include_orphans")
@@ -11008,6 +11140,7 @@ def run_interactive_menu(
             skip_lsof=args.skip_lsof, min_age_hours=args.min_age,
             home_overrides=home_ovs, st=st, tr=tr,
             on_progress=paint_stage,
+            allowed_orphan_ids=allowed_orphan_ids,
         )
         executed_any = True
         session_stdout.extend(outcome.stdout_lines)
@@ -11115,7 +11248,19 @@ def run_interactive_menu(
                 try:
                     paint_stage(tr("stage_refresh"))
                     reload_plan()
-                    status_notice = ("info", tr("notice_refreshed"))
+                    first_err = next(
+                        (
+                            r.scan_error or r.owner_mismatch_error or (tr("pi_probe_warn", err=r.provider) if r.probe_failed else "")
+                            for r in reports
+                            if prefs.get(r.provider, TuiProviderPref(False, set())).enabled
+                            and (r.scan_error or r.owner_mismatch_error or r.probe_failed)
+                        ),
+                        "",
+                    )
+                    if first_err:
+                        status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(first_err)))
+                    else:
+                        status_notice = ("info", tr("notice_refreshed"))
                 except KeyboardInterrupt:
                     session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
                     fatal_rc = 130
@@ -11160,13 +11305,18 @@ def run_interactive_menu(
                             fail_contract(exc)
                             fatal_rc = 2
                             break
+                        except Exception as exc:
+                            pref.enabled = False
+                            add_diag(format_diag(exc))
+                            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
                         finally:
                             _flush_tty_input()
                     elif not pref.enabled:
                         reports = [r for r in reports if r.provider != spec.key]
                         loaded_provs.discard(spec.key)
                     snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
-                    persist_prefs_or_notice()
+                    if status_notice is None:
+                        persist_prefs_or_notice()
                 elif k == "enter":
                     p_reps = [r for r in reports if r.provider == spec.key]
                     changed = tui_provider_scope_drawer(
@@ -11215,7 +11365,7 @@ def run_interactive_menu(
                             status_notice = ("warn", tr("notice_no_clean"))
                         continue
                     # Index-only flow when Antigravity "index" scope is enabled and no sessions are eligible.
-                    if snap.prunable_orphan_cnt == 0 and (snap.busy_orphan_cnt > 0 or snap.unverified_orphan_cnt > 0):
+                    if snap.orphan_summary_cnt > 0 or snap.summaries_read_errors:
                         try:
                             paint_stage(tr("stage_refresh"))
                             reload_plan()
@@ -11318,7 +11468,14 @@ def run_interactive_menu(
                     status_notice = ("muted", tr("notice_cancelled"))
                 continue
 
-            show_res, fatal_rc = run_and_refresh(chosen, confirmed_prune, only_cleaned_mode)
+            confirmed_orphans: Optional[Dict[Path, Set[str]]] = None
+            if confirmed_prune and not only_cleaned_mode:
+                confirmed_orphans = {
+                    rep.root.resolve(): set(rep.index.orphan_summary_ids)
+                    for rep in reports
+                    if rep.provider == "antigravity" and rep.root in snap.ready_acps and rep.index is not None
+                }
+            show_res, fatal_rc = run_and_refresh(chosen, confirmed_prune, only_cleaned_mode, allowed_orphan_ids=confirmed_orphans)
             if fatal_rc is not None:
                 break
             if show_res is not None:
@@ -11403,6 +11560,7 @@ def _index_candidates(rep: ProfileReport, cleaned: Set[str], only_cleaned: bool)
 def _index_jobs(
     t3_home: Path, cleaned: Dict[Path, Set[str]], tr: Translator, *,
     only_cleaned: bool, min_age_hours: float, min_rows: int = 0,
+    allowed_orphan_ids: Optional[Dict[Path, Set[str]]] = None,
 ) -> Iterable[Tuple[ProfileReport, List[str], bool]]:
     def scan(focus: Optional[Set[Path]] = None) -> Dict[Path, ProfileReport]:
         _, reports = build_plan(
@@ -11422,6 +11580,9 @@ def _index_jobs(
         if idx is None or not idx.summaries_db_exists or (only_cleaned and not here):
             continue
         ids = _index_candidates(rep, here, only_cleaned)
+        if allowed_orphan_ids is not None and not only_cleaned:
+            # Never expand beyond confirmed pre-existing orphan IDs; freshly cleaned sessions remain allowed.
+            ids &= allowed_orphan_ids.get(path.resolve(), set()) | here
         if not ids and not idx.summaries_read_error:
             continue
         if not here and len(ids) < min_rows:  # each prune leaves a full database backup in the Trash
@@ -11439,6 +11600,8 @@ def _index_jobs(
                 if not ids and not (idx and idx.summaries_read_error):
                     continue
                 ids.intersection_update(_index_candidates(rep, here, only_cleaned))
+                if allowed_orphan_ids is not None and not only_cleaned:
+                    ids &= allowed_orphan_ids.get(path.resolve(), set()) | here
         yield rep, sorted(ids), len(initial) > 1
         rescan = True
 
@@ -11515,6 +11678,7 @@ def _run_cleanup_locked(
     index_prune_mode: Optional[str] = None,
     claude_home: Optional[Path] = None,
     home_overrides: Optional[Dict[str, Path]] = None,
+    allowed_orphan_ids: Optional[Dict[Path, Set[str]]] = None,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> CleanupOutcome:
     out = CleanupOutcome()
@@ -11754,6 +11918,7 @@ def _run_cleanup_locked(
                     min_age_hours=min_age_hours, st=st, tr=tr, out=out,
                     notify=notify, add_ok=add_ok, add_warn=add_warn,
                     add_err=add_err, record_diag=record_diag,
+                    allowed_orphan_ids=allowed_orphan_ids,
                 ):
                     interrupted = True
 
@@ -12188,6 +12353,20 @@ def _stop_auto_job() -> None:
     raise RuntimeError("the job is still loaded")
 
 
+def _load_auto_pinned_homes(config_dir: Path) -> Dict[str, str]:
+    """Read previously pinned provider home paths preserved across auto-clean off/on cycles."""
+    try:
+        raw = json.loads((config_dir / "schedule-homes.json").read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: v for k, v in raw.items()
+            if k in ("claude", "pi") and isinstance(v, str) and v.strip() and os.path.isabs(v)
+        }
+    except (OSError, ValueError, TypeError, RecursionError):
+        return {}
+
+
 def enable_auto_clean(
     settings: AutoSettings,
     t3_home: Path,
@@ -12204,34 +12383,44 @@ def enable_auto_clean(
         raise ValueError(scope_err)
     verify_t3_contract(t3_home / "userdata")
     existing_job = read_auto_job()
+    saved_homes = _load_auto_pinned_homes(existing_job.config_dir)
+    if existing_job.config_dir != _auto_config_dir():
+        for k, v in _load_auto_pinned_homes(_auto_config_dir()).items():
+            saved_homes.setdefault(k, v)
     pinned_claude: Optional[Path] = None
     if settings.claude != "off" or claude_home is not None:
         eff_claude = claude_home
-        if eff_claude is None and not os.environ.get("CLAUDE_CONFIG_DIR", "").strip():
-            prev_c = _auto_cmd_opt(existing_job.command, "--claude-home")
+        if eff_claude is None:
+            prev_c = _auto_cmd_opt(existing_job.command, "--claude-home") or saved_homes.get("claude")
             if prev_c:
                 eff_claude = Path(prev_c)
         pinned_claude, _ = resolve_claude_home(t3_home, eff_claude)
     pinned_pi: Optional[Path] = None
     if settings.pi_enabled or pi_home is not None:
         eff_pi = pi_home
-        if eff_pi is None and not os.environ.get("PI_CODING_AGENT_DIR", "").strip():
-            prev_p = _auto_cmd_opt(existing_job.command, "--pi-home")
+        if eff_pi is None:
+            prev_p = _auto_cmd_opt(existing_job.command, "--pi-home") or saved_homes.get("pi")
             if prev_p:
                 eff_pi = Path(prev_p)
         resolved_pi, pi_err, _ = resolve_pi_home(t3_home, eff_pi)
         if pi_err is not None:
             raise ContractError(pi_err, diag=format_diag(code="pi_config"))
         pinned_pi = resolved_pi.resolve() if resolved_pi.exists() else resolved_pi
+    new_homes = dict(saved_homes)
+    if pinned_claude is not None:
+        new_homes["claude"] = str(pinned_claude)
+    if pinned_pi is not None:
+        new_homes["pi"] = str(pinned_pi)
     command = _auto_command(t3_home, claude_home=pinned_claude, pi_home=pinned_pi)
     if any(CTRL_CHAR_RE.search(a) for a in command + list(_auto_env().values())):
         raise RuntimeError(tr("auto_err_path"))
     was_active, detail = _auto_job_active()
     if was_active is None:  # neither the change nor its rollback could be trusted
         raise RuntimeError(detail)
-    files = _auto_job_files() + [_auto_config_dir() / "schedule.json"]
+    homes_path = _auto_config_dir() / "schedule-homes.json"
+    files = _auto_job_files() + [_auto_config_dir() / "schedule.json", homes_path]
     previous = [p.read_bytes() if p.exists() else None for p in files]
-    had_job_files = any(d is not None for d in previous[:-1])
+    had_job_files = any(d is not None for d in previous[:-2])
     wants_link = (files[1].parent / "timers.target.wants" / files[1].name) if platform_family() == "linux" else None
     had_wants = wants_link is not None and os.path.lexists(wants_link)
     try:
@@ -12239,6 +12428,8 @@ def enable_auto_clean(
             path.parent.mkdir(parents=True, exist_ok=True)
             _replace_file(path, data)
         _write_auto_json("schedule.json", settings.to_v2_dict())
+        if new_homes:
+            _write_auto_json("schedule-homes.json", new_homes)
         _start_auto_job()
     except BaseException as exc:
         lost = ""
@@ -12638,11 +12829,10 @@ def run_schedule_command(
 
 def _auto_settings_to_prefs(s: AutoSettings) -> Dict[str, TuiProviderPref]:
     agy_s = {k for k, on in (("deleted", s.antigravity_deleted), ("superseded", s.superseded), ("unknown", s.unknown), ("index", s.index)) if on}
-    cld_s = {k for k, on in (("deleted", bool(s.claude_deleted)), ("superseded", bool(s.claude_superseded))) if on}
     if s.claude != "off":
         cld_s = set(_claude_str_to_scopes(s.claude))
-    elif not cld_s:
-        cld_s = {"superseded"}
+    else:
+        cld_s = {k for k, on in (("deleted", bool(s.claude_deleted)), ("superseded", bool(s.claude_superseded))) if on}
     pi_s = {"deleted"} if s.pi_deleted else set()
     return {
         "antigravity": TuiProviderPref(s.antigravity_enabled, agy_s),
@@ -12667,6 +12857,15 @@ def _apply_prefs_to_auto_settings(draft: AutoSettings, prefs: Dict[str, TuiProvi
     draft.pi_deleted = "deleted" in pp.scopes
 
 
+def _validate_auto_draft_prefs(prefs: Dict[str, TuiProviderPref]) -> Optional[str]:
+    if not any(p.enabled for p in prefs.values()):
+        return "no provider enabled"
+    for pkey, p in prefs.items():
+        if p.enabled and not p.scopes:
+            return f"{pkey} enabled with empty scope"
+    return None
+
+
 def tui_auto_clean(
     t3_home: Path,
     st: Style,
@@ -12680,8 +12879,9 @@ def tui_auto_clean(
     job = read_auto_job()
     loaded = _auto_settings_or_none(job.config_dir)
     saved = loaded or AutoSettings()
+    saved_prefs = _auto_settings_to_prefs(saved)
     draft = AutoSettings(**vars(saved))
-    draft_prefs = _auto_settings_to_prefs(draft)
+    draft_prefs = {k: TuiProviderPref(v.enabled, set(v.scopes)) for k, v in saved_prefs.items()}
     cursor, error = 0, ""
 
     def step_global(key: str, delta: int) -> None:
@@ -12719,9 +12919,19 @@ def tui_auto_clean(
         inner_w = width - 6
         body_w = inner_w - 4
 
-        state_lbl = {"off": st.subtle, "on": st.green}.get(job.state, st.yellow)(("" if job.state == "off" else "● ") + _auto_state_text(job, tr))
-        if draft != saved:
+        is_dirty = (
+            draft_prefs != saved_prefs
+            or draft.mode != saved.mode
+            or draft.time != saved.time
+            or draft.every != saved.every
+            or draft.ignore_cooldown != saved.ignore_cooldown
+        )
+        if job.state == "on" and loaded is None and not is_dirty:
+            state_lbl = st.yellow("● " + tr("auto_bad"))
+        elif is_dirty:
             state_lbl = st.yellow(tr("auto_dirty"))
+        else:
+            state_lbl = {"off": st.subtle, "on": st.green}.get(job.state, st.yellow)(("" if job.state == "off" else "● ") + _auto_state_text(job, tr))
         info = [_auto_last_line(job.config_dir, tr)]
         err_line = _auto_last_error_line(job.config_dir, tr)
         if err_line:
@@ -12790,6 +13000,13 @@ def tui_auto_clean(
             pref = draft_prefs[pkey]
             if k in ("space", "left", "right"):
                 pref.enabled = not pref.enabled
+                if pref.enabled and not pref.scopes:
+                    if pkey == "claude":
+                        pref.scopes.add("superseded")
+                    elif pkey == "pi":
+                        pref.scopes.add("deleted")
+                    elif pkey == "antigravity":
+                        pref.scopes.update({"deleted", "index"})
                 error = ""
             elif k == "enter":
                 tui_provider_scope_drawer(sp, pref, auto_mode=True, st=st, tr=tr)
@@ -12804,6 +13021,9 @@ def tui_auto_clean(
                     if cur_key == "stop":
                         disable_auto_clean()
                         return "info", tr("auto_stopped")
+                    if _validate_auto_draft_prefs(draft_prefs) is not None:
+                        error = tr("auto_err_no_scope")
+                        continue
                     _apply_prefs_to_auto_settings(draft, draft_prefs)
                     if draft.validate_scopes() is not None:
                         error = tr("auto_err_no_scope")
@@ -14327,7 +14547,7 @@ def parse_min_age(raw: str) -> float:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="t3-session-cleaner",
-        description="Safely preview, select, and clean orphaned Antigravity and Claude Code sessions left by T3 Code (macOS & Linux).",
+        description="Safely preview, select, and clean orphaned Antigravity, Claude Code, and Pi sessions left by T3 Code (macOS & Linux).",
         epilog="Exit codes: 0 = success, 1 = runtime error, 2 = fail-closed schema/safety check refused.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -14578,18 +14798,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pi_acc = access_map["pi"]
             has_claude_hint = (not cld_acc.explicit_disable) and (_state_has_claude(state) or (claude_home is not None))
             saved_provs = load_saved_tui_providers(allow_legacy_claude=has_claude_hint)
+            explicit_enable_set = set(args.enable or ())
+            any_explicit_prov_cli = bool(
+                args.enable or args.disable or _resolved_claude_arg(args) is not None or _resolved_pi_arg(args) is not None
+            )
 
-            agy_scopes_def = {"deleted", "index"}
+            agy_scopes_init = set(saved_provs["antigravity"].scopes) if "antigravity" in saved_provs else {"deleted", "index"}
             if args.include_superseded:
-                agy_scopes_def.add("superseded")
+                agy_scopes_init.add("superseded")
             if args.include_unknown:
-                agy_scopes_def.add("unknown")
+                agy_scopes_init.add("unknown")
+            if args.prune_summaries:
+                agy_scopes_init.add("index")
             if agy_acc.explicit_disable:
-                agy_pref = TuiProviderPref(False, agy_scopes_def)
-            elif "antigravity" in saved_provs and not (args.include_superseded or args.include_unknown):
-                agy_pref = TuiProviderPref(saved_provs["antigravity"].enabled, set(saved_provs["antigravity"].scopes))
+                agy_pref = TuiProviderPref(False, agy_scopes_init)
+            elif "antigravity" in explicit_enable_set or args.include_superseded or args.include_unknown or args.prune_summaries:
+                agy_pref = TuiProviderPref(True, agy_scopes_init)
+            elif "antigravity" in saved_provs:
+                agy_pref = TuiProviderPref(saved_provs["antigravity"].enabled, agy_scopes_init)
             else:
-                agy_pref = TuiProviderPref(True, agy_scopes_def)
+                agy_pref = TuiProviderPref(True, agy_scopes_init)
 
             agy_reports: List[ProfileReport] = []
             if agy_pref.enabled:
@@ -14610,7 +14838,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cld_pref = TuiProviderPref(True, set(cld_acc.scopes) or {"superseded"})
             elif "claude" in saved_provs:
                 cld_pref = TuiProviderPref(saved_provs["claude"].enabled, set(saved_provs["claude"].scopes))
-            elif has_claude_hint and not agy_reports:
+            elif (not any_explicit_prov_cli) and has_claude_hint and agy_pref.enabled and not agy_reports:
                 cld_pref = TuiProviderPref(True, {"superseded"})
             else:
                 cld_pref = TuiProviderPref(False, {"superseded"})

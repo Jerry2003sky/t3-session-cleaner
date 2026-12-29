@@ -1475,8 +1475,8 @@ class TestPiCleanup(unittest.TestCase):
 
         # (1) Bilingual 74x20, 80x24, 100x36: parallel Provider rows, divider preservation, Space lazy-scan, Scope Drawer
         for lang, clean_lbl, pi_note, empty_lbl, pi_total_hint, cl_total_hint in (
-            ("zh", "清理可清项", "旧版为 T3 回滚目标永久受保护", "未选范围", "5 项", "7 项"),
-            ("en", "Clean eligible", "Superseded Pi files are protected rollback targets", "No scope", "5", "7"),
+            ("zh", "清理可清项", "旧版为 T3 回滚目标永久受保护", "未选范围", "5 个会话", "7 个会话"),
+            ("en", "Clean eligible", "Superseded Pi files are protected rollback targets", "No scope", "5 sessions", "7 sessions"),
         ):
             for cols, rows in ((74, 20), (80, 24), (100, 36)):
                 cfg_file = self.cfg_home / "t3-session-cleaner" / "config.json"
@@ -1589,6 +1589,83 @@ class TestPiCleanup(unittest.TestCase):
         self.assertTrue(p_act.exists(), "Active Pi session must remain untouched")
         self.assertTrue(p_sup.exists(), "Superseded Pi rollback target must remain untouched")
         self.assertTrue((acp / "conversations" / f"{u_ag_del}.db").exists(), "Disabled Antigravity session must remain untouched")
+
+        # (5) Review #3 regressions:
+        #     (a) Mixed 3-provider env with --disable antigravity --pi deleted MUST NOT auto-enable or scan Claude!
+        cfg_file.unlink(missing_ok=True)
+        q_keys = iter(["q"])
+        with mock.patch.object(mod, "build_claude_plan", side_effect=AssertionError("Claude must not be scanned")), \
+                mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(q_keys)):
+            rc_no_cl = mod.main([
+                "-i", "--t3-home", str(t3), "--claude-home", str(cl_h), "--pi-home", str(pi_h),
+                "--disable", "antigravity", "--pi", "deleted", "--skip-lsof", "--lang", "en",
+            ])
+        self.assertEqual(rc_no_cl, 0)
+
+        #     (b) Scope Drawer Esc discards edits without mutating pref.scopes!
+        pref_esc = mod.TuiProviderPref(True, {"deleted", "index"})
+        esc_keys = iter(["down", "space", "esc"])
+        with mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(esc_keys)):
+            changed_esc = mod.tui_provider_scope_drawer(
+                mod.ANTIGRAVITY_SPEC, pref_esc, auto_mode=False, st=mod.Style(False), tr=mod.Translator("en"),
+            )
+        self.assertFalse(changed_esc)
+        self.assertEqual(pref_esc.scopes, {"deleted", "index"})
+
+        #     (c) Corrupt tui_providers["claude"] MUST NOT reactivate legacy tui_claude="all"!
+        cfg_file.write_text(json.dumps({
+            "lang": "en",
+            "tui_claude": "all",
+            "tui_providers": {
+                "antigravity": {"enabled": True, "deleted": True, "superseded": False, "unknown": False, "index": True},
+                "claude": {"enabled": False, "deleted": 0, "superseded": True},
+                "pi": {"enabled": False, "deleted": True},
+            },
+        }), encoding="utf-8")
+        loaded_corrupt_cl = mod.load_saved_tui_providers(allow_legacy_claude=True)
+        self.assertNotIn("claude", loaded_corrupt_cl)
+
+        #     (d) 74x20 worst-case 3-provider + SSH confirm page MUST fit <= 20 rows without scrolling!
+        worst_sessions = [
+            mod.SessionRecord("antigravity", prof, acp, u_ag_del, u_ag_del, "DELETED", "@note_deleted_on:12-20", "AG 1", [acp / "conversations" / f"{u_ag_del}.db"], 2048, old_ts, too_recent=True, selected=True),
+            mod.SessionRecord("antigravity", prof, acp, u_ag_act, u_ag_act, "DELETED", "@note_deleted_on:12-20", "AG 2", [acp / "conversations" / f"{u_ag_act}.db"], 2048, old_ts, selected=True),
+            mod.SessionRecord("claude", "Claude Code", cl_h, u_cl_del, u_cl_del, "DELETED", "@note_deleted_on:12-20", "CL Del", [cl_proj / f"{u_cl_del}.jsonl"], 1024, old_ts, selected=True),
+            mod.SessionRecord("claude", "Claude Code", cl_h, u_cl_act, u_cl_act, "SUPERSEDED", "@note_claude_fork", "CL Fork", [cl_proj / f"{u_cl_act}.jsonl"], 1024, old_ts, selected=True),
+            mod.SessionRecord("pi", "Pi", pi_h, str(p_del), u_pi_del, "DELETED", "@note_deleted_on:12-20", "Pi Del", [p_del], 1024, old_ts, selected=True),
+        ]
+        for lang_w in ("zh", "en"):
+            worst_painted: List[List[str]] = []
+            with mock.patch.object(mod, "_REMOTE_SSH_ACTIVE", True), \
+                    mock.patch.object(mod, "_REMOTE_SSH_TARGET", "very-long-user@very-long-remote-gpu-server.example.internal"), \
+                    mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                    mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: worst_painted.append(list(buf))), \
+                    mock.patch.object(mod, "read_key", return_value="esc"):
+                mod.tui_confirm_cleanup(
+                    worst_sessions, prune_summaries=True, orphan_summary_count=3, extra_orphan_count=2,
+                    can_toggle_prune=True, skipped_busy_summaries=4,
+                    t3_home=Path("/very/long/nested/remote/workspace/path/t3-code-home-dir"),
+                    min_age_hours=24.0, show_profile=True, st=mod.Style(False), tr=mod.Translator(lang_w),
+                )
+            self.assertLessEqual(len(worst_painted[-1]), 20, f"[{lang_w}] confirm overflowed 20 rows: {len(worst_painted[-1])}")
+            assert_aligned("\n".join(worst_painted[-1]), 74, 20, f"worst-confirm-{lang_w}-74x20")
+
+        #     (e) All-disabled -n prints empty-provider message (not Antigravity missing), and 74-col header keeps meta!
+        buf_all_off = io.StringIO()
+        with mock.patch.object(mod, "_term_size", return_value=(74, 24)), redirect_stdout(buf_all_off):
+            rc_off = mod.main([
+                "--t3-home", str(t3), "-n", "--no-color", "--lang", "en",
+                "--disable", "antigravity", "--disable", "claude", "--disable", "pi",
+            ])
+        self.assertEqual(rc_off, 0)
+        self.assertIn("No providers enabled.", buf_all_off.getvalue())
+        self.assertIn("Cooldown 24h", buf_all_off.getvalue())
+        self.assertNotIn("No Antigravity profiles found", buf_all_off.getvalue())
 
 
 if __name__ == "__main__":
