@@ -1384,7 +1384,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("aaaa1111", r.stdout)
         self.assertIn("cccc3333", r.stderr)
-        self.assertIn("moved 1 session(s) to Trash, freed 4.0 KB.", r.stdout)
+        self.assertIn("moved 1 session(s) (4.0 KB) to Trash; empty Trash to free space.", r.stdout)
         self.assertNotIn("moved 2 session(s)", r.stdout)
         for acp in acps:
             c = sqlite3.connect(acp / "conversation_summaries.db")
@@ -1952,7 +1952,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         home_mid = strip_ansi(caps[3].split("\x1b[H")[-1])
         self.assertIn("无残留文件", home_mid)
         self.assertIn("2 条索引", home_mid)
-        self.assertIn("并同步清理 1 条索引", home_mid)
+        self.assertIn("清理 1 条索引", home_mid)
         self.assertBoxAligned(caps[3], 92, "deep-mid-zh")
 
         home_end = strip_ansi(caps[5].split("\x1b[H")[-1])
@@ -9427,7 +9427,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             cols=92,
             rows=26,
             steps=[
-                (b"\r", "确认清理"),
+                (b"\r", "移入废纸篓 · 1 个会话"),
                 confirm_and_spam_keys,
                 (b"r", "已重新扫描磁盘与运行状态"),
                 b"q",
