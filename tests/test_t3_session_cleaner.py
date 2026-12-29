@@ -777,6 +777,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         acps, _ = make_fixture(t, del_sizes=())
         acp = acps[0]
         db = t / "userdata" / "statev2.sqlite"
+        (t / "userdata" / "settings.json").write_text(
+            json.dumps({"providerInstances": {"work-gemini": {"driver": "antigravity", "enabled": True}}}),
+            encoding="utf-8",
+        )
         conn = sqlite3.connect(db)
 
         now_iso = iso_utc_ago(0.1)
@@ -8358,6 +8362,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         acps, _ = make_fixture(t, del_sizes=())
         acp = acps[0]
         db = t / "userdata" / "statev2.sqlite"
+        (t / "userdata" / "settings.json").write_text(
+            json.dumps({"providerInstances": {"work-gemini": {"driver": "antigravity", "enabled": True}}}),
+            encoding="utf-8",
+        )
 
         u_bound = "bbbbbbbb-1111-1111-1111-000000000001"
         u_bound_child = "bbbbbbbb-1111-1111-1111-000000000002"
@@ -8486,11 +8494,126 @@ class TestT3SessionCleaner(unittest.TestCase):
         with self.assertRaises(mod.ContractError):
             mod.build_plan(t_cb, include_superseded=True, include_unknown=False, min_age_hours=0, skip_lsof=True)
 
+        # (3) Nested driver conflict (nativeTaskRef.driver / nativeThreadRef.driver), unrecognized driver (antigravity-v2),
+        #     orphan native-thread: row, title UUID not disarming breaker, and live conflict still setting has_live_agy.
+        t_nest = self.root / "t_nested_attr"
+        acps_n, _ = make_fixture(t_nest, del_sizes=())
+        acp_n = acps_n[0]
+        db_n = t_nest / "userdata" / "statev2.sqlite"
+        u_sub_nest = "abababab-1111-4111-8111-000000000001"
+        u_att_poison = "abababab-1111-4111-8111-000000000002"
+        u_att_nest = "abababab-1111-4111-8111-000000000003"
+        u_unrec = "abababab-1111-4111-8111-000000000004"
+        u_orphan_pt = "abababab-1111-4111-8111-000000000005"
+        u_live_unk_claude = "abababab-1111-4111-8111-000000000006"
+        cn = sqlite3.connect(db_n)
+        cn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-nd", "Nested Del", "custom-n", "custom-n", None, old_iso))
+        # subagents row has top driver=antigravity vs nested nativeTaskRef.driver=claudeAgent -> conflict poisons custom-n!
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            ("t-nd", "custom-n", json.dumps({
+                "driver": "antigravity",
+                "providerInstanceId": "custom-n",
+                "childSessionId": u_sub_nest,
+                "nativeTaskRef": {"driver": "claudeAgent", "nativeId": "call_x"},
+            })),
+        )
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-nd", "custom-n", json.dumps({"nativeThreadId": u_att_poison})),
+        )
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-nd", "antigravity", json.dumps({
+                "driver": "antigravity",
+                "nativeThreadId": u_att_nest,
+                "nativeThreadRef": {"driver": "claudeAgent", "nativeId": u_att_nest},
+            })),
+        )
+        # Unrecognized driver 'antigravity-v2' on deleted thread must protect only (never UNKNOWN / empty-shell).
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-nd", "future-inst", "pt:unrec", json.dumps({
+                "driver": "antigravity-v2",
+                "nativeThreadRef": {"driver": "antigravity-v2", "nativeId": u_unrec},
+            })),
+        )
+        # Orphan provider_threads (missing thread row) with only native-thread:<uuid> in provider_thread_id.
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-missing-row", "antigravity", f"native-thread:{u_orphan_pt}", json.dumps({"driver": "antigravity"})),
+        )
+        # Active thread with unmapped custom instance referencing u_live_unk_claude ALSO deleted by a Claude thread.
+        cn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-unk-live", "Unk Live", "mystery-x", "mystery-x", None, None))
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-unk-live", "mystery-x", "pt:unk-live", json.dumps({"nativeThreadRef": {"nativeId": u_live_unk_claude}})),
+        )
+        cn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-c-del2", "Claude Del2", "claudeAgent", "claudeAgent", None, old_iso))
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-c-del2", "claudeAgent", "pt:c-del2", json.dumps({"driver": "claudeAgent", "nativeThreadRef": {"driver": "claudeAgent", "nativeId": u_live_unk_claude}})),
+        )
+        cn.commit()
+        cn.close()
+
+        sn = sqlite3.connect(acp_n / "conversation_summaries.db")
+        for uid in (u_sub_nest, u_att_poison, u_att_nest, u_unrec, u_orphan_pt):
+            sn.execute("INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, step_count) VALUES (?, '', 0)", (uid,))
+        sn.commit()
+        sn.close()
+        state_n, reps_n = mod.build_plan(t_nest, include_superseded=True, include_unknown=True, min_age_hours=24, skip_lsof=True)
+        for uid in (u_sub_nest, u_att_poison, u_att_nest, u_unrec, u_orphan_pt):
+            self.assertIn(uid, state_n.active_uuids)
+            self.assertNotIn(uid, state_n.deleted_uuids)
+            self.assertNotIn(uid, reps_n[0].index.orphan_summary_ids)
+        self.assertIn(u_live_unk_claude, state_n.claude_pending_uuids)
+        self.assertNotIn(u_live_unk_claude, state_n.claude_deleted_uuids)
+
+        # (4) Free-text title UUID must NOT disarm Antigravity breaker, and conflicting live row still sets has_live_agy.
+        t_brk2 = self.root / "t_brk_title"
+        acps_b2, _ = make_fixture(t_brk2, del_sizes=(1024,))
+        acp_b2 = acps_b2[0]
+        u_title_disk = "cdcdcdcd-1111-4111-8111-000000000001"
+        (acp_b2 / "conversations" / f"{u_title_disk}.db").write_bytes(b"T" * 512)
+        cb2 = sqlite3.connect(t_brk2 / "userdata" / "statev2.sqlite")
+        cb2.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET provider_thread_id=?, payload_json=? WHERE thread_id='t-act'",
+            ("pt:no-native", json.dumps({"driver": "antigravity", "nativeMetadata": {"title": f"mentions {u_title_disk}"}})),
+        )
+        cb2.commit()
+        cb2.close()
+        with self.assertRaises(mod.ContractError):
+            mod.build_plan(t_brk2, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+
+        # Conflicting custom instance (row driver=antigravity vs settings.json driver=codex) still triggers breaker!
+        t_brk3 = self.root / "t_brk_conflict"
+        make_fixture(t_brk3, del_sizes=(1024,))
+        (t_brk3 / "userdata" / "settings.json").write_text(
+            json.dumps({"providerInstances": {"work": {"driver": "codex", "enabled": True}}}),
+            encoding="utf-8",
+        )
+        cb3 = sqlite3.connect(t_brk3 / "userdata" / "statev2.sqlite")
+        cb3.execute("UPDATE orchestration_v2_projection_threads SET default_provider='work', provider_instance_id='work' WHERE thread_id='t-act'")
+        cb3.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET provider='work', provider_thread_id='pt:work', payload_json=? WHERE thread_id='t-act'",
+            (json.dumps({"driver": "antigravity", "providerInstanceId": "work", "nativeThreadRef": {"driver": "antigravity", "nativeId": "dededede-1111-4111-8111-000000000001"}}),),
+        )
+        cb3.commit()
+        cb3.close()
+        self.assertTrue(mod.load_t3_state(t_brk3 / "userdata" / "statev2.sqlite").has_live_antigravity_threads)
+        with self.assertRaises(mod.ContractError):
+            mod.build_plan(t_brk3, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+
     def test_purged_subagents_swarm_worker_stays_deleted(self):
         t = self.root / "t_purged_swarm"
         acps, _ = make_fixture(t, del_sizes=())
         acp = acps[0]
         db = t / "userdata" / "statev2.sqlite"
+        (t / "userdata" / "settings.json").write_text(
+            json.dumps({"providerInstances": {"work-gemini": {"driver": "antigravity", "enabled": True}}}),
+            encoding="utf-8",
+        )
         old_iso = iso_utc_ago(72.0)
         u_worker = "cccccccc-1111-1111-1111-000000000001"
 
@@ -8532,6 +8655,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         acps, _ = make_fixture(t, del_sizes=())
         acp = acps[0]
         db = t / "userdata" / "statev2.sqlite"
+        (t / "userdata" / "settings.json").write_text(
+            json.dumps({"providerInstances": {"work-gemini": {"driver": "antigravity", "enabled": True}}}),
+            encoding="utf-8",
+        )
         old_iso = iso_utc_ago(72.0)
 
         u_claude_live_att = "eeeeeeee-1111-1111-1111-000000000001"
@@ -8692,6 +8819,117 @@ class TestT3SessionCleaner(unittest.TestCase):
             (acp_cb / "conversations" / f"{uid}.db").write_bytes(b"C" * 1024)
         with self.assertRaises(mod.ContractError):
             mod.build_plan(t_cb, include_superseded=True, include_unknown=False, min_age_hours=0, skip_lsof=True)
+
+        # (3) Nested driver conflict (nativeTaskRef.driver / nativeThreadRef.driver), unrecognized driver (antigravity-v2),
+        #     orphan native-thread: row, title UUID not disarming breaker, and live conflict still setting has_live_agy.
+        t_nest = self.root / "t_nested_attr"
+        acps_n, _ = make_fixture(t_nest, del_sizes=())
+        acp_n = acps_n[0]
+        db_n = t_nest / "userdata" / "statev2.sqlite"
+        u_sub_nest = "abababab-1111-4111-8111-000000000001"
+        u_att_poison = "abababab-1111-4111-8111-000000000002"
+        u_att_nest = "abababab-1111-4111-8111-000000000003"
+        u_unrec = "abababab-1111-4111-8111-000000000004"
+        u_orphan_pt = "abababab-1111-4111-8111-000000000005"
+        u_live_unk_claude = "abababab-1111-4111-8111-000000000006"
+        cn = sqlite3.connect(db_n)
+        cn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-nd", "Nested Del", "custom-n", "custom-n", None, old_iso))
+        # subagents row has top driver=antigravity vs nested nativeTaskRef.driver=claudeAgent -> conflict poisons custom-n!
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)",
+            ("t-nd", "custom-n", json.dumps({
+                "driver": "antigravity",
+                "providerInstanceId": "custom-n",
+                "childSessionId": u_sub_nest,
+                "nativeTaskRef": {"driver": "claudeAgent", "nativeId": "call_x"},
+            })),
+        )
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-nd", "custom-n", json.dumps({"nativeThreadId": u_att_poison})),
+        )
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-nd", "antigravity", json.dumps({
+                "driver": "antigravity",
+                "nativeThreadId": u_att_nest,
+                "nativeThreadRef": {"driver": "claudeAgent", "nativeId": u_att_nest},
+            })),
+        )
+        # Unrecognized driver 'antigravity-v2' on deleted thread must protect only (never UNKNOWN / empty-shell).
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-nd", "future-inst", "pt:unrec", json.dumps({
+                "driver": "antigravity-v2",
+                "nativeThreadRef": {"driver": "antigravity-v2", "nativeId": u_unrec},
+            })),
+        )
+        # Orphan provider_threads (missing thread row) with only native-thread:<uuid> in provider_thread_id.
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-missing-row", "antigravity", f"native-thread:{u_orphan_pt}", json.dumps({"driver": "antigravity"})),
+        )
+        # Active thread with unmapped custom instance referencing u_live_unk_claude ALSO deleted by a Claude thread.
+        cn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-unk-live", "Unk Live", "mystery-x", "mystery-x", None, None))
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-unk-live", "mystery-x", "pt:unk-live", json.dumps({"nativeThreadRef": {"nativeId": u_live_unk_claude}})),
+        )
+        cn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)", ("t-c-del2", "Claude Del2", "claudeAgent", "claudeAgent", None, old_iso))
+        cn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            ("t-c-del2", "claudeAgent", "pt:c-del2", json.dumps({"driver": "claudeAgent", "nativeThreadRef": {"driver": "claudeAgent", "nativeId": u_live_unk_claude}})),
+        )
+        cn.commit()
+        cn.close()
+
+        sn = sqlite3.connect(acp_n / "conversation_summaries.db")
+        for uid in (u_sub_nest, u_att_poison, u_att_nest, u_unrec, u_orphan_pt):
+            sn.execute("INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, step_count) VALUES (?, '', 0)", (uid,))
+        sn.commit()
+        sn.close()
+        state_n, reps_n = mod.build_plan(t_nest, include_superseded=True, include_unknown=True, min_age_hours=24, skip_lsof=True)
+        for uid in (u_sub_nest, u_att_poison, u_att_nest, u_unrec, u_orphan_pt):
+            self.assertIn(uid, state_n.active_uuids)
+            self.assertNotIn(uid, state_n.deleted_uuids)
+            self.assertNotIn(uid, reps_n[0].index.orphan_summary_ids)
+        self.assertIn(u_live_unk_claude, state_n.claude_pending_uuids)
+        self.assertNotIn(u_live_unk_claude, state_n.claude_deleted_uuids)
+
+        # (4) Free-text title UUID must NOT disarm Antigravity breaker, and conflicting live row still sets has_live_agy.
+        t_brk2 = self.root / "t_brk_title"
+        acps_b2, _ = make_fixture(t_brk2, del_sizes=(1024,))
+        acp_b2 = acps_b2[0]
+        u_title_disk = "cdcdcdcd-1111-4111-8111-000000000001"
+        (acp_b2 / "conversations" / f"{u_title_disk}.db").write_bytes(b"T" * 512)
+        cb2 = sqlite3.connect(t_brk2 / "userdata" / "statev2.sqlite")
+        cb2.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET provider_thread_id=?, payload_json=? WHERE thread_id='t-act'",
+            ("pt:no-native", json.dumps({"driver": "antigravity", "nativeMetadata": {"title": f"mentions {u_title_disk}"}})),
+        )
+        cb2.commit()
+        cb2.close()
+        with self.assertRaises(mod.ContractError):
+            mod.build_plan(t_brk2, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+
+        # Conflicting custom instance (row driver=antigravity vs settings.json driver=codex) still triggers breaker!
+        t_brk3 = self.root / "t_brk_conflict"
+        make_fixture(t_brk3, del_sizes=(1024,))
+        (t_brk3 / "userdata" / "settings.json").write_text(
+            json.dumps({"providerInstances": {"work": {"driver": "codex", "enabled": True}}}),
+            encoding="utf-8",
+        )
+        cb3 = sqlite3.connect(t_brk3 / "userdata" / "statev2.sqlite")
+        cb3.execute("UPDATE orchestration_v2_projection_threads SET default_provider='work', provider_instance_id='work' WHERE thread_id='t-act'")
+        cb3.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET provider='work', provider_thread_id='pt:work', payload_json=? WHERE thread_id='t-act'",
+            (json.dumps({"driver": "antigravity", "providerInstanceId": "work", "nativeThreadRef": {"driver": "antigravity", "nativeId": "dededede-1111-4111-8111-000000000001"}}),),
+        )
+        cb3.commit()
+        cb3.close()
+        self.assertTrue(mod.load_t3_state(t_brk3 / "userdata" / "statev2.sqlite").has_live_antigravity_threads)
+        with self.assertRaises(mod.ContractError):
+            mod.build_plan(t_brk3, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
 
     def test_load_t3_state_uses_consistent_readonly_snapshot(self):
         t = self.root / "t_snapshot"
@@ -10134,12 +10372,25 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("44444444", pointed(caps[7])[0])  # hidden active row clamps to the nearest remaining one
         self.assertIn("显示活跃", "\n".join(self._frame(caps[7])))
 
-    def test_phase1_provider_registry_cli_conflicts_composite_key_and_rollback_hooks(self):
-        # (1) Unknown provider fails closed via ContractError.
+    def test_provider_registry_cli_conflicts_composite_key_and_rollback_hooks(self):
+        # (1) Unknown provider fails closed via ContractError (and _run_cleanup returns exit code 2).
         with self.assertRaises(mod.ContractError):
             mod.get_provider_spec("unknown_provider")
         with self.assertRaises(mod.ContractError):
             mod._staging_parent_for(self.root, "unknown_provider")
+        with self.assertRaises(mod.ContractError):
+            mod.scan_providers(self.root, {"typo": mod.ProviderAccess(True, True, False, frozenset())}, min_age_hours=24, skip_lsof=True, probe_index=False)
+
+        t = self.root / "t_cli_matrix"
+        acps, _ = make_fixture(t, del_sizes=(1024,))
+        claude_dir = self.root / "claude_matrix"
+        claude_dir.mkdir()
+        bad_sess = mod.SessionRecord(
+            "unknown_provider", "Bad", self.root, "id1", "11111111-1111-4111-8111-000000000099",
+            "DELETED", "@note_deleted_on:12-20", "Bad", [], 10, 0.0,
+        )
+        out_bad = mod._run_cleanup(t, [bad_sess], skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+        self.assertEqual(out_bad.exit_code, 2)
 
         # (2) CLI --enable / --disable / --claude complete conflict matrix.
         conflict_cases = (
@@ -10159,10 +10410,6 @@ class TestT3SessionCleaner(unittest.TestCase):
             ["--schedule", "on", "--enable", "claude"],
             ["--schedule", "status", "--disable", "antigravity"],
         )
-        t = self.root / "t_cli_matrix"
-        acps, _ = make_fixture(t, del_sizes=(1024,))
-        claude_dir = self.root / "claude_matrix"
-        claude_dir.mkdir()
         for argv in conflict_cases:
             with self.subTest(argv=argv):
                 res = subprocess.run(
@@ -10171,13 +10418,15 @@ class TestT3SessionCleaner(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 2, f"expected exit 2 for {argv}, got {res.returncode}: {res.stderr}")
 
-        # (3) --disable antigravity --disable claude -n exits 0 with zero provider disk scans;
-        #     --disable claude --claude off is idempotent and skips Claude scan.
+        # (3) --disable antigravity --disable claude -n exits 0 even with missing T3 DB (no DB open or disk scan);
+        #     --disable claude --claude off is idempotent and skips Claude scan;
+        #     --ssh forwarding preserves --enable/--disable/--claude off and does not expand remote ~user locally.
+        missing_t3 = self.root / "missing_t3_home"
         with mock.patch.object(mod, "build_plan", side_effect=AssertionError("antigravity must not be scanned")), \
                 mock.patch.object(mod, "build_claude_plan", side_effect=AssertionError("claude must not be scanned")), \
                 redirect_stdout(io.StringIO()):
             rc_all_off = mod.main([
-                "--t3-home", str(t), "--claude-home", str(claude_dir),
+                "--t3-home", str(missing_t3), "--claude-home", str(claude_dir),
                 "-n", "--no-color", "--disable", "antigravity", "--disable", "claude",
             ])
         self.assertEqual(rc_all_off, 0)
@@ -10190,23 +10439,62 @@ class TestT3SessionCleaner(unittest.TestCase):
             ])
         self.assertEqual(rc_c_off, 0)
 
-        # (4) --disable antigravity --enable claude skips Antigravity even if Antigravity breaker would trip.
+        # --ssh forwarding preserves new flags and defers ~user expansion.
+        p_ssh = mod.build_arg_parser()
+        _tgt, _rpy, fwd = mod._strip_ssh_argv(
+            ["--ssh", "gpu-box", "--enable", "claude", "--disable", "antigravity", "--claude-home", "~nonexistent_remote_u/.claude", "-n", "--lang", "en"],
+            p_ssh,
+        )
+        self.assertIn("--enable", fwd)
+        self.assertIn("--disable", fwd)
+        self.assertIn("~nonexistent_remote_u/.claude", fwd)
+        with mock.patch.object(mod, "run_remote_ssh", return_value=0) as m_ssh:
+            rc_ssh_tilde = mod.main(["--ssh", "gpu-box", "--claude-home", "~nonexistent_remote_u/.claude", "-n", "--lang", "en"])
+        self.assertEqual(rc_ssh_tilde, 0)
+        m_ssh.assert_called_once()
+
+        # (4) --disable antigravity --enable claude skips Antigravity even if Antigravity breaker would trip;
+        #     --enable claude displays Forks (not Off) in -n report; enabled-provider safety refusal exits non-zero in -n.
         t_no_agy = self.root / "t_disable_agy"
-        acps_na, _ = make_fixture(t_no_agy, del_sizes=(1024,))
+        make_fixture(t_no_agy, del_sizes=(1024,))
         c_na = sqlite3.connect(t_no_agy / "userdata" / "statev2.sqlite")
-        # Break Antigravity active whitelist so Antigravity scan would raise ContractError if called.
         c_na.execute("UPDATE orchestration_v2_projection_provider_threads SET payload_json='{\"driver\":\"antigravity\"}' WHERE thread_id='t-act'")
         c_na.commit()
         c_na.close()
+        buf_en = io.StringIO()
+        fake_c_rep = mod.ProfileReport("claude", mod.CLAUDE_PROFILE_LABEL, claude_dir, [])
         with mock.patch.object(mod, "build_plan", side_effect=AssertionError("antigravity must not run")), \
-                redirect_stdout(io.StringIO()):
+                mock.patch.object(mod, "build_claude_plan", return_value=(fake_c_rep, {})), \
+                redirect_stdout(buf_en):
             rc_only_c = mod.main([
                 "--t3-home", str(t_no_agy), "--claude-home", str(claude_dir),
-                "-n", "--no-color", "--disable", "antigravity", "--enable", "claude",
+                "-n", "--no-color", "--lang", "en", "--disable", "antigravity", "--enable", "claude",
             ])
         self.assertEqual(rc_only_c, 0)
+        self.assertIn("Claude Code · Forks", buf_en.getvalue())
 
-        # (5) Cross-provider same UUID composite key isolation in TUI custom selector & index estimation.
+        # Enabled provider safety refusal in -n: all enabled refused -> exit 2; mixed partial refusal -> exit 1.
+        refused_c_rep = mod.ProfileReport("claude", mod.CLAUDE_PROFILE_LABEL, claude_dir, [], scan_error="breaker tripped")
+        with mock.patch.object(mod, "build_claude_plan", return_value=(refused_c_rep, {})), redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                mod.main(["--t3-home", str(t), "--claude-home", str(claude_dir), "-n", "--no-color", "--disable", "antigravity", "--enable", "claude"]),
+                2,
+            )
+            self.assertEqual(
+                mod.main(["--t3-home", str(t), "--claude-home", str(claude_dir), "-n", "--no-color", "--skip-lsof", "--enable", "claude"]),
+                1,
+            )
+
+        # (4b) TUI --disable antigravity survives 'r' refresh without ever calling build_plan!
+        rc_tui_dis, caps_tui_dis = run_pty(
+            [str(SCRIPT), "--t3-home", str(t_no_agy), "--claude-home", str(claude_dir), "--disable", "antigravity", "--lang", "en"],
+            self.env, cols=92, rows=24,
+            steps=[(b"r", "Rescanned"), b"q"],
+        )
+        self.assertEqual(rc_tui_dis, 0)
+        self.assertIn("Rescanned", "\n".join(self._frame(caps_tui_dis[1])))
+
+        # (5) Cross-provider same UUID + SAME root composite key isolation in TUI custom selector & index estimation.
         shared_uid = "99999999-1111-4111-8111-000000000001"
         s_agy = mod.SessionRecord(
             "antigravity", "p0", acps[0], shared_uid, shared_uid, "DELETED",
@@ -10214,8 +10502,8 @@ class TestT3SessionCleaner(unittest.TestCase):
             2048, 0.0, selected=True,
         )
         s_cld = mod.SessionRecord(
-            "claude", mod.CLAUDE_PROFILE_LABEL, claude_dir, shared_uid, shared_uid, "DELETED",
-            "@note_deleted_on:12-20", "Claude Shared", [claude_dir / "projects" / "p" / f"{shared_uid}.jsonl"],
+            "claude", mod.CLAUDE_PROFILE_LABEL, acps[0], shared_uid, shared_uid, "DELETED",
+            "@note_deleted_on:12-20", "Claude Shared", [acps[0] / "projects" / "p" / f"{shared_uid}.jsonl"],
             1024, 0.0, selected=True,
         )
         self.assertNotEqual(s_agy.composite_key, s_cld.composite_key)
@@ -10223,11 +10511,11 @@ class TestT3SessionCleaner(unittest.TestCase):
             "antigravity", "p0", acps[0], [s_agy],
             index=mod.AntigravityIndexState(summary_ids={shared_uid}, summaries_db_exists=True, proc_checked=True),
         )
-        rep_c = mod.ProfileReport("claude", mod.CLAUDE_PROFILE_LABEL, claude_dir, [s_cld])
-        # Only Antigravity session contributes to Antigravity summary index estimate (never Claude with same UUID).
+        rep_c = mod.ProfileReport("claude", mod.CLAUDE_PROFILE_LABEL, acps[0], [s_cld])
+        # Same root + same UUID: only Antigravity session contributes to Antigravity summary index estimate.
         self.assertEqual(mod.estimate_pruned_summaries([rep_a, rep_c], [s_cld], only_cleaned=True), 0)
         self.assertEqual(mod.estimate_pruned_summaries([rep_a, rep_c], [s_agy], only_cleaned=True), 1)
-        # Unchecking s_agy in custom selector leaves s_cld checked because keys are composite (provider, root, native_id).
+        # Same root + same UUID: unchecking s_agy leaves s_cld checked.
         snap_both = mod.build_menu_snapshot([rep_a, rep_c], claude_scope="all", has_claude_hint=True)
         keys_iter = iter(["space", "enter"])
         with mock.patch.object(mod, "_term_size", return_value=(92, 26)), \
@@ -10240,16 +10528,24 @@ class TestT3SessionCleaner(unittest.TestCase):
         assert sel_res is not None
         self.assertEqual([s.provider for s in sel_res[0]], ["claude"])
 
-        # (6) Shared rollback/restore hooks: atomic_no_overwrite_rollback, reverse_restore_in_group, cross_device_safe_restore.
+        # (6) Shared rollback/restore hooks:
+        #     - restore_file_safe executed via /bin/sh: concurrent target conflict preserves target, skips group 1,
+        #       continues to restore group 2, and prints final WARNING!
+        #     - move_plans missing key raises ContractError.
+        #     - atomic_no_overwrite_rollback os.link FileExistsError race does not call os.rename and keeps group intact in staging.
+        #     - post_trash_verify exception never rolls back and emits warning with bundle name.
         fake_root = self.root / "fake_pi_hooks"
         slug = fake_root / "sessions" / "--tmp-demo--"
         slug.mkdir(parents=True)
-        uid_h = "88888888-1111-4111-8111-000000000001"
-        jf = slug / f"2026-12-20T00-00-00-000Z_{uid_h}.jsonl"
-        bd = slug / f"{uid_h}-blobs"
-        bd.mkdir()
-        (bd / "a.txt").write_text("blob", encoding="utf-8")
-        jf.write_text('{"type":"session","version":3}\n', encoding="utf-8")
+        uid_1 = "88888888-1111-4111-8111-000000000001"
+        uid_2 = "88888888-1111-4111-8111-000000000002"
+        jf1 = slug / f"2026-12-20T00-00-00-000Z_{uid_1}.jsonl"
+        bd1 = slug / f"{uid_1}-blobs"
+        jf2 = slug / f"2026-12-20T00-00-01-000Z_{uid_2}.jsonl"
+        bd1.mkdir()
+        (bd1 / "a.txt").write_text("blob1", encoding="utf-8")
+        jf1.write_text('{"type":"session","version":3}\n', encoding="utf-8")
+        jf2.write_text('{"type":"session","version":3,"g":2}\n', encoding="utf-8")
         hook_layout = mod.StorageLayout(
             root=fake_root, staging_parent=fake_root, managed_dirs=("sessions",),
             same_device=True, atomic_no_overwrite_rollback=True,
@@ -10262,37 +10558,98 @@ class TestT3SessionCleaner(unittest.TestCase):
             layout=lambda _r: hook_layout, validate_managed_path=lambda _r, _rel: None,
             extra_conflict_paths=lambda _r, _u, _k: [], owner_extra_paths=lambda _r: ((), ()),
             bundle_suffix=lambda _r, _m: "-fake", restore_header="# fake",
+            post_trash_verify=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("post probe boom")),
         )
-        # Verify restore.sh places blobs before jsonl and includes safe helper.
+        # Execute generated restore.sh with a stub `ln` that fails (simulating no hardlink/conflict) on group 1 jsonl.
+        bdir = self.root / "fake_restore_bundle"
+        (bdir / "sessions" / "--tmp-demo--" / f"{uid_1}-blobs").mkdir(parents=True)
+        (bdir / "sessions" / "--tmp-demo--" / f"{uid_1}-blobs" / "a.txt").write_text("blob1", encoding="utf-8")
+        (bdir / "sessions" / "--tmp-demo--" / jf1.name).write_text("ORIG1", encoding="utf-8")
+        (bdir / "sessions" / "--tmp-demo--" / jf2.name).write_text("ORIG2", encoding="utf-8")
         with mock.patch.dict(mod.PROVIDER_BY_KEY, {"fake_hook": hook_spec}):
             entries = [
-                {"uuid": uid_h, "bundle_relpath": f"sessions/--tmp-demo--/{jf.name}", "original_path": str(jf.resolve())},
-                {"uuid": uid_h, "bundle_relpath": f"sessions/--tmp-demo--/{bd.name}", "original_path": str(bd.resolve())},
+                {"uuid": uid_1, "bundle_relpath": f"sessions/--tmp-demo--/{jf1.name}", "original_path": str(jf1.resolve())},
+                {"uuid": uid_1, "bundle_relpath": f"sessions/--tmp-demo--/{bd1.name}", "original_path": str(bd1.resolve())},
+                {"uuid": uid_2, "bundle_relpath": f"sessions/--tmp-demo--/{jf2.name}", "original_path": str(jf2.resolve())},
             ]
             rsh = mod.build_restore_script(entries, fake_root.resolve(), provider="fake_hook")
         self.assertIn("restore_file_safe", rsh)
-        self.assertLess(rsh.rindex(bd.name), rsh.rindex(jf.name))
-
-        # Verify atomic_no_overwrite_rollback refuses to overwrite a reappeared file on trash failure.
-        s_hook = mod.SessionRecord(
-            "fake_hook", "Fake", fake_root, str(jf.resolve()), uid_h, "DELETED",
-            "@note_deleted_on:12-20", "HookTest", [jf.resolve(), bd.resolve()], 64, 0.0,
+        self.assertNotIn('mv "$tmp_dst" "$dst"', rsh)
+        self.assertLess(rsh.rindex(bd1.name), rsh.rindex(jf1.name))
+        # Remove targets so pre-check passes, then stub ln to fail on jf1 (and create LATE at jf1) while succeeding on jf2!
+        jf1.unlink()
+        shutil.rmtree(bd1)
+        jf2.unlink()
+        stub_bin = self.root / "stub_ln_bin"
+        stub_bin.mkdir()
+        (stub_bin / "ln").write_text(
+            f"#!/bin/sh\nif [ \"$2\" = {shlex.quote(str(jf1.resolve()))} ]; then printf LATE > \"$2\"; exit 1; fi\nexec /bin/ln \"$@\"\n",
+            encoding="utf-8",
         )
-        def _fail_after_recreate(bundle_dir, *_a, **_kw):
-            jf.write_text('{"type":"message","late":true}\n', encoding="utf-8")
-            raise RuntimeError("injected trash fail")
-        with mock.patch.dict(mod.PROVIDER_BY_KEY, {"fake_hook": hook_spec}), \
-                mock.patch.object(mod, "send_bundle_to_trash", side_effect=_fail_after_recreate):
-            with self.assertRaises(mod.PartialRollbackError):
+        (stub_bin / "ln").chmod(0o755)
+        rsh_path = bdir / "restore.sh"
+        rsh_path.write_text(rsh, encoding="utf-8")
+        rsh_path.chmod(0o755)
+        r_run = subprocess.run(
+            ["/bin/sh", str(rsh_path)],
+            env={**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        self.assertEqual(jf1.read_text(encoding="utf-8"), "LATE")  # concurrent file NEVER overwritten!
+        self.assertTrue((bdir / "sessions" / "--tmp-demo--" / jf1.name).exists())  # bundle copy preserved!
+        self.assertEqual(jf2.read_text(encoding="utf-8"), "ORIG2")  # group 2 STILL restored!
+        self.assertIn("WARNING: skipped session(s) remain only", r_run.stdout)
+
+        # Recreate jf1 & bd1 to test move_plans missing key, os.link FileExistsError race, and post_trash_verify exception.
+        bd1.mkdir(exist_ok=True)
+        (bd1 / "a.txt").write_text("blob1", encoding="utf-8")
+        jf1.write_text('{"type":"session","version":3}\n', encoding="utf-8")
+        s_hook = mod.SessionRecord(
+            "fake_hook", "Fake", fake_root, str(jf1.resolve()), uid_1, "DELETED",
+            "@note_deleted_on:12-20", "HookTest", [jf1.resolve(), bd1.resolve()], 64, 0.0,
+        )
+        with mock.patch.dict(mod.PROVIDER_BY_KEY, {"fake_hook": hook_spec}):
+            with self.assertRaises(mod.ContractError):
                 mod.trash_profile_bundle(
                     fake_root, [s_hook], mod.Translator("en"),
-                    ts="2026-12-29_000000", multi_profile=False, provider="fake_hook",
-                    state_db=t / "userdata" / "statev2.sqlite",
-                    move_plans={s_hook.composite_key: [jf.resolve(), bd.resolve()]},
+                    ts="2026-12-29_000001", multi_profile=False, provider="fake_hook",
+                    state_db=t / "userdata" / "statev2.sqlite", move_plans={},
                 )
-        # Late fragment untouched AND staged copy preserved in .t3-clean-staging!
-        self.assertIn('"late":true', jf.read_text(encoding="utf-8"))
-        self.assertTrue(any((fake_root / ".t3-clean-staging").iterdir()))
+
+        # os.link race: conflict pre-check sees src absent, then os.link raises FileExistsError -> whole group stays in staging!
+        def _link_race(dst_p, src_p):
+            Path(src_p).write_text("LATE_RACE", encoding="utf-8")
+            raise FileExistsError("concurrently created")
+        with mock.patch.dict(mod.PROVIDER_BY_KEY, {"fake_hook": hook_spec}), \
+                mock.patch.object(mod, "send_bundle_to_trash", side_effect=RuntimeError("trash fail")), \
+                mock.patch.object(mod.os, "link", side_effect=_link_race):
+            with self.assertRaises(mod.PartialRollbackError) as pr_ctx:
+                mod.trash_profile_bundle(
+                    fake_root, [s_hook], mod.Translator("en"),
+                    ts="2026-12-29_000002", multi_profile=False, provider="fake_hook",
+                    state_db=t / "userdata" / "statev2.sqlite",
+                    move_plans={s_hook.composite_key: [jf1.resolve(), bd1.resolve()]},
+                )
+        self.assertEqual(jf1.read_text(encoding="utf-8"), "LATE_RACE")
+        # Group-atomic rollback: bd1 was also moved back into staging instead of left half-restored!
+        self.assertFalse(bd1.exists())
+        self.assertTrue((pr_ctx.exception.bundle_dir / "sessions" / "--tmp-demo--" / bd1.name).exists())
+        shutil.rmtree(fake_root / ".t3-clean-staging")
+
+        # post_trash_verify raising OSError must NOT roll back and must append warning with bundle name.
+        bd1.mkdir()
+        (bd1 / "a.txt").write_text("blob1", encoding="utf-8")
+        pt_warns: List[str] = []
+        with mock.patch.dict(mod.PROVIDER_BY_KEY, {"fake_hook": hook_spec}):
+            bname_ok = mod.trash_profile_bundle(
+                fake_root, [s_hook], mod.Translator("en"),
+                ts="2026-12-29_000003", multi_profile=False, provider="fake_hook",
+                state_db=t / "userdata" / "statev2.sqlite",
+                move_plans={s_hook.composite_key: [jf1.resolve(), bd1.resolve()]},
+                post_trash_warnings=pt_warns,
+            )
+        self.assertTrue(pt_warns and bname_ok in pt_warns[0])
 
 
 if __name__ == "__main__":

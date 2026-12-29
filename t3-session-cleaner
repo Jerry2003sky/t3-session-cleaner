@@ -1136,7 +1136,7 @@ class ReverifyResult:
     approved: List["SessionRecord"]
     blocked: List[Tuple["SessionRecord", str]]
     expected_stats: Dict[Path, Tuple[int, int, int, int]] = field(default_factory=dict)
-    move_plans: Dict[Tuple[str, Path, str], List[Path]] = field(default_factory=dict)
+    move_plans: Optional[Dict[Tuple[str, Path, str], List[Path]]] = None
     blob_file_fingerprints: Dict[Path, Dict[str, Tuple[int, int, int, int]]] = field(default_factory=dict)
 
 
@@ -1531,6 +1531,15 @@ _BUILTIN_INSTANCE_DRIVERS: Dict[str, str] = {
     "claude": "claude",
     "pi": "pi",
 }
+_KNOWN_DRIVERS: FrozenSet[str] = frozenset({
+    "antigravity", "claude", "pi", "codex", "cursor", "opencode", "githubcopilot", "kiro", "fx", "muse",
+})
+_NESTED_DRIVER_KEYS: Tuple[str, ...] = (
+    "nativeThreadRef", "nativeTaskRef", "nativeTurnRef", "nativeConversationHeadRef",
+)
+_NATIVE_THREAD_UUID_RE = re.compile(
+    r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+)
 
 
 def _canonical_driver(raw: Optional[str]) -> Optional[str]:
@@ -1540,6 +1549,25 @@ def _canonical_driver(raw: Optional[str]) -> Optional[str]:
     if not d:
         return None
     return _BUILTIN_INSTANCE_DRIVERS.get(d, d)
+
+
+def _collect_row_explicit_drivers(payload: dict, native_ref: Optional[object] = None) -> Set[str]:
+    """Collect all explicit top-level and nested reference driver tags declared on a T3 projection row."""
+    found: Set[str] = set()
+    top = _canonical_driver(payload.get("driver"))
+    if top is not None:
+        found.add(top)
+    if isinstance(native_ref, dict):
+        d = _canonical_driver(native_ref.get("driver"))
+        if d is not None:
+            found.add(d)
+    for key in _NESTED_DRIVER_KEYS:
+        sub = payload.get(key)
+        if isinstance(sub, dict):
+            d = _canonical_driver(sub.get("driver"))
+            if d is not None:
+                found.add(d)
+    return found
 
 
 def _load_settings_instance_drivers(userdata_dir: Optional[Path]) -> Dict[str, str]:
@@ -1583,13 +1611,11 @@ def _resolve_row_driver(
     settings_drivers: Optional[Dict[str, str]] = None,
     thread_inst_drivers: Optional[Dict[Tuple[str, str], Set[str]]] = None,
 ) -> Tuple[Optional[str], bool]:
-    """Resolve canonical row driver strictly for deletion authority; returns (driver, is_conflict)."""
+    """Resolve canonical row driver strictly for deletion authority; returns (known_driver, is_conflict)."""
     s_map = settings_drivers or {}
     t_map = thread_inst_drivers or {}
 
-    top_drv = _canonical_driver(payload.get("driver"))
-    ref_drv = _canonical_driver(native_ref.get("driver")) if isinstance(native_ref, dict) else None
-    explicit_drvs = {d for d in (top_drv, ref_drv) if d is not None}
+    explicit_drvs = _collect_row_explicit_drivers(payload, native_ref)
     if len(explicit_drvs) > 1:
         return None, True
 
@@ -1608,6 +1634,8 @@ def _resolve_row_driver(
 
     if explicit_drvs:
         drv = next(iter(explicit_drvs))
+        if drv not in _KNOWN_DRIVERS:
+            return None, True
         for k in inst_keys:
             if k not in s_map:
                 builtin = _BUILTIN_INSTANCE_DRIVERS.get(k.lower())
@@ -1634,7 +1662,10 @@ def _resolve_row_driver(
         if len(cands) > 1:
             return None, True
         if len(cands) == 1:
-            return next(iter(cands)), False
+            d = next(iter(cands))
+            if d not in _KNOWN_DRIVERS:
+                return None, True
+            return d, False
         return None, False
 
     if pinst and col_p and pinst != col_p:
@@ -1648,6 +1679,28 @@ def _resolve_row_driver(
     if inst_keys:
         return _resolve_inst(inst_keys[0])
     return None, False
+
+
+def _row_hints_provider(
+    target: str, provider_col: Optional[str], payload: dict, native_ref: Optional[object], s_map: Dict[str, str]
+) -> bool:
+    """Broad conservative check used only for fail-closed live-thread presence (never deletion authority)."""
+    explicit = _collect_row_explicit_drivers(payload, native_ref)
+    pinst = _clean_instance_id(payload.get("providerInstanceId"))
+    col_p = _clean_instance_id(provider_col)
+    if target == "antigravity":
+        if any(d == "antigravity" or d.startswith("antigravity") for d in explicit):
+            return True
+        if (col_p or "").lower() == "antigravity":
+            return True
+        return any(s_map.get(k) == "antigravity" for k in (pinst, col_p) if k)
+    if target == "claude":
+        if any(d == "claude" or d.startswith("claude") for d in explicit):
+            return True
+        if (col_p or "").lower() in ("claudeagent", "claude"):
+            return True
+        return any(s_map.get(k) == "claude" for k in (pinst, col_p) if k)
+    return False
 
 
 def is_antigravity_provider(provider: Optional[str], instance_id: Optional[str] = None) -> bool:
@@ -1915,16 +1968,29 @@ def _load_t3_state_conn(
     ) -> None:
         if not conflict and (not has_explicit or drv is None):
             return
-        for raw_k in (payload.get("providerInstanceId"), provider_col):
-            k = _clean_instance_id(raw_k)
-            if not k:
-                continue
+        pinst = _clean_instance_id(payload.get("providerInstanceId"))
+        col_p = _clean_instance_id(provider_col)
+        # Never propagate a positive mapping across mismatched provider vs providerInstanceId columns.
+        if not conflict and pinst and col_p and pinst != col_p:
+            return
+        keys = [k for k in (pinst, col_p) if k]
+        for k in dict.fromkeys(keys):
             bucket = thread_inst_drivers.setdefault((tid, k), set())
             bucket.add("" if conflict else (drv or ""))
 
     def mark(bucket: Dict[str, Tuple[str, str]], u: str, detail: str, title: str) -> None:
         if is_uuid(u) and u not in bucket:
             bucket[u] = (detail, title)
+
+    def _pt_structured_uuids(native_id: Optional[object], ptid: Optional[str]) -> List[str]:
+        out_u: List[str] = []
+        if is_uuid(native_id):
+            out_u.append(str(native_id))
+        if ptid:
+            m = _NATIVE_THREAD_UUID_RE.search(ptid)
+            if m and m.group(1) not in out_u:
+                out_u.append(m.group(1))
+        return out_u
 
     def mark_deleted_into(
         uuids: Dict[str, Tuple[str, str]],
@@ -1967,48 +2033,70 @@ def _load_t3_state_conn(
             del_title = "" if (title or "").strip() == PURGED_THREAD_TITLE else (title or "")
             deleted_threads[tid] = (del_title, str(deleted_at))
 
-    recovered_deleted_titles: Dict[str, str] = {}
-    for tid, provider, ptid, pjson in cur.execute(
+    pt_rows = list(cur.execute(
         "SELECT thread_id, provider, provider_thread_id, payload_json "
         "FROM orchestration_v2_projection_provider_threads"
-    ):
+    ))
+    sub_rows = list(cur.execute(
+        "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
+    ))
+
+    # Pass 1: gather complete same-thread instance -> driver facts (and conflicts) before granting any deletion authority.
+    pt_parsed = []
+    for tid, provider, ptid, pjson in pt_rows:
         payload = parse_json_safe(pjson)
         native_ref = payload.get("nativeThreadRef")
+        has_explicit = bool(_collect_row_explicit_drivers(payload, native_ref))
+        drv0, conflict0 = _resolve_row_driver(tid, provider, payload, native_ref, settings_drivers=s_drivers)
+        record_thread_inst(tid, provider, payload, drv0, conflict0, has_explicit)
+        pt_parsed.append((tid, provider, ptid, pjson, payload, native_ref, has_explicit))
+
+    sub_parsed = []
+    for tid, provider, pjson in sub_rows:
+        payload = parse_json_safe(pjson)
+        has_explicit = bool(_collect_row_explicit_drivers(payload))
+        drv0, conflict0 = _resolve_row_driver(tid, provider, payload, None, settings_drivers=s_drivers)
+        record_thread_inst(tid, provider, payload, drv0, conflict0, has_explicit)
+        sub_parsed.append((tid, provider, pjson, payload))
+
+    recovered_deleted_titles: Dict[str, str] = {}
+    for tid, provider, ptid, pjson, payload, native_ref, has_explicit in pt_parsed:
         native_id = native_ref.get("nativeId") if isinstance(native_ref, dict) else None
-        has_explicit = _explicit_driver(payload, native_ref) is not None
+        struct_uuids = _pt_structured_uuids(native_id, ptid)
         drv, conflict = _resolve_row_driver(
-            tid, provider, payload, native_ref, settings_drivers=s_drivers,
+            tid, provider, payload, native_ref,
+            settings_drivers=s_drivers, thread_inst_drivers=thread_inst_drivers,
         )
-        record_thread_inst(tid, provider, payload, drv, conflict, has_explicit)
         is_agy = (not conflict) and (drv == "antigravity")
         is_claude = (not conflict) and (drv == "claude")
         if tid in live_threads:
             title, archived_at = live_threads[tid]
             tag = "@note_archived" if archived_at else "@note_active"
-            if has_explicit:
+            if has_explicit and not conflict and drv is not None:
                 live_threads_with_driver.add(tid)
-            if is_agy or (provider or "").lower() == "antigravity":
+            if is_agy or _row_hints_provider("antigravity", provider, payload, native_ref, s_drivers):
                 has_live_agy = True
-            if is_claude or (provider or "").lower() in ("claudeagent", "claude"):
+            if is_claude or _row_hints_provider("claude", provider, payload, native_ref, s_drivers):
                 has_live_claude = True
             if is_claude and is_uuid(native_id) and native_id not in claude_active_heads:
                 claude_active_heads[native_id] = (tag, title, tid)
-            elif conflict and is_uuid(native_id):
-                mark(claude_pending_uuids, native_id, tag, title)
-            mark(active_uuids, native_id, tag, title)
-            if is_agy:
-                mark(antigravity_breaker_uuids, native_id, tag, title)
-            for u in extract_uuids((ptid or "") + " " + (pjson or ""), exclude=[tid]):
+            elif conflict or drv is None:
+                for u in struct_uuids:
+                    mark(claude_pending_uuids, u, tag, title)
+                for u in extract_uuids((ptid or "") + " " + (pjson or ""), exclude=[tid]):
+                    mark(claude_pending_uuids, u, tag, title)
+            for u in struct_uuids:
                 mark(active_uuids, u, tag, title)
                 if is_agy:
                     mark(antigravity_breaker_uuids, u, tag, title)
+            for u in extract_uuids((ptid or "") + " " + (pjson or ""), exclude=[tid]):
+                mark(active_uuids, u, tag, title)
         elif tid in deleted_threads:
             title, deleted_at = deleted_threads[tid]
             if conflict or drv is None:
-                mark(active_uuids, native_id, "@note_active", title)
-                mark(claude_pending_uuids, native_id, "@note_active", title)
-                if m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
-                    mark(active_uuids, m.group(1), "@note_active", title)
+                for u in struct_uuids:
+                    mark(active_uuids, u, "@note_active", title)
+                    mark(claude_pending_uuids, u, "@note_active", title)
                 continue
             if not (is_agy or is_claude):
                 continue
@@ -2023,14 +2111,15 @@ def _load_t3_state_conn(
             if is_agy:
                 if is_uuid(native_id):
                     mark_deleted(native_id, detail, title, deleted_at)
-                elif m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
-                    mark_deleted(m.group(1), detail, title, deleted_at)
+                elif struct_uuids:
+                    mark_deleted(struct_uuids[0], detail, title, deleted_at)
             if is_claude and is_uuid(native_id):
                 mark_claude_deleted(native_id, detail, title, deleted_at)
         else:
             # Orphan provider_threads row with no matching thread row: protect only.
-            mark(active_uuids, native_id, "@note_active", "")
-            mark(claude_pending_uuids, native_id, "@note_active", "")
+            for u in struct_uuids:
+                mark(active_uuids, u, "@note_active", "")
+                mark(claude_pending_uuids, u, "@note_active", "")
 
     if not has_live_agy or not has_live_claude:
         for tid, (dprov, pinst) in live_thread_hints.items():
@@ -2049,15 +2138,11 @@ def _load_t3_state_conn(
 
     active_native_subagent_runs: Set[Tuple[str, str]] = set()
     subagent_refs: List[SubagentRef] = []
-    for tid, provider, pjson in cur.execute(
-        "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
-    ):
-        payload = parse_json_safe(pjson)
-        has_explicit = _explicit_driver(payload) is not None
+    for tid, provider, pjson, payload in sub_parsed:
         drv, conflict = _resolve_row_driver(
-            tid, provider, payload, None, settings_drivers=s_drivers,
+            tid, provider, payload, None,
+            settings_drivers=s_drivers, thread_inst_drivers=thread_inst_drivers,
         )
-        record_thread_inst(tid, provider, payload, drv, conflict, has_explicit)
         subagent_refs.append(SubagentRef(
             raw_provider=str(provider or ""),
             provider_instance_id=_clean_instance_id(payload.get("providerInstanceId")),
@@ -3641,10 +3726,17 @@ def build_restore_script(entries: List[dict], root_resolved: Path, *, provider: 
     ]
     if layout.cross_device_safe_restore:
         lines.extend([
+            '_tmp_dst=""',
+            'trap \'[ -n "$_tmp_dst" ] && rm -f "$_tmp_dst"\' EXIT HUP INT TERM',
+            "",
             "restore_file_safe() {",
             '  src="$1"; dst="$2"',
             '  mkdir -p "$(dirname "$dst")"',
             '  if [ -d "$src" ] && [ ! -L "$src" ]; then',
+            '    if path_exists "$dst"; then',
+            '      echo "[skip] target appeared concurrently ($dst)"',
+            "      return 1",
+            "    fi",
             '    mv "$src" "$dst"',
             "    return 0",
             "  fi",
@@ -3652,20 +3744,36 @@ def build_restore_script(entries: List[dict], root_resolved: Path, *, provider: 
             '    rm -f "$src"',
             "    return 0",
             "  fi",
-            '  tmp_dst="$(dirname "$dst")/.t3-restore-tmp.$$.part"',
-            '  rm -f "$tmp_dst"',
-            '  cp -p "$src" "$tmp_dst"',
             '  if path_exists "$dst"; then',
-            '    rm -f "$tmp_dst"',
             '    echo "[skip] target appeared concurrently ($dst)"',
             "    return 1",
             "  fi",
-            '  if ln "$tmp_dst" "$dst" 2>/dev/null; then',
-            '    rm -f "$tmp_dst"',
-            "  else",
-            '    mv "$tmp_dst" "$dst"',
+            "  _i=0",
+            '  _tmp_dst=""',
+            '  while [ "$_i" -lt 64 ]; do',
+            '    _cand="$(dirname "$dst")/.t3-restore-tmp.$$.${_i}.part"',
+            '    if (set -C; : > "$_cand") 2>/dev/null; then',
+            '      _tmp_dst="$_cand"',
+            "      break",
+            "    fi",
+            "    _i=$((_i + 1))",
+            "  done",
+            '  if [ -z "$_tmp_dst" ]; then',
+            '    echo "[skip] cannot create temp file for ($dst)"',
+            "    return 1",
             "  fi",
+            '  if ! cp -p "$src" "$_tmp_dst"; then',
+            '    rm -f "$_tmp_dst"; _tmp_dst=""',
+            "    return 1",
+            "  fi",
+            '  if ! ln "$_tmp_dst" "$dst" 2>/dev/null; then',
+            '    rm -f "$_tmp_dst"; _tmp_dst=""',
+            '    echo "[skip] cannot place ($dst) without overwrite (target exists or hard links unsupported)"',
+            "    return 1",
+            "  fi",
+            '  rm -f "$_tmp_dst"; _tmp_dst=""',
             '  rm -f "$src"',
+            "  return 0",
             "}",
             "",
         ])
@@ -3696,17 +3804,30 @@ def build_restore_script(entries: List[dict], root_resolved: Path, *, provider: 
         )
         lines.append("  skipped_groups=$((skipped_groups + 1))")
         lines.append("else")
-        for item in restore_order:
-            src_q = shlex.quote(item["bundle_relpath"])
-            dst_q = shlex.quote(item["original_path"])
-            lines.append(f'  if path_exists "$BUNDLE_DIR/"{src_q}; then')
-            if layout.cross_device_safe_restore:
-                lines.append(f'    restore_file_safe "$BUNDLE_DIR/"{src_q} {dst_q}')
-            else:
+        if layout.cross_device_safe_restore:
+            lines.append("  group_failed=0")
+            for item in restore_order:
+                src_q = shlex.quote(item["bundle_relpath"])
+                dst_q = shlex.quote(item["original_path"])
+                lines.append(f'  if [ "$group_failed" -eq 0 ] && path_exists "$BUNDLE_DIR/"{src_q}; then')
+                lines.append(f'    if restore_file_safe "$BUNDLE_DIR/"{src_q} {dst_q}; then')
+                lines.append("      restored=$((restored + 1))")
+                lines.append("    else")
+                lines.append("      group_failed=1")
+                lines.append("    fi")
+                lines.append("  fi")
+            lines.append('  if [ "$group_failed" -ne 0 ]; then')
+            lines.append("    skipped_groups=$((skipped_groups + 1))")
+            lines.append("  fi")
+        else:
+            for item in restore_order:
+                src_q = shlex.quote(item["bundle_relpath"])
+                dst_q = shlex.quote(item["original_path"])
+                lines.append(f'  if path_exists "$BUNDLE_DIR/"{src_q}; then')
                 lines.append(f'    mkdir -p "$(dirname {dst_q})"')
                 lines.append(f'    mv "$BUNDLE_DIR/"{src_q} {dst_q}')
-            lines.append("    restored=$((restored + 1))")
-            lines.append("  fi")
+                lines.append("    restored=$((restored + 1))")
+                lines.append("  fi")
         lines.append("fi")
         lines.append("")
 
@@ -3804,6 +3925,7 @@ def trash_profile_bundle(
     allowed_dirs = layout.managed_dirs
     expected_dev: Optional[int] = root_resolved.lstat().st_dev if layout.same_device else None
     moved_items: List[Tuple[str, Path, Path, Path]] = []
+    moved_idents: Dict[Path, Tuple[int, int]] = {}
     manifest_dsts_by_uid: Dict[str, Set[Path]] = {}
     trash_name_sink: List[str] = []
 
@@ -3814,169 +3936,209 @@ def trash_profile_bundle(
         return spec.validate_managed_path(root_resolved, rel)
 
     try:
-        planned_moves: List[Tuple[str, Path, Path, Path]] = []
-        manifest_files: List[dict] = []
-        manifest_sessions: List[dict] = []
-        for s in sessions:
-            manifest_sessions.append({
-                "uuid": s.uuid, "category": s.category, "title": session_title(s, tr),
-                "detail": resolve_note(s.detail, tr), "size_bytes": s.size_bytes,
-            })
-            src_paths = move_plans.get(s.composite_key, s.paths) if move_plans is not None else s.paths
-            for src in src_paths:
-                try:
-                    rel = src.relative_to(root_dir)
-                except ValueError:
-                    rel = src.relative_to(root_resolved)
-                # Validate managed parent directories before checking file existence so empty-target symlink swaps fail closed.
+        try:
+            planned_moves: List[Tuple[str, Path, Path, Path]] = []
+            manifest_files: List[dict] = []
+            manifest_sessions: List[dict] = []
+            for s in sessions:
+                manifest_sessions.append({
+                    "uuid": s.uuid, "category": s.category, "title": session_title(s, tr),
+                    "detail": resolve_note(s.detail, tr), "size_bytes": s.size_bytes,
+                })
+                if move_plans is not None:
+                    if s.composite_key not in move_plans:
+                        raise ContractError(f"Missing move plan for {s.provider}:{s.uuid}")
+                    src_paths = move_plans[s.composite_key]
+                else:
+                    src_paths = s.paths
+                for src in src_paths:
+                    try:
+                        rel = src.relative_to(root_dir)
+                    except ValueError:
+                        rel = src.relative_to(root_resolved)
+                    # Validate managed parent directories before checking file existence so empty-target symlink swaps fail closed.
+                    path_err = _validate_path(rel)
+                    if path_err is not None:
+                        raise RuntimeError(path_err)
+                    orig_path = root_resolved / rel
+                    if not orig_path.exists():
+                        if expected_stats and orig_path in expected_stats:
+                            raise RuntimeError(f"session file {escape_display_path(orig_path.name)} vanished right before move")
+                        if blob_file_fingerprints and orig_path in blob_file_fingerprints:
+                            raise RuntimeError(f"sidecar directory {escape_display_path(orig_path.name)} vanished right before move")
+                        continue
+                    dst = bundle_dir / rel
+                    planned_moves.append((s.uuid, rel, orig_path, dst))
+                    manifest_dsts_by_uid.setdefault(s.uuid, set()).add(orig_path)
+                    manifest_files.append({
+                        "uuid": s.uuid, "bundle_relpath": rel.as_posix(), "original_path": str(orig_path),
+                    })
+
+            # Write manifest.json and restore.sh inside try BEFORE moving any files so failures stay recoverable.
+            # Keep legacy manifest keys ("kind", "acp_dir") for compatibility with existing bundles.
+            manifest = {
+                "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+                "kind": provider,
+                "acp_dir": str(root_dir),
+                "session_count": len(sessions),
+                "sessions": manifest_sessions,
+                "files": manifest_files,
+            }
+            (bundle_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            restore_path = bundle_dir / "restore.sh"
+            restore_path.write_text(build_restore_script(manifest_files, root_resolved, provider=provider), encoding="utf-8")
+            restore_path.chmod(0o755)
+
+            for uid, rel, orig_path, dst in planned_moves:
                 path_err = _validate_path(rel)
                 if path_err is not None:
                     raise RuntimeError(path_err)
-                orig_path = root_resolved / rel
                 if not orig_path.exists():
                     if expected_stats and orig_path in expected_stats:
                         raise RuntimeError(f"session file {escape_display_path(orig_path.name)} vanished right before move")
                     if blob_file_fingerprints and orig_path in blob_file_fingerprints:
                         raise RuntimeError(f"sidecar directory {escape_display_path(orig_path.name)} vanished right before move")
                     continue
-                dst = bundle_dir / rel
-                planned_moves.append((s.uuid, rel, orig_path, dst))
-                manifest_dsts_by_uid.setdefault(s.uuid, set()).add(orig_path)
-                manifest_files.append({
-                    "uuid": s.uuid, "bundle_relpath": rel.as_posix(), "original_path": str(orig_path),
-                })
-
-        # Write manifest.json and restore.sh inside try BEFORE moving any files so failures stay recoverable.
-        # Keep legacy manifest keys ("kind", "acp_dir") for compatibility with existing bundles.
-        manifest = {
-            "created_at": dt.datetime.now().isoformat(timespec="seconds"),
-            "kind": provider,
-            "acp_dir": str(root_dir),
-            "session_count": len(sessions),
-            "sessions": manifest_sessions,
-            "files": manifest_files,
-        }
-        (bundle_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        restore_path = bundle_dir / "restore.sh"
-        restore_path.write_text(build_restore_script(manifest_files, root_resolved, provider=provider), encoding="utf-8")
-        restore_path.chmod(0o755)
-
-        for uid, rel, orig_path, dst in planned_moves:
-            path_err = _validate_path(rel)
-            if path_err is not None:
-                raise RuntimeError(path_err)
-            if not orig_path.exists():
-                if expected_stats and orig_path in expected_stats:
-                    raise RuntimeError(f"session file {escape_display_path(orig_path.name)} vanished right before move")
-                if blob_file_fingerprints and orig_path in blob_file_fingerprints:
-                    raise RuntimeError(f"sidecar directory {escape_display_path(orig_path.name)} vanished right before move")
-                continue
-            if expected_stats and orig_path in expected_stats:
                 cur_st = orig_path.lstat()
-                if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != expected_stats[orig_path]:
-                    raise RuntimeError(f"session file {escape_display_path(orig_path.name)} changed right before move")
-            if blob_file_fingerprints and orig_path in blob_file_fingerprints:
-                fp_err = _verify_blob_dir_fingerprints(orig_path, blob_file_fingerprints[orig_path])
-                if fp_err is not None:
-                    raise RuntimeError(fp_err)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            # Record before rename so an interrupt right after the kernel rename never deletes the sole copy during rollback.
-            moved_items.append((uid, rel, orig_path, dst))
-            os.rename(orig_path, dst)
+                if expected_stats and orig_path in expected_stats:
+                    if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != expected_stats[orig_path]:
+                        raise RuntimeError(f"session file {escape_display_path(orig_path.name)} changed right before move")
+                if blob_file_fingerprints and orig_path in blob_file_fingerprints:
+                    fp_err = _verify_blob_dir_fingerprints(orig_path, blob_file_fingerprints[orig_path])
+                    if fp_err is not None:
+                        raise RuntimeError(fp_err)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                # Record before rename so an interrupt right after the kernel rename never deletes the sole copy during rollback.
+                moved_idents[orig_path] = (cur_st.st_dev, cur_st.st_ino)
+                moved_items.append((uid, rel, orig_path, dst))
+                os.rename(orig_path, dst)
 
-        if spec.post_move_verify is not None:
-            pm_err = spec.post_move_verify(
-                root_resolved,
-                moved_items,
-                expected_stats=expected_stats or {},
-                blob_file_fingerprints=blob_file_fingerprints or {},
-                bundle_dir=bundle_dir,
-                tr=tr,
-            )
-            if pm_err is not None:
-                raise RuntimeError(pm_err)
+            if spec.post_move_verify is not None:
+                pm_err = spec.post_move_verify(
+                    root_resolved,
+                    moved_items,
+                    expected_stats=expected_stats or {},
+                    blob_file_fingerprints=blob_file_fingerprints or {},
+                    bundle_dir=bundle_dir,
+                    tr=tr,
+                )
+                if pm_err is not None:
+                    raise RuntimeError(pm_err)
 
-        bname = send_bundle_to_trash(bundle_dir, label="trash", tr=tr, trash_name_sink=trash_name_sink)
-        if spec.post_trash_verify is not None:
-            pt_warn = spec.post_trash_verify(root_resolved, moved_items, bname, tr=tr)
-            if pt_warn and post_trash_warnings is not None:
-                post_trash_warnings.append(pt_warn)
-        return bname
-    except PartialRollbackError:
-        raise
-    except (Exception, KeyboardInterrupt) as exc:
-        interrupted = isinstance(exc, KeyboardInterrupt)
-        reason = str(exc) or (tr("err_interrupted") if interrupted else type(exc).__name__)
-        if not moved_items:
+            bname = send_bundle_to_trash(bundle_dir, label="trash", tr=tr, trash_name_sink=trash_name_sink)
+        except (Exception, KeyboardInterrupt) as exc:
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            reason = str(exc) or (tr("err_interrupted") if interrupted else type(exc).__name__)
+            if not moved_items:
+                shutil.rmtree(bundle_dir, ignore_errors=True)
+                if interrupted:
+                    raise InterruptedRollback() from exc
+                raise
+
+            failed_rollback: List[Path] = []
+            missing_paths: List[Path] = []
+            try:
+                moved_by_uid: Dict[str, List[Tuple[Path, Path, Path]]] = {}
+                for uid, rel, src, dst in moved_items:
+                    moved_by_uid.setdefault(uid, []).append((rel, src, dst))
+                for uid, pairs in moved_by_uid.items():
+                    # Detect files gone from staging whose original either vanished or was replaced by a new inode.
+                    for _rel, src, dst in pairs:
+                        dst_here = dst.exists() or dst.is_symlink()
+                        if not dst_here:
+                            try:
+                                sst = src.lstat()
+                                orig_id = moved_idents.get(src)
+                                if orig_id is None or (sst.st_dev, sst.st_ino) != orig_id:
+                                    missing_paths.append(src)
+                            except OSError:
+                                missing_paths.append(src)
+
+                    # Recover half-finished link+unlink before checking conflicts (same inode at src and dst).
+                    if layout.atomic_no_overwrite_rollback:
+                        for _rel, src, dst in pairs:
+                            if (dst.exists() and not dst.is_symlink()) and (src.exists() and not src.is_symlink()):
+                                try:
+                                    if os.path.samefile(src, dst):
+                                        os.unlink(dst)
+                                except OSError:
+                                    pass
+
+                    # Never roll back across a swapped symlink or mix old WAL sidecars with recreated DBs.
+                    conflict = any(
+                        _validate_path(rel) is not None
+                        or ((dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink()))
+                        for rel, src, dst in pairs
+                    )
+                    if not conflict:
+                        known = manifest_dsts_by_uid.get(uid, set())
+                        for cand in spec.extra_conflict_paths(root_resolved, uid, known):
+                            if cand.exists() or cand.is_symlink():
+                                conflict = True
+                                break
+
+                    if conflict:
+                        for _rel, _src, dst in pairs:
+                            if dst.exists() or dst.is_symlink():
+                                failed_rollback.append(dst)
+                        continue
+
+                    restored_in_group: List[Tuple[Path, Path]] = []
+                    group_err = False
+                    for _rel, src, dst in reversed(pairs):
+                        if not dst.exists() and not dst.is_symlink():
+                            continue
+                        try:
+                            if layout.atomic_no_overwrite_rollback and not dst.is_dir() and not dst.is_symlink():
+                                # Atomic non-overwriting rollback: os.link fails with FileExistsError if orig reappeared.
+                                os.link(dst, src)
+                                os.unlink(dst)
+                            else:
+                                os.rename(dst, src)
+                            restored_in_group.append((src, dst))
+                        except OSError:
+                            group_err = True
+                            break
+                    if group_err:
+                        # Keep group integrity: move any already-restored items in this group back to staging.
+                        for src, dst in reversed(restored_in_group):
+                            if (src.exists() or src.is_symlink()) and not (dst.exists() or dst.is_symlink()):
+                                try:
+                                    os.rename(src, dst)
+                                except OSError:
+                                    pass
+                        for _rel, _src, dst in pairs:
+                            if dst.exists() or dst.is_symlink():
+                                failed_rollback.append(dst)
+            except KeyboardInterrupt as rb_exc:
+                # Rollback itself was interrupted: keep bundle_dir (with manifest.json & restore.sh) intact.
+                remaining = [dst for _, _, _, dst in moved_items if dst.exists() or dst.is_symlink()]
+                raise PartialRollbackError(
+                    tr("err_interrupted"), bundle_dir, remaining or [bundle_dir], interrupted=True
+                ) from rb_exc
+
+            if missing_paths:
+                actual_name = trash_name_sink[0] if trash_name_sink else None
+                raise UncertainTrashError(
+                    reason, actual_name, bundle_dir if failed_rollback else None, interrupted=interrupted
+                ) from exc
+            if failed_rollback:
+                # Preserve bundle_dir with manifest.json & restore.sh so originals are never lost.
+                raise PartialRollbackError(reason, bundle_dir, failed_rollback, interrupted=interrupted) from exc
             shutil.rmtree(bundle_dir, ignore_errors=True)
             if interrupted:
                 raise InterruptedRollback() from exc
             raise
 
-        failed_rollback: List[Path] = []
-        missing_paths: List[Path] = []
-        try:
-            moved_by_uid: Dict[str, List[Tuple[Path, Path, Path]]] = {}
-            for uid, rel, src, dst in moved_items:
-                moved_by_uid.setdefault(uid, []).append((rel, src, dst))
-            for uid, pairs in moved_by_uid.items():
-                # Detect files gone from both staging and original location (e.g. trash moved bundle then exited non-zero/interrupted).
-                for _rel, src, dst in pairs:
-                    dst_here = dst.exists() or dst.is_symlink()
-                    src_here = src.exists() or src.is_symlink()
-                    if not dst_here and not src_here:
-                        missing_paths.append(src)
-
-                # Never roll back across a swapped symlink or mix old WAL sidecars with recreated DBs.
-                conflict = any(
-                    _validate_path(rel) is not None
-                    or ((dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink()))
-                    for rel, src, dst in pairs
-                )
-                if not conflict:
-                    known = manifest_dsts_by_uid.get(uid, set())
-                    for cand in spec.extra_conflict_paths(root_resolved, uid, known):
-                        if cand.exists() or cand.is_symlink():
-                            conflict = True
-                            break
-
-                if conflict:
-                    for _rel, _src, dst in pairs:
-                        if dst.exists() or dst.is_symlink():
-                            failed_rollback.append(dst)
-                    continue
-
-                for _rel, src, dst in reversed(pairs):
-                    if not dst.exists() and not dst.is_symlink():
-                        continue
-                    try:
-                        if layout.atomic_no_overwrite_rollback and not dst.is_dir() and not dst.is_symlink():
-                            # Atomic non-overwriting rollback: os.link fails with FileExistsError if orig reappeared.
-                            os.link(dst, src)
-                            os.unlink(dst)
-                        else:
-                            os.rename(dst, src)
-                    except OSError:
-                        failed_rollback.append(dst)
-        except KeyboardInterrupt as rb_exc:
-            # Rollback itself was interrupted: keep bundle_dir (with manifest.json & restore.sh) intact.
-            remaining = [dst for _, _, _, dst in moved_items if dst.exists() or dst.is_symlink()]
-            raise PartialRollbackError(
-                tr("err_interrupted"), bundle_dir, remaining or [bundle_dir], interrupted=True
-            ) from rb_exc
-
-        if missing_paths:
-            actual_name = trash_name_sink[0] if trash_name_sink else None
-            raise UncertainTrashError(
-                reason, actual_name, bundle_dir if failed_rollback else None, interrupted=interrupted
-            ) from exc
-        if failed_rollback:
-            # Preserve bundle_dir with manifest.json & restore.sh so originals are never lost.
-            raise PartialRollbackError(reason, bundle_dir, failed_rollback, interrupted=interrupted) from exc
-        shutil.rmtree(bundle_dir, ignore_errors=True)
-        if interrupted:
-            raise InterruptedRollback() from exc
-        raise
+        # Post-trash verification runs AFTER trash succeeded: never rolls back or loses the bundle name.
+        if spec.post_trash_verify is not None:
+            try:
+                pt_warn = spec.post_trash_verify(root_resolved, moved_items, bname, tr=tr)
+            except Exception as exc:
+                pt_warn = f"post-trash check failed for bundle {escape_display_path(bname)}: {sanitize_display_text(str(exc))}"
+            if pt_warn and post_trash_warnings is not None:
+                post_trash_warnings.append(pt_warn)
+        return bname
     finally:
         cleanup_empty_staging(staging_parent)
 
@@ -4973,6 +5135,8 @@ def reverify_before_execute(
             blocked.append((s, tr("rev_cat_changed", old=s.category, new=cur.category)))
         elif cur.hard_block_reason == "unknown_unverified":
             blocked.append((s, tr("rev_idx_read_err", err=sanitize_display_text(summaries_read_errors.get(s.root) or ""))))
+        elif cur.hard_block_reason is not None:
+            blocked.append((s, tr("rev_active")))
         elif cur.locked:
             blocked.append((s, tr("rev_locked")))
         elif cur.latest_mtime > s.latest_mtime or bool(set(cur.paths) - set(s.paths)):
@@ -5909,6 +6073,9 @@ def reverify_claude_before_execute(
         if cur.hard_block_reason == "claude_cooldown":
             blocked.append((s, tr("rev_claude_24h")))
             continue
+        if cur.hard_block_reason is not None:
+            blocked.append((s, tr("rev_active")))
+            continue
         if not s.too_recent and cur.too_recent:
             blocked.append((s, tr("rev_cooldown")))
             continue
@@ -6373,21 +6540,27 @@ def scan_providers(
     skip_lsof: bool,
     probe_index: bool,
     tr: Optional[Translator] = None,
-) -> Tuple[T3State, List[ProfileReport]]:
+) -> Tuple[Optional[T3State], List[ProfileReport]]:
     """Open one verified T3 state snapshot and dispatch scans in registry order for enabled providers."""
+    for key in access_map:
+        get_provider_spec(key)
+    if not any(a.scan for a in access_map.values()):
+        return None, []
     state_db, state = _open_verified_t3_state(t3_home / "userdata")
     reports: List[ProfileReport] = []
     for spec in PROVIDER_SPECS:
         access = access_map.get(spec.key)
         if access is None or not access.scan:
             continue
-        reports.extend(
-            spec.scan(
-                t3_home, state, state_db, access,
-                min_age_hours=min_age_hours, skip_lsof=skip_lsof,
-                probe_index=probe_index, tr=tr,
-            )
+        found = spec.scan(
+            t3_home, state, state_db, access,
+            min_age_hours=min_age_hours, skip_lsof=skip_lsof,
+            probe_index=probe_index, tr=tr,
         )
+        for rep in found:
+            if rep.provider != spec.key or any(s.provider != spec.key for s in rep.sessions):
+                raise ContractError(f"Provider scanner {spec.key!r} returned mismatched provider record")
+        reports.extend(found)
     return state, reports
 
 
@@ -6494,7 +6667,8 @@ def format_plain_session_row(
 
 
 def print_report(
-    reports: List[ProfileReport], args: argparse.Namespace, st: Style, tr: Translator, t3_home: Path
+    reports: List[ProfileReport], args: argparse.Namespace, st: Style, tr: Translator, t3_home: Path,
+    *, access_map: Optional[Dict[str, ProviderAccess]] = None,
 ) -> None:
     now = time.time()
     width = term_width()
@@ -6532,7 +6706,8 @@ def print_report(
         sel_bytes = sum(s.size_bytes for s in to_clean)
 
         if rep.provider == "claude":
-            c_scope_val = _resolved_claude_arg(args) or "off"
+            c_acc = access_map.get("claude") if access_map is not None else None
+            c_scope_val = _claude_scopes_to_str(c_acc.scopes) if (c_acc is not None and c_acc.apply) else (_resolved_claude_arg(args) or "off")
             c_scope_lbl = tr(CLAUDE_SCOPE_KEYS[c_scope_val][0])
             hdr = f"{st.hi(CLAUDE_PROFILE_LABEL)} {st.accent('· ' + c_scope_lbl)}"
         else:
@@ -7360,7 +7535,7 @@ def _index_usage(
 ) -> Tuple[bool, Optional[str]]:
     idx = rep.index
     if idx is None:
-        return False, None
+        return False, "index state unavailable"
     if idx.summaries_open:
         return True, idx.index_visibility_error or rep.lsof_error
     if proc_override is not None:
@@ -7669,19 +7844,24 @@ def run_interactive_menu(
     init_claude_scope: Optional[str] = None,
     claude_hint_available: bool = False,
     claude_loaded: Optional[bool] = None,
+    access_map: Optional[Dict[str, ProviderAccess]] = None,
 ) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("ERROR: interactive UI requires a TTY.", file=sys.stderr)
         return 1
 
+    agy_disabled = bool(access_map is not None and access_map.get("antigravity") and access_map["antigravity"].explicit_disable)
+    claude_disabled = bool(access_map is not None and access_map.get("claude") and access_map["claude"].explicit_disable)
     h_str = f"{args.min_age:g}"
-    has_agy = any(r.provider == "antigravity" for r in reports)
-    has_claude = any(r.provider == "claude" for r in reports)
+    has_agy = (not agy_disabled) and any(r.provider == "antigravity" for r in reports)
+    has_claude = (not claude_disabled) and any(r.provider == "claude" for r in reports)
     if claude_loaded is None:
         claude_loaded = has_claude
-    # Initial TUI scope priority: explicit --claude arg > saved config.json (local, only when Claude exists) > forks (pure Claude) > off.
+    # Initial TUI scope priority: explicit disable > explicit --claude arg > saved config.json > forks (pure Claude) > off.
     cli_claude = _resolved_claude_arg(args)
-    if init_claude_scope is not None:
+    if claude_disabled:
+        claude_scope = "off"
+    elif init_claude_scope is not None:
         claude_scope = init_claude_scope
     elif cli_claude is not None:
         claude_scope = cli_claude
@@ -7819,13 +7999,17 @@ def run_interactive_menu(
 
     def reload_plan() -> None:
         nonlocal reports, snap, claude_loaded, claude_hint_available
-        state, agy_reports = build_plan(
-            t3_home, include_superseded=args.include_superseded,
-            include_unknown=args.include_unknown, min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
-        )
-        claude_hint_available = _state_has_claude(state) or (getattr(args, "claude_home", None) is not None)
+        state_db, state = _open_verified_t3_state(t3_home / "userdata")
+        agy_reports: List[ProfileReport] = []
+        if not agy_disabled:
+            _, agy_reports = build_plan(
+                t3_home, include_superseded=args.include_superseded,
+                include_unknown=args.include_unknown, min_age_hours=args.min_age,
+                skip_lsof=args.skip_lsof, state=state, state_db=state_db,
+            )
+        claude_hint_available = (not claude_disabled) and (_state_has_claude(state) or (getattr(args, "claude_home", None) is not None))
         claude_rep: Optional[ProfileReport] = None
-        if claude_scope != "off":
+        if (not claude_disabled) and claude_scope != "off":
             claude_rep = load_claude_report(state=state)
             claude_loaded = True
         else:
@@ -7936,7 +8120,7 @@ def run_interactive_menu(
                 tr.toggle_and_save()
                 continue
             if k == "c":
-                if snap.has_claude_report or claude_hint_available or claude_scope != "off":
+                if (not claude_disabled) and (snap.has_claude_report or claude_hint_available or claude_scope != "off"):
                     claude_scope = CLAUDE_SCOPE_ORDER[(CLAUDE_SCOPE_ORDER.index(claude_scope) + 1) % len(CLAUDE_SCOPE_ORDER)]
                     if claude_scope != "off" and not claude_loaded:
                         try:
@@ -8339,8 +8523,15 @@ def _run_cleanup_locked(
         elif isinstance(exc, OwnerMismatchError) and not out.error_diag:
             out.error_diag = format_diag(code="owner")
 
-    for s in chosen:
-        get_provider_spec(s.provider)
+    try:
+        for s in chosen:
+            get_provider_spec(s.provider)
+            if s.category == "ACTIVE" or s.hard_block_reason is not None:
+                raise ContractError(f"Refusing to clean protected or hard-blocked session {s.provider}:{s.uuid}")
+    except ContractError as exc:
+        add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+        out.failed_stage = "trash"
+        return out
 
     any_file_error = False
     interrupted = False
@@ -8363,7 +8554,7 @@ def _run_cleanup_locked(
                 root_dir, group_sessions, tr, ts=ts, multi_profile=multi_profile,
                 provider=provider, state_db=t3_home / "userdata" / "statev2.sqlite",
                 expected_stats=rev.expected_stats or None,
-                move_plans=rev.move_plans or None,
+                move_plans=rev.move_plans,
                 blob_file_fingerprints=rev.blob_file_fingerprints or None,
                 post_trash_warnings=pt_warnings,
             )
@@ -8396,6 +8587,10 @@ def _run_cleanup_locked(
                 tr("trash_partial_rollback", p=prof_tag, path=escape_display_path(str(exc.bundle_dir)), files=unrolled),
                 code=code,
             )
+            clean_reason = sanitize_message_text(exc.reason)
+            if clean_reason and clean_reason != tr("err_interrupted"):
+                out.stderr_lines.append(f"    {st.subtle(clean_reason)}")
+                out.display_items.append(("info", clean_reason))
             if exc.interrupted:
                 interrupted = True
             return True
@@ -8432,12 +8627,20 @@ def _run_cleanup_locked(
                     t3_home, tr, prov_chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours,
                     home_override=homes.get(spec.key), diag_out=probe_diags,
                 )
+                chosen_ids = {id(s) for s in prov_chosen}
+                if any(id(s) not in chosen_ids for s in rev.approved):
+                    raise ContractError(f"Reverify for {spec.key} returned unapproved session")
             except KeyboardInterrupt:
                 add_err(tr("err_interrupted"), code=130)
-                return out
+                interrupted = True
+                prov_file_error = True
+                any_file_error = True
+                break
             except ContractError as exc:
                 add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-                return out
+                prov_file_error = True
+                any_file_error = True
+                break
             except Exception as exc:
                 add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
                 prov_file_error = True
@@ -8568,8 +8771,20 @@ class AutoSettings:
     claude: str = "off"  # off | forks | deleted | all
     antigravity_enabled: bool = True
     antigravity_deleted: bool = True
+    claude_deleted: Optional[bool] = None
+    claude_superseded: Optional[bool] = None
     pi_enabled: bool = False
     pi_deleted: bool = True
+
+    def __post_init__(self) -> None:
+        if self.claude != "off":
+            self.claude_deleted = self.claude in ("deleted", "all")
+            self.claude_superseded = self.claude in ("forks", "all")
+        else:
+            if self.claude_deleted is None:
+                self.claude_deleted = False
+            if self.claude_superseded is None:
+                self.claude_superseded = False
 
     def run_times(self) -> List[Tuple[int, int]]:
         # Fixed clock times in both modes: launchd drops elapsed-time intervals that pass during sleep.
@@ -8577,11 +8792,27 @@ class AutoSettings:
             return [(int(self.time[:2]), int(self.time[3:]))]
         return [(h, 0) for h in range(0, 24, self.every)]
 
-    def has_any_active_scope(self) -> bool:
-        agy_on = self.antigravity_enabled and (self.antigravity_deleted or self.superseded or self.unknown or self.index)
-        claude_on = self.claude != "off"
-        pi_on = self.pi_enabled and self.pi_deleted
-        return agy_on or claude_on or pi_on
+    def validate_scopes(self) -> Optional[str]:
+        """Validate each enabled provider has at least one active scope and at least one provider is enabled."""
+        if self.antigravity_enabled and not (self.antigravity_deleted or self.superseded or self.unknown or self.index):
+            return "antigravity enabled with empty scope"
+        if self.claude != "off" and not (self.claude_deleted or self.claude_superseded):
+            return "claude enabled with empty scope"
+        if self.pi_enabled and not self.pi_deleted:
+            return "pi enabled with empty scope"
+        if not (self.antigravity_enabled or self.claude != "off" or self.pi_enabled):
+            return "no provider enabled"
+        return None
+
+    def is_v1_lossless(self) -> bool:
+        """Whether serializing to v1 schedule.json preserves every provider enable and scope field without loss."""
+        return (
+            self.antigravity_enabled
+            and self.antigravity_deleted
+            and not self.pi_enabled
+            and self.pi_deleted
+            and (self.claude != "off" or (not self.claude_deleted and not self.claude_superseded))
+        )
 
     def to_v1_dict(self) -> Dict[str, object]:
         return {
@@ -8612,8 +8843,8 @@ class AutoSettings:
                 },
                 "claude": {
                     "enabled": self.claude != "off",
-                    "deleted": self.claude in ("deleted", "all"),
-                    "superseded": self.claude in ("forks", "all"),
+                    "deleted": bool(self.claude_deleted) if self.claude == "off" else (self.claude in ("deleted", "all")),
+                    "superseded": bool(self.claude_superseded) if self.claude == "off" else (self.claude in ("forks", "all")),
                 },
                 "pi": {
                     "enabled": self.pi_enabled,
@@ -8729,11 +8960,14 @@ def load_auto_settings(config_dir: Path) -> AutoSettings:
             claude=c_scope,
             antigravity_enabled=agy["enabled"],
             antigravity_deleted=agy["deleted"],
+            claude_deleted=cld["deleted"],
+            claude_superseded=cld["superseded"],
             pi_enabled=pi_c["enabled"],
             pi_deleted=pi_c["deleted"],
         )
-        if not cfg.has_any_active_scope():
-            raise ValueError("no active scope enabled")
+        scope_err = cfg.validate_scopes()
+        if scope_err is not None:
+            raise ValueError(scope_err)
         return cfg
 
     normalized = dict(raw)
@@ -8919,8 +9153,14 @@ def enable_auto_clean(
     """Save the settings and (re)register the job; a failure restores the previous job and settings."""
     if (Path(__file__).resolve().parent / ".git").exists():
         raise RuntimeError(tr("auto_err_git"))
-    if not settings.has_any_active_scope():
-        raise ValueError("at least one provider scope must be enabled")
+    scope_err = settings.validate_scopes()
+    if scope_err is not None:
+        raise ValueError(scope_err)
+    if not settings.is_v1_lossless():
+        raise ContractError(
+            "Refusing to downgrade v2 schedule settings to v1 format because disabled provider/scope choices would be lost.",
+            diag=format_diag(code="settings"),
+        )
     verify_t3_contract(t3_home / "userdata")
     pinned_claude: Optional[Path] = None
     if settings.claude != "off" or claude_home is not None:
@@ -9039,6 +9279,7 @@ def run_auto_clean(
             )
             reports.extend(agy_reports)
         claude_issue_diag = ""
+        claude_safety_refused = False
         if cfg.claude != "off":
             try:
                 c_rep, _ = build_claude_plan(
@@ -9049,6 +9290,7 @@ def run_auto_clean(
                 if c_rep is not None:
                     if c_rep.owner_mismatch_error:
                         claude_issue_diag = format_diag(code="owner")
+                        claude_safety_refused = True
                         if not agy_reports:
                             last["state"], code, new_diag = "refused", 2, claude_issue_diag
                             return code
@@ -9058,6 +9300,8 @@ def run_auto_clean(
                         reports.append(c_rep)
             except Exception as exc:
                 claude_issue_diag = format_diag(exc)
+                if isinstance(exc, ContractError):
+                    claude_safety_refused = True
                 if not agy_reports:
                     last["state"] = "refused" if isinstance(exc, ContractError) else "error"
                     code, new_diag = (2 if isinstance(exc, ContractError) else 1), claude_issue_diag
@@ -9080,6 +9324,9 @@ def run_auto_clean(
         )
         if out.lock_busy:
             last["state"], new_diag = "busy", claude_issue_diag
+        elif code == 0 and claude_safety_refused:
+            # Mixed run where another provider completed while Claude hit a fail-closed safety refusal: exit non-zero.
+            last["state"], code, new_diag = "refused", 1, claude_issue_diag
         elif code == 0 and (out.contract_diag or schema_diag):
             last["state"], new_diag = "contract", out.contract_diag or schema_diag
         elif code == 0 and (claude_issue_diag or any(rep.staging_blocked or (rep.index is not None and rep.index.summaries_read_error) for rep in reports)):
@@ -9240,14 +9487,16 @@ def run_schedule_command(
         when = f" · {_auto_when(settings, tr)}" if job.command and settings else ""
         print(tr("act_auto").rstrip("…") + tr("colon") + _auto_state_text(job, tr) + when)
     if job.command and settings:
-        scope = [tr("m_del_old")]
-        scope += [
-            tr(k) for k, on in (
-                ("m_super", settings.superseded),
-                ("m_unknown", settings.unknown),
-                ("m_index", settings.index),
-            ) if on
-        ]
+        scope: List[str] = []
+        if settings.antigravity_enabled:
+            scope += [
+                tr(k) for k, on in (
+                    ("m_del_old", settings.antigravity_deleted),
+                    ("m_super", settings.superseded),
+                    ("m_unknown", settings.unknown),
+                    ("m_index", settings.index),
+                ) if on
+            ]
         if settings.claude != "off":
             scope.append(f"{tr('auto_claude')}: {tr(CLAUDE_SCOPE_KEYS[settings.claude][0])}")
         cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_24")
@@ -9383,7 +9632,7 @@ def tui_auto_clean(
                         return "info", tr("auto_stopped")
                     enable_auto_clean(draft, t3_home, tr, claude_home=claude_home)
                     return "info", tr("auto_saved", when=_auto_when(draft, tr))
-                except (OSError, RuntimeError, sqlite3.Error) as exc:
+                except (ContractError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                     error = tr("auto_err", err=sanitize_message_text(str(exc)))
                     if on_diag is not None:
                         on_diag(format_diag(exc))
@@ -11056,9 +11305,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--dry-run (-n) cannot be combined with --apply or --interactive (-i).")
 
     is_tui = args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty())
-    claude_home = args.claude_home.expanduser() if args.claude_home is not None else None
     if args.schedule is None and not args.update:
-        access_map = resolve_cli_provider_access(args, parser, is_tui=is_tui, claude_home=claude_home)
+        # Defer expanduser() until after --ssh forwarding so remote ~user paths are not expanded locally.
+        access_map = resolve_cli_provider_access(args, parser, is_tui=is_tui, claude_home=None)
     else:
         access_map = {}
 
@@ -11074,6 +11323,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.update:
         return run_self_update(st, tr)
     t3_home = (args.t3_home if args.t3_home is not None else default_t3_home()).expanduser()
+    claude_home = args.claude_home.expanduser() if args.claude_home is not None else None
+    if "claude" in access_map and claude_home is not None:
+        ca = access_map["claude"]
+        access_map["claude"] = ProviderAccess(
+            scan=ca.scan, apply=ca.apply, explicit_disable=ca.explicit_disable,
+            scopes=ca.scopes, home_override=claude_home,
+        )
 
     if args.schedule is not None:
         return run_schedule_command(args.schedule, t3_home, st, tr, claude_home=claude_home)
@@ -11090,8 +11346,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
                     probe_index=probe_index, tr=tr,
                 )
-            has_claude_hint = _state_has_claude(state) or (claude_home is not None)
             claude_access = access_map["claude"]
+            has_claude_hint = (not claude_access.explicit_disable) and (_state_has_claude(state) or (claude_home is not None))
             if claude_access.explicit_disable:
                 init_tui_scope = "off"
             elif claude_access.apply:
@@ -11138,10 +11394,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             init_claude_scope=init_tui_scope,
             claude_hint_available=has_claude_hint,
             claude_loaded=scan_claude,
+            access_map=access_map,
         )
 
-    print_report(reports, args, st, tr, t3_home)
+    print_report(reports, args, st, tr, t3_home, access_map=access_map)
     if not args.apply:
+        enabled_keys = [k for k, a in access_map.items() if a.apply]
+        refused_keys = {
+            rep.provider for rep in reports
+            if rep.provider in enabled_keys and rep.scan_error
+        }
+        if refused_keys:
+            return 2 if len(refused_keys) == len(enabled_keys) else 1
         return 0
 
     for rep in reports:

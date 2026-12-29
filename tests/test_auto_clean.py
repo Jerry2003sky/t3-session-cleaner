@@ -1098,14 +1098,30 @@ class TestSchedule(AutoCleanCase):
 
     def test_schedule_v2_decoder_and_corrupt_on_refusal(self):
         t = self.root / "t_v2_sched"
-        base.make_fixture(t)
+        acps, agy_dels = base.make_fixture(t, del_sizes=(512,))
         self.cfg.mkdir(parents=True, exist_ok=True)
 
-        # (1) Valid v2 schedule.json decodes into AutoSettings accurately (including Antigravity disabled + Claude enabled).
+        # (1) Valid v2 schedule.json decodes losslessly (including disabled Claude scope & disabled Antigravity).
+        v2_lossless = {
+            "version": 2,
+            "mode": "interval",
+            "time": "09:30",
+            "every": 3,
+            "ignore_cooldown": True,
+            "providers": {
+                "antigravity": {"enabled": True, "deleted": True, "superseded": False, "unknown": False, "index": True},
+                "claude": {"enabled": False, "deleted": False, "superseded": True},
+                "pi": {"enabled": False, "deleted": True},
+            },
+        }
+        (self.cfg / "schedule.json").write_text(json.dumps(v2_lossless), encoding="utf-8")
+        decoded0 = mod.load_auto_settings(self.cfg)
+        self.assertEqual(decoded0.to_v2_dict(), v2_lossless)
+
         v2_valid = mod.AutoSettings(
             mode="interval", time="09:30", every=3, ignore_cooldown=True,
             superseded=False, unknown=False, index=False, claude="forks",
-            antigravity_enabled=False, antigravity_deleted=True, pi_enabled=False, pi_deleted=True,
+            antigravity_enabled=False, antigravity_deleted=False, pi_enabled=False, pi_deleted=True,
         ).to_v2_dict()
         (self.cfg / "schedule.json").write_text(json.dumps(v2_valid), encoding="utf-8")
         decoded = mod.load_auto_settings(self.cfg)
@@ -1114,8 +1130,17 @@ class TestSchedule(AutoCleanCase):
         self.assertFalse(decoded.pi_enabled)
         self.assertEqual((decoded.mode, decoded.every, decoded.ignore_cooldown), ("interval", 3, True))
 
-        # (2) Strict v2 rejection cases: bad version, bool-as-int, extra key, missing provider, pi enabled (Phase 1),
-        #     all providers disabled, or enabled provider with zero active scopes.
+        # (1b) --schedule on MUST refuse (exit 2) to downgrade non-v1-lossless v2 settings (never re-enables Antigravity!).
+        raw_v2_text = (self.cfg / "schedule.json").read_text(encoding="utf-8")
+        r_v2_on = self._cli("--schedule", "on", "--t3-home", str(t), "--lang", "en")
+        self.assertEqual(r_v2_on.returncode, 2, r_v2_on.stdout + r_v2_on.stderr)
+        self.assertEqual((self.cfg / "schedule.json").read_text(encoding="utf-8"), raw_v2_text)
+        # Running scheduled job with antigravity.enabled=false MUST leave Antigravity deleted session untouched!
+        self.assertEqual(self._run(t), 0)
+        self.assertTrue((acps[0] / "conversations" / f"{agy_dels[0]}.db").exists())
+
+        # (2) Strict v2 rejection cases: bad version, bool-as-int, extra key, missing provider, pi enabled,
+        #     all providers disabled, OR any single enabled provider with zero active scopes (even if another is active).
         bad_v2 = [
             {**v2_valid, "version": 3},
             {**v2_valid, "version": True},
@@ -1148,6 +1173,14 @@ class TestSchedule(AutoCleanCase):
             {
                 **v2_valid,
                 "providers": {
+                    "antigravity": {"enabled": True, "deleted": False, "superseded": False, "unknown": False, "index": False},
+                    "claude": {"enabled": True, "deleted": False, "superseded": True},
+                    "pi": {"enabled": False, "deleted": True},
+                },
+            },
+            {
+                **v2_valid,
+                "providers": {
                     "antigravity": {"enabled": False, "deleted": True, "superseded": False, "unknown": False, "index": False},
                     "claude": {"enabled": True, "deleted": False, "superseded": False},
                     "pi": {"enabled": False, "deleted": True},
@@ -1160,14 +1193,35 @@ class TestSchedule(AutoCleanCase):
                 with self.assertRaises(ValueError):
                     mod.load_auto_settings(self.cfg)
 
-        # (3) --schedule on MUST refuse (exit 2) and NEVER overwrite an existing corrupt schedule.json!
+        # (3) --schedule on MUST refuse (exit 2) and NEVER overwrite an existing corrupt schedule.json
+        #     in either target config dir OR a different registered job config dir!
         corrupt_text = '{"version": 2, "corrupt": true}'
         (self.cfg / "schedule.json").write_text(corrupt_text, encoding="utf-8")
         r_on = self._cli("--schedule", "on", "--t3-home", str(t), "--lang", "en")
         self.assertEqual(r_on.returncode, 2, r_on.stdout + r_on.stderr)
         self.assertEqual((self.cfg / "schedule.json").read_text(encoding="utf-8"), corrupt_text)
+        # Registered job points to another config_dir whose schedule.json is corrupt while target dir has none.
+        (self.cfg / "schedule.json").unlink()
+        other_cfg = self.root / "other_job_cfg"
+        other_cfg.mkdir()
+        (other_cfg / "schedule.json").write_text(corrupt_text, encoding="utf-8")
+        with mock.patch.object(mod, "read_auto_job", return_value=mod.AutoJob("on", ["p", "s", "--schedule", "run", "--t3-home", str(t)], other_cfg)):
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                rc_other = mod.run_schedule_command("on", t, mod.Style(False), self.tr)
+        self.assertEqual(rc_other, 2)
+        self.assertEqual((other_cfg / "schedule.json").read_text(encoding="utf-8"), corrupt_text)
         # --schedule off still works even when schedule.json is corrupt.
         self.assertEqual(self._cli("--schedule", "off", "--lang", "en").returncode, 0)
+
+        # (4) Mixed scheduled run where Antigravity succeeds and Claude raises ContractError (safety refusal)
+        #     must exit non-zero (1) instead of silently returning 0, while preserving Antigravity's cleaned count!
+        self._settings(claude="all", index=False)
+        with mock.patch.object(mod, "build_claude_plan", side_effect=mod.ContractError("claude breaker")):
+            rc_mix = self._run(t)
+        self.assertEqual(rc_mix, 1)
+        last_mix = self._last()
+        self.assertEqual(last_mix["state"], "refused")
+        self.assertEqual(last_mix["sessions"], 1)
 
 
 if __name__ == "__main__":
