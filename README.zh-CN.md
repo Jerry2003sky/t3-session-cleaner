@@ -38,17 +38,17 @@ chmod +x ~/.local/bin/t3-session-cleaner
 
 ### 交互式 TUI
 
-在终端执行 `t3-session-cleaner`（窗口至少 74×20，配色自动适应深色或浅色背景）即可打开多 Provider 并列主面板，按需启停 **Antigravity**、**Claude Code**、**Pi**、配置各自范围、执行「清理可清项」或逐条勾选：
+在终端执行 `t3-session-cleaner`（窗口至少 74×20，配色自动适应深色或浅色背景）即可打开多 Provider 并列主面板，按需启停 **Antigravity**、**Claude Code**、**Pi**、配置各自范围、执行「立即清理」或逐条勾选：
 
 <p align="center">
   <img src="./assets/tui-select-zh.png" alt="t3-session-cleaner 自定义会话勾选视图" width="760" />
 </p>
 
 - **并列 Provider 行与范围抽屉** — 首次默认开启 `Antigravity`，`Claude Code` 与 `Pi` 默认关闭（纯 Claude 环境自动开启 Claude）；停用的 Provider 完全跳过扫盘。光标移至 Provider 行按 `Space` 实时启停（首次启用按需扫描），按 `Enter` 打开专属**范围抽屉**：
-  - **Antigravity**：`已删对话`（>24h 冷静期，含子代理）、`旧版会话`（撤回、`/clear`、恢复失败旧段）、`未关联会话`（磁盘上无 T3 线程记录的会话）、`失效索引`（无活跃 `agy` 时清理既有失效索引行）。
+  - **Antigravity**：`已删对话`（>24h 冷静期，含子代理）、`旧版`（撤回、`/clear`、恢复失败旧段）、`未关联`（磁盘上无 T3 线程记录的会话）、`失效索引`（无活跃 `agy` 时清理既有失效索引行）。
   - **Claude Code**：`已删对话`（T3 产生的已删线程及历史 attempt）、`压缩旧代`（活跃线程后台压缩旧链，固定 24h 下限，留 K=1 回滚缓冲）。
   - **Pi**：`已删对话`（T3 产生的已删 `.jsonl` 会话及伴生 `-blobs/`，固定 24h 下限）。旧版 Pi 会话作为回滚目标永久受保护。
-- **清理可清项** — 按全部已启用 Provider 当前范围并集一键清理（Antigravity 开启 `失效索引` 时一并清理既有失效索引）。TUI 启停与范围偏好仅保存在本机 `config.json`，不影响 CLI `--apply`、自动清理或 `--ssh`；命令行传入 Provider 参数仅当次覆盖。
+- **立即清理** — 按全部已启用 Provider 当前范围并集一键清理（Antigravity 开启 `失效索引` 时一并清理既有失效索引）。TUI 启停与范围偏好仅保存在本机 `config.json`，不影响 CLI `--apply`、自动清理或 `--ssh`；命令行传入 Provider 参数仅当次覆盖。
 - **自定义勾选…** — 跨全部已启用 Provider 逐条挑会话，支持手动勾选冷静期内会话、未关联 Antigravity 会话，或按 `b` 展开 Claude 回滚缓冲。
 
 | 按键 | 功能 |
@@ -167,7 +167,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 5. **单包废纸篓与安全索引同步**：
    - **文件清理**：打包为单个带时间戳目录移入废纸篓（macOS 经 `/usr/bin/trash`；Linux 同分区使用归属当前用户的私有 `0700` FreeDesktop Trash v1.0 目录原子落盘，跨分区仅用 `gio trash`；无 `gio` 或挂载点拒收时可将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）；回滚未能完成时保留暂存目录与 `restore.sh`，绝不删原件。
    - **索引准入**：逐 Profile 判定，仅当目标 Profile 无 `agy` 进程引用（`cmdline` 主防线）、无其他进程持有索引句柄、`.t3-clean-staging` 干净，且通过 `server-owner.sqlite` PID namespace 可见性证明时才改写（Linux 缺少 `server-owner.sqlite` 仍按 Fail-Closed 拒改；`--skip-lsof` 永不绕过索引探测；仅通过 `GEMINI_HOME`/`ANTIGRAVITY_GEMINI_DIR` 启动且无打开句柄的独立 `agy` 不在 `cmdline` 检测范围内）。
-   - **触发口径**：CLI 须显式传 `--prune-summaries`；自动清理按其「失效索引」设置执行，且仅在该 Profile 本次清理了会话或失效行达 20 条时改写；TUI「清理可清项」在 Antigravity 开启 `失效索引` 时一并移除确认页锁定的既有失效行（关闭该范围或走「自定义勾选…」时仅同步本次清理行，可按 `p` 开关）。
+   - **触发口径**：CLI 须显式传 `--prune-summaries`；自动清理按其「失效索引」设置执行，且仅在该 Profile 本次清理了会话或失效行达 20 条时改写；TUI「立即清理」在 Antigravity 开启 `失效索引` 时一并移除确认页锁定的既有失效行（关闭该范围或走「自定义勾选…」时仅同步本次清理行，可按 `p` 开关）。
    - **原子写入与收敛**：改写前校验 SQLite 已知表/无触发器/无外键契约与 `.pb` wire 结构，将 WAL 合并快照 + 原 `.pb` + `restore.sh`（还原需退出 T3）备份进废纸篓；遇并发提交（`PRAGMA data_version`）或 `.pb` 漂移立即中止。新 `.pb` 临时文件先在写锁外落盘并 `fsync`，再于屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP` 内先 `os.replace` 后 `conn.commit()`；若 `.pb` 已更新而 SQLite 提交失败，重跑清理可自动收敛已删/旧版/空壳行（未关联会话可由废纸篓备份还原）。
    - **可清索引行**：不活跃、磁盘无对应文件、**且**满足以下之一：
      - T3 标记为已删或旧版会话（含递归展开的子代理与 `/swarm` worker）；
@@ -183,7 +183,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 - **原生会话隔离**：仅处理同时具备 T3 数据库证据与纯 `t3-code` 入口标记的会话，完全忽略原生 Claude Code / Desktop 会话且不做未关联清理；落盘前全文件校验入口标记，避免误删被原生 Claude Code 手动恢复接管过的会话。
 - **压缩旧链判定**：仅当旧会话同时被同一活跃线程的 `run_attempts` 记录、且沿当前活跃 head 的 `forkedFrom` 连续可达时才视作压缩旧代（`forkedFrom` 只扩大保护集，绝不扩大删除集）。`forks` 范围不触碰已删 Claude 线程及其历史 attempt（注意 Claude Code 自身仍可能按其保留策略过期旧会话）。
-- **K=1 回滚缓冲与防断链**：默认保留最近 1 代作回滚缓冲（无父代的 2 代链根文件除外）。回滚缓冲在主面板与 `-n` 归入「受保护」，在「自定义勾选」默认隐藏、仅按 `b` 展开并以 `缓冲` 徽章展示，绝不进「清理可清项」/CLI/自动清理；禁止在未清同一对话更早旧代前单独删缓冲以防断链。
+- **K=1 回滚缓冲与防断链**：默认保留最近 1 代作回滚缓冲（无父代的 2 代链根文件除外）。回滚缓冲在主面板与 `-n` 归入「受保护」，在「自定义勾选」默认隐藏、仅按 `b` 展开并以 `缓冲` 徽章展示，绝不进「立即清理」/CLI/自动清理；禁止在未清同一对话更早旧代前单独删缓冲以防断链。
 - **伴生目录与冷却下限**：压缩旧代仅移走 `.jsonl` 而保留伴生目录（防破坏活跃会话引用的 `tool-results`，已留伴生目录后续不自动回收）。已删 Claude 线程的预览体积为预估上限——移走伴生目录前会递归扫描全部保留 `.jsonl`（含嵌套 `subagents/*.jsonl`），发现引用或扫描不完整即保留。旧代固定遵守 24 小时冷却下限（存活探测失败时，24 小时内的已删 Claude 会话同样受此下限保护，即使传 `--min-age 0`）。
 - **多目录与属主**：T3 配置多个不同 Claude 实例目录时仅扫描首个并提示；TUI 中仅 Claude 属主异常时只禁用 Claude 清理。
 
