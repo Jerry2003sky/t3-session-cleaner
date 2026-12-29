@@ -103,6 +103,42 @@ CLAUDE_CMDLINE_UUID_RE = re.compile(
 CLAUDE_COMPANION_REF_RE = re.compile(
     rb"/projects/([^/\"'\s\\]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/"
 )
+PI_MANAGED_DIRS = ("sessions",)
+PI_GUARD_SECS = 24 * 3600.0
+PI_PROFILE_LABEL = "Pi"
+PI_FIRST_LINE_MAX_BYTES = 1024 * 1024
+PI_REVERIFY_MAX_ROUNDS = 5
+PI_SCOPES: Dict[str, Tuple[str, ...]] = {
+    "off": (),
+    "deleted": ("DELETED",),
+}
+PI_SCOPE_KEYS: Dict[str, str] = {
+    "off": "pi_scope_off",
+    "deleted": "pi_scope_deleted",
+}
+PI_EXACT_PROC_NAMES: FrozenSet[str] = frozenset({"pi", "pi-rpc", "pi-coding-agent", "pi-acp"})
+PI_SESSION_FILENAME_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9-]+Z_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
+)
+PI_BLOBS_DIR_RE = re.compile(
+    r"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})-blobs$"
+)
+PI_PATH_UUID_RE = re.compile(
+    r"(?<![0-9a-fA-F])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\.jsonl(?![0-9A-Za-z._-])|-blobs(?:/|$|[\"'\\\s]))"
+)
+PI_REQUIRED_SCHEMA: Dict[str, Set[str]] = {
+    "orchestration_v2_projection_threads": {"payload_json"},
+    "orchestration_v2_projection_provider_turns": {
+        "provider_turn_id", "thread_id", "provider_thread_id", "status", "started_at", "completed_at", "payload_json",
+    },
+    "orchestration_v2_projection_provider_sessions": {
+        "provider_session_id", "thread_id", "provider", "driver", "status", "payload_json",
+    },
+    "provider_session_runtime": {"thread_id", "provider_name", "runtime_payload_json"},
+}
+PI_TERMINAL_HANDOFF_STATUSES = {"ready", "consumed", "completed", "cancelled", "disposed", "superseded"}
+PI_TERMINAL_TRANSFER_STATUSES = {"consumed", "resolved_portable", "cancelled", "disposed", "superseded"}
+PI_TERMINAL_OUTBOX_STATUSES = {"succeeded", "cancelled"}
 ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ANSI_ESC_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -520,6 +556,23 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_claude_scan": "正在扫描 Claude 会话…",
         "tui_too_small": "窗口过小（{cur}），请放大到至少 {need}；Esc 返回",
         "home_more_warnings": "另有 {n} 条警告",
+        "note_pi_24h": "Pi 24h 冷静期",
+        "note_pi_cwd": "Pi 同目录运行",
+        "note_pi_rollback": "Pi 回滚目标",
+        "pi_scope_off": "未启用",
+        "pi_scope_deleted": "已删对话",
+        "pi_scan_warn": "Pi 扫描失败：{err}",
+        "pi_probe_warn": "Pi 活跃进程检测失败（{err}）；已按 fail-closed 保护全部 Pi 候选",
+        "pi_fragment_warn": "发现非标准首行的 Pi 会话残片（已自动保护）：{path}",
+        "pi_post_trash_reappeared": "移入废纸篓（{bundle}）后检测到 Pi 原路径重新出现新写入：{path}（请退出 Pi 后核对并人工决定是否保留）",
+        "pi_merge_hint": "检测到原路径重新出现新写入（{orig}），暂存原件完整保留在 {staged}；请退出 Pi，确认残片首条 parentId 等于原件末条 id 后再人工拼接合并。",
+        "rev_pi_24h": "处于 Pi 24 小时强制冷静期（不可绕过）",
+        "rev_pi_cwd": "检测到同工作目录有活跃 Pi 进程或进程探测失败",
+        "rev_pi_closure": "被其他保留会话的 parentSession 或 spillPath 引用",
+        "rev_pi_purity": "未通过 Pi 纯 T3 轮次对账或末条对齐校验",
+        "rev_pi_parent": "分叉父会话文件在磁盘缺失",
+        "cli_pi_hint": "（检测到 {n} 个可清理 Pi 会话，共 {sz}；如需清理请附加 {flags}）",
+        "confirm_pi_del": "Pi 已删会话移入废纸篓后将无法在 Pi 中直接恢复，直到运行包内 restore.sh。",
     },
     "en": {
         "app_sub": "T3 Session Cleanup",
@@ -879,6 +932,23 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_claude_scan": "Scanning Claude sessions…",
         "tui_too_small": "Window too small ({cur}); enlarge to at least {need}. Esc: back",
         "home_more_warnings": "{n} more warning(s)",
+        "note_pi_24h": "Pi 24h floor",
+        "note_pi_cwd": "Pi cwd busy",
+        "note_pi_rollback": "Pi rollback",
+        "pi_scope_off": "Off",
+        "pi_scope_deleted": "Deleted",
+        "pi_scan_warn": "Pi scan failed: {err}",
+        "pi_probe_warn": "Pi process probe failed ({err}); all Pi candidates protected (fail-closed)",
+        "pi_fragment_warn": "Protected Pi session fragment without standard header: {path}",
+        "pi_post_trash_reappeared": "Pi path reappeared after moving bundle ({bundle}) to Trash: {path} (quit Pi and inspect manually)",
+        "pi_merge_hint": "Original path reappeared ({orig}); staged original kept intact at {staged}. Quit Pi, verify fragment's first parentId equals original's last id, then merge manually.",
+        "rev_pi_24h": "within mandatory 24h Pi cooldown floor",
+        "rev_pi_cwd": "active Pi process in same cwd or probe failed",
+        "rev_pi_closure": "referenced by retained session parentSession or spillPath",
+        "rev_pi_purity": "failed Pi T3 turn reconciliation or head alignment",
+        "rev_pi_parent": "parentSession file is missing on disk",
+        "cli_pi_hint": "({n} cleanable Pi session(s), {sz}; pass {flags} to include)",
+        "confirm_pi_del": "Deleted Pi sessions cannot be resumed in Pi until restored via restore.sh.",
     },
 }
 
@@ -6239,6 +6309,1646 @@ def reverify_claude_before_execute(
     return approved, blocked, expected_stats
 
 
+# ------------------------- Pi sessions -------------------------
+
+
+@dataclass
+class PiTurnInfo:
+    thread_id: str
+    status: str
+    started_at: Optional[float]
+    completed_at: Optional[float]
+    native_turn_id: Optional[str]
+
+
+@dataclass
+class PiState:
+    live_threads: Dict[str, Tuple[str, Optional[str]]] = field(default_factory=dict)
+    deleted_threads: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    imported_thread_ids: Set[str] = field(default_factory=set)
+    path_threads: Dict[Tuple[Path, str], Set[str]] = field(default_factory=dict)
+    head_ids_by_path: Dict[Tuple[Path, str], Set[str]] = field(default_factory=dict)
+    head_conflict_paths: Set[Tuple[Path, str]] = field(default_factory=set)
+    active_pi_paths: Set[Tuple[Path, str]] = field(default_factory=set)
+    has_live_pi_threads: bool = False
+    protected_paths: Dict[Tuple[Path, str], Tuple[str, str]] = field(default_factory=dict)
+    protected_uuids: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    superseded_pi_paths: Dict[Tuple[Path, str], Tuple[str, str]] = field(default_factory=dict)
+    deleted_pi_paths: Dict[Tuple[Path, str], Tuple[str, str, Optional[float]]] = field(default_factory=dict)
+    sessions_by_thread: Dict[str, List[str]] = field(default_factory=dict)
+    sessions_by_path: Dict[Tuple[Path, str], List[str]] = field(default_factory=dict)
+    turns_by_path: Dict[Tuple[Path, str], List[PiTurnInfo]] = field(default_factory=dict)
+    orphan_live_turn_ids: Set[str] = field(default_factory=set)
+
+
+def _pi_canon_path(raw: Optional[object]) -> Optional[Tuple[Path, str]]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or not os.path.isabs(s):
+        return None
+    p = Path(s)
+    if not p.name:
+        return None
+    try:
+        parent = p.parent.resolve() if p.parent.exists() else Path(os.path.normpath(str(p.parent)))
+    except OSError:
+        parent = Path(os.path.normpath(str(p.parent)))
+    return parent, p.name
+
+
+def _pi_extract_filename_uuid(name: str) -> Optional[str]:
+    m = PI_SESSION_FILENAME_RE.match(name)
+    return m.group(1).lower() if m else None
+
+
+def _pi_extract_all_uuids(text: Optional[str]) -> Set[str]:
+    if not text:
+        return set()
+    return {u.lower() for u in PI_PATH_UUID_RE.findall(text)}
+
+
+def _pi_norm_cwd(raw: Optional[str]) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        if os.path.exists(s):
+            return os.path.realpath(s)
+    except OSError:
+        pass
+    return os.path.normpath(s)
+
+
+def _parse_json_strict(raw: Optional[str], context: str) -> dict:
+    """Strictly parse a JSON object; fail-closed with ContractError on any corruption or non-dict value."""
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ContractError(f"Corrupt JSON in Pi {context}", diag=format_diag(code="pi_json")) from exc
+    if not isinstance(parsed, dict):
+        raise ContractError(f"Expected JSON object in Pi {context}", diag=format_diag(code="pi_json"))
+    return parsed
+
+
+def _verify_pi_schema(conn: sqlite3.Connection, db_path: Path) -> None:
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    for table, required_cols in PI_REQUIRED_SCHEMA.items():
+        short = table[17:] if table.startswith("orchestration_v2_") else table
+        if table not in tables:
+            raise ContractError(
+                f"Missing required Pi table '{table}' in {db_path}; disabling Pi cleanup.",
+                diag=_diag_items("pi_missing_table", [short]),
+            )
+        actual_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
+        missing = sorted(required_cols - actual_cols)
+        if missing:
+            raise ContractError(
+                f"Table '{table}' missing required Pi column(s): {', '.join(missing)}; disabling Pi cleanup.",
+                diag=_diag_items(f"pi_missing_col:{short}", missing),
+            )
+
+
+def _extract_env_value(env_obj: object, key: str) -> Optional[str]:
+    if isinstance(env_obj, list):
+        for item in env_obj:
+            if isinstance(item, dict) and item.get("name") == key and isinstance(item.get("value"), str):
+                val = item["value"].strip()
+                if val:
+                    return val
+    elif isinstance(env_obj, dict):
+        val = env_obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _pi_launch_args_error(launch_args: object, *, allow_agent_dir: bool) -> Optional[str]:
+    if launch_args is None:
+        return None
+    if not isinstance(launch_args, list) or any(not isinstance(a, str) for a in launch_args):
+        return "Pi instance launchArgs is malformed; disabling Pi cleanup."
+    for tok in launch_args:
+        t = tok.strip()
+        if t == "--session-dir" or t.startswith("--session-dir="):
+            return "Custom Pi --session-dir in launchArgs is not supported; disabling Pi cleanup."
+        if not allow_agent_dir and (t == "--agent-dir" or t.startswith("--agent-dir=")):
+            return "Custom Pi --agent-dir in launchArgs is not supported; disabling Pi cleanup."
+    return None
+
+
+def resolve_pi_home(t3_home: Path, cli_pi_home: Optional[Path] = None) -> Tuple[Path, Optional[str], List[str]]:
+    """Resolve Pi agent root with fail-closed checks on custom sessionDir, launchArgs, and multi-instance conflicts."""
+    warnings: List[str] = []
+    env_sess_dir = os.environ.get("PI_CODING_AGENT_SESSION_DIR", "").strip()
+    env_agent_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    default_home = Path(env_agent_dir).expanduser() if env_agent_dir else (Path.home() / ".pi" / "agent")
+    fallback_home = cli_pi_home.expanduser() if cli_pi_home is not None else default_home
+
+    if env_sess_dir:
+        return fallback_home, "Custom PI_CODING_AGENT_SESSION_DIR is set; disabling Pi cleanup.", warnings
+
+    settings_path = t3_home / "userdata" / "settings.json"
+    raw_settings: Optional[dict] = None
+    if settings_path.exists() or settings_path.is_symlink():
+        try:
+            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            return fallback_home, f"Cannot parse T3 settings.json for Pi: {sanitize_display_text(str(exc))}", warnings
+        if not isinstance(parsed, dict):
+            return fallback_home, "T3 settings.json is not a JSON object; disabling Pi cleanup.", warnings
+        raw_settings = parsed
+
+    found_homes: List[Path] = []
+    instances = raw_settings.get("providerInstances") if isinstance(raw_settings, dict) else None
+    has_explicit_default_pi = False
+    if isinstance(instances, dict):
+        for inst_id, inst in instances.items():
+            if inst_id == "pi":
+                has_explicit_default_pi = True
+            if not isinstance(inst, dict):
+                continue
+            drv = _canonical_driver(inst.get("driver"))
+            if drv != "pi" and not (inst_id == "pi" and drv is None):
+                continue
+            if inst.get("enabled") is False:
+                continue
+            cfg = inst.get("config") if isinstance(inst.get("config"), dict) else {}
+            for la_src in (inst.get("launchArgs"), cfg.get("launchArgs")):
+                la_err = _pi_launch_args_error(la_src, allow_agent_dir=(cli_pi_home is not None))
+                if la_err is not None:
+                    return fallback_home, la_err, warnings
+            if cli_pi_home is None:
+                env_obj = inst.get("environment")
+                if env_obj is None and isinstance(cfg, dict):
+                    env_obj = cfg.get("environment")
+                inst_pi_dir = _extract_env_value(env_obj, "PI_CODING_AGENT_DIR")
+                inst_home = _extract_env_value(env_obj, "HOME")
+                if inst_pi_dir:
+                    cand_raw = Path(inst_pi_dir).expanduser()
+                elif inst_home:
+                    cand_raw = Path(inst_home).expanduser() / ".pi" / "agent"
+                else:
+                    cand_raw = default_home
+                if not cand_raw.is_absolute():
+                    return fallback_home, f"Pi directory path is not absolute: {escape_display_path(str(cand_raw))}", warnings
+                cand_norm = Path(os.path.normpath(str(cand_raw)))
+                if cand_norm not in found_homes:
+                    found_homes.append(cand_norm)
+
+    if cli_pi_home is None:
+        # T3 always registers an implicit default 'pi' instance unless 'pi' is explicitly configured.
+        if not has_explicit_default_pi:
+            if not default_home.is_absolute():
+                return fallback_home, f"Pi directory path is not absolute: {escape_display_path(str(default_home))}", warnings
+            def_norm = Path(os.path.normpath(str(default_home)))
+            if def_norm not in found_homes:
+                found_homes.append(def_norm)
+        if len(found_homes) > 1:
+            return (
+                found_homes[0],
+                "Multiple enabled Pi instances point to different directories; disabling Pi cleanup.",
+                warnings,
+            )
+        chosen = found_homes[0] if found_homes else default_home
+    else:
+        chosen = cli_pi_home.expanduser()
+
+    if not chosen.is_absolute():
+        return chosen, f"Pi directory path is not absolute: {escape_display_path(str(chosen))}", warnings
+
+    pi_settings = chosen / "settings.json"
+    if pi_settings.exists() or pi_settings.is_symlink():
+        try:
+            ps_raw = json.loads(pi_settings.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            return chosen, f"Cannot parse Pi settings.json: {sanitize_display_text(str(exc))}", warnings
+        if not isinstance(ps_raw, dict):
+            return chosen, "Pi settings.json is not a JSON object; disabling Pi cleanup.", warnings
+        custom_sdir = ps_raw.get("sessionDir")
+        if custom_sdir is not None and (not isinstance(custom_sdir, str) or custom_sdir.strip()):
+            return chosen, "Custom sessionDir in Pi settings.json is not supported; disabling Pi cleanup.", warnings
+
+    return chosen, None, warnings
+
+
+def _load_pi_state(conn: sqlite3.Connection, db_path: Path, userdata_dir: Path) -> PiState:
+    """Load strict Pi protection & deletion evidence from one read-only SQLite snapshot."""
+    _verify_pi_schema(conn, db_path)
+    s_drivers = _load_settings_instance_drivers(userdata_dir)
+    ps = PiState()
+    cur = conn.cursor()
+
+    def protect_path(cp: Optional[Tuple[Path, str]], tag: str, title: str) -> None:
+        if cp is None:
+            return
+        ps.protected_paths.setdefault(cp, (tag, title))
+        uid = _pi_extract_filename_uuid(cp[1])
+        if uid:
+            ps.protected_uuids.setdefault(uid, (tag, title))
+
+    def protect_uuid(uid: Optional[str], tag: str, title: str) -> None:
+        if uid and is_uuid(uid.lower()):
+            ps.protected_uuids.setdefault(uid.lower(), (tag, title))
+
+    def is_pi_row(tid: str, provider_col: Optional[str], payload: dict, native_ref: Optional[object] = None) -> Tuple[bool, bool]:
+        drv, conflict = _resolve_row_driver(tid, provider_col, payload, native_ref, settings_drivers=s_drivers)
+        return (not conflict and drv == "pi"), conflict
+
+    live_fork_ptids: Set[str] = set()
+    live_handoff_ids: Set[str] = set()
+    for tid, title, archived_at, deleted_at, pjson in cur.execute(
+        "SELECT thread_id, title, archived_at, deleted_at, payload_json "
+        "FROM orchestration_v2_projection_threads"
+    ):
+        payload = _parse_json_strict(pjson, f"threads({tid})")
+        if tid.startswith("import:") or payload.get("historyOrigin") == "v1_import":
+            ps.imported_thread_ids.add(tid)
+        if deleted_at is None:
+            ps.live_threads[tid] = (title or "", archived_at)
+            ff = payload.get("forkedFrom")
+            if isinstance(ff, dict) and isinstance(ff.get("providerThreadId"), str) and ff["providerThreadId"].strip():
+                live_fork_ptids.add(ff["providerThreadId"].strip())
+            hids = payload.get("handoffIds")
+            if isinstance(hids, list):
+                for h in hids:
+                    if isinstance(h, str) and h.strip():
+                        live_handoff_ids.add(h.strip())
+        else:
+            del_title = "" if (title or "").strip() == PURGED_THREAD_TITLE else (title or "")
+            ps.deleted_threads[tid] = (del_title, str(deleted_at))
+
+    # Optional legacy imports table (additional import guard).
+    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "orchestration_v2_legacy_imports" in tables:
+        cols = [r[1] for r in cur.execute('PRAGMA table_info("orchestration_v2_legacy_imports")').fetchall()]
+        if cols:
+            for row in cur.execute("SELECT " + ", ".join(f'"{c}"' for c in cols) + " FROM orchestration_v2_legacy_imports"):
+                for col_name, val in zip(cols, row):
+                    if not isinstance(val, str) or not val:
+                        continue
+                    if col_name == "thread_id":
+                        ps.imported_thread_ids.add(val)
+                    cp = _pi_canon_path(val)
+                    if cp is not None and cp[1].endswith(".jsonl"):
+                        protect_path(cp, "@note_active", "")
+                    for u in _pi_extract_all_uuids(val):
+                        protect_uuid(u, "@note_active", "")
+
+    # provider_session_runtime: protect all importedTranscripts[].filePath.
+    for tid, _pname, rjson in cur.execute(
+        "SELECT thread_id, provider_name, runtime_payload_json FROM provider_session_runtime"
+    ):
+        rpayload = _parse_json_strict(rjson, f"provider_session_runtime({tid})")
+        imps = rpayload.get("importedTranscripts")
+        if isinstance(imps, list):
+            for item in imps:
+                if isinstance(item, dict):
+                    fp = item.get("filePath")
+                    cp = _pi_canon_path(fp)
+                    if cp is not None:
+                        protect_path(cp, "@note_active", "")
+                    if isinstance(fp, str):
+                        for u in _pi_extract_all_uuids(fp):
+                            protect_uuid(u, "@note_active", "")
+
+    paths_by_tid: Dict[str, Set[Tuple[Path, str]]] = {}
+    paths_by_ptid: Dict[str, Set[Tuple[Path, str]]] = {}
+    paths_by_psid: Dict[str, Set[Tuple[Path, str]]] = {}
+    tid_by_ptid: Dict[str, str] = {}
+    tid_by_psid: Dict[str, str] = {}
+
+    def link_path(cp: Tuple[Path, str], tid: Optional[str] = None, ptid: Optional[str] = None, psid: Optional[str] = None) -> None:
+        if tid:
+            ps.path_threads.setdefault(cp, set()).add(tid)
+            paths_by_tid.setdefault(tid, set()).add(cp)
+        if ptid:
+            paths_by_ptid.setdefault(ptid, set()).add(cp)
+        if psid:
+            paths_by_psid.setdefault(psid, set()).add(cp)
+
+    for tid, provider, ptid, pjson in cur.execute(
+        "SELECT thread_id, provider, provider_thread_id, payload_json "
+        "FROM orchestration_v2_projection_provider_threads"
+    ):
+        payload = _parse_json_strict(pjson, f"provider_threads({tid})")
+        native_ref = payload.get("nativeThreadRef")
+        native_id = native_ref.get("nativeId") if isinstance(native_ref, dict) else None
+        cp = _pi_canon_path(native_id) if isinstance(native_id, str) and native_id.strip().endswith(".jsonl") else None
+        pi_ok, conflict = is_pi_row(tid, provider, payload, native_ref)
+        if ptid:
+            tid_by_ptid[ptid] = tid
+        if not pi_ok and cp is None and not _row_hints_provider("pi", provider, payload, native_ref, s_drivers):
+            if (provider or "").lower() != "pi":
+                continue
+        if tid in ps.live_threads:
+            title, archived_at = ps.live_threads[tid]
+            tag = "@note_archived" if archived_at else "@note_active"
+            if pi_ok or (provider or "").lower() == "pi":
+                ps.has_live_pi_threads = True
+            if cp is not None:
+                link_path(cp, tid=tid, ptid=ptid)
+                protect_path(cp, tag, title)
+                if pi_ok and not conflict:
+                    ps.active_pi_paths.add(cp)
+            for u in _pi_extract_all_uuids((ptid or "") + " " + (pjson or "")):
+                protect_uuid(u, tag, title)
+        elif tid in ps.deleted_threads:
+            title, deleted_at = ps.deleted_threads[tid]
+            if cp is not None:
+                link_path(cp, tid=tid, ptid=ptid)
+                head_ref = payload.get("nativeConversationHeadRef")
+                head_id = head_ref.get("nativeId") if isinstance(head_ref, dict) else None
+                if isinstance(head_id, str) and head_id.strip():
+                    ps.head_ids_by_path.setdefault(cp, set()).add(head_id.strip())
+                else:
+                    ps.head_conflict_paths.add(cp)
+                if conflict or not pi_ok or tid in ps.imported_thread_ids:
+                    protect_path(cp, "@note_active", title)
+                else:
+                    d_ts = parse_iso_utc(deleted_at)
+                    detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
+                    if not title:
+                        nm = payload.get("nativeMetadata")
+                        mt = nm.get("title") if isinstance(nm, dict) else None
+                        if isinstance(mt, str) and mt.strip() and mt.strip() != PURGED_THREAD_TITLE:
+                            title = mt
+                    prev = ps.deleted_pi_paths.get(cp)
+                    if prev is None or is_later_ts(d_ts, prev[2]):
+                        ps.deleted_pi_paths[cp] = (detail, title or (prev[1] if prev else ""), d_ts)
+                    elif title and not prev[1]:
+                        ps.deleted_pi_paths[cp] = (prev[0], title, prev[2])
+        else:
+            if cp is not None:
+                link_path(cp, tid=tid, ptid=ptid)
+                protect_path(cp, "@note_active", "")
+
+    for psid, tid, provider, driver_col, status, pjson in cur.execute(
+        "SELECT provider_session_id, thread_id, provider, driver, status, payload_json "
+        "FROM orchestration_v2_projection_provider_sessions"
+    ):
+        payload = _parse_json_strict(pjson, f"provider_sessions({psid})")
+        if psid and tid:
+            tid_by_psid[psid] = tid
+        drv = _canonical_driver(driver_col) or _canonical_driver(payload.get("driver")) or _canonical_driver(provider)
+        nref = payload.get("nativeThreadRef")
+        nid = nref.get("nativeId") if isinstance(nref, dict) else payload.get("nativeThreadId")
+        cp = _pi_canon_path(nid) if isinstance(nid, str) and nid.strip().endswith(".jsonl") else None
+        if drv == "pi" or cp is not None:
+            st_val = str(status or "").strip().lower()
+            if tid:
+                ps.sessions_by_thread.setdefault(tid, []).append(st_val)
+            if cp is not None:
+                link_path(cp, tid=tid, psid=psid)
+                ps.sessions_by_path.setdefault(cp, []).append(st_val)
+                if st_val != "stopped":
+                    protect_path(cp, "@note_active", ps.live_threads.get(tid, ("", None))[0])
+
+    for tid, provider, pjson in cur.execute(
+        "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_run_attempts"
+    ):
+        payload = _parse_json_strict(pjson, f"run_attempts({tid})")
+        nref = payload.get("nativeThreadRef")
+        raw_nid = nref.get("nativeId") if isinstance(nref, dict) else payload.get("nativeThreadId")
+        cp = _pi_canon_path(raw_nid) if isinstance(raw_nid, str) and raw_nid.strip().endswith(".jsonl") else None
+        if cp is None:
+            continue
+        pi_ok, conflict = is_pi_row(tid, provider, payload, nref)
+        link_path(cp, tid=tid)
+        if tid in ps.live_threads:
+            title = ps.live_threads[tid][0]
+            if cp not in ps.active_pi_paths:
+                ps.superseded_pi_paths.setdefault(cp, ("@note_pi_rollback", title))
+            protect_path(cp, "@note_pi_rollback" if cp not in ps.active_pi_paths else "@note_active", title)
+        elif tid in ps.deleted_threads:
+            title, deleted_at = ps.deleted_threads[tid]
+            if conflict or not pi_ok or tid in ps.imported_thread_ids:
+                protect_path(cp, "@note_active", title)
+            else:
+                d_ts = parse_iso_utc(deleted_at)
+                detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
+                prev = ps.deleted_pi_paths.get(cp)
+                if prev is None or is_later_ts(d_ts, prev[2]):
+                    ps.deleted_pi_paths[cp] = (detail, title or (prev[1] if prev else ""), d_ts)
+        else:
+            protect_path(cp, "@note_active", "")
+
+    for _turn_id, tid, ptid, status, started_at, completed_at, pjson in cur.execute(
+        "SELECT provider_turn_id, thread_id, provider_thread_id, status, started_at, completed_at, payload_json "
+        "FROM orchestration_v2_projection_provider_turns"
+    ):
+        payload = _parse_json_strict(pjson, f"provider_turns({tid})")
+        nref = payload.get("nativeThreadRef")
+        raw_nid = nref.get("nativeId") if isinstance(nref, dict) else None
+        cp = _pi_canon_path(raw_nid) if isinstance(raw_nid, str) and raw_nid.strip().endswith(".jsonl") else None
+        tref = payload.get("nativeTurnRef")
+        native_turn_id = tref.get("nativeId").strip() if (isinstance(tref, dict) and isinstance(tref.get("nativeId"), str) and tref["nativeId"].strip()) else None
+        if cp is None:
+            # Same-dir rollback fallback: live/orphan turn without nativeThreadRef protects any file containing its turn id.
+            if tid not in ps.deleted_threads and native_turn_id:
+                ps.orphan_live_turn_ids.add(native_turn_id)
+            continue
+        link_path(cp, tid=tid, ptid=ptid)
+        ps.turns_by_path.setdefault(cp, []).append(PiTurnInfo(
+            thread_id=tid,
+            status=str(status or "").strip().lower(),
+            started_at=parse_iso_utc(started_at),
+            completed_at=parse_iso_utc(completed_at),
+            native_turn_id=native_turn_id,
+        ))
+        if tid in ps.live_threads:
+            title = ps.live_threads[tid][0]
+            if cp not in ps.active_pi_paths:
+                ps.superseded_pi_paths.setdefault(cp, ("@note_pi_rollback", title))
+            protect_path(cp, "@note_pi_rollback" if cp not in ps.active_pi_paths else "@note_active", title)
+        elif tid in ps.deleted_threads:
+            title, deleted_at = ps.deleted_threads[tid]
+            pi_ok, conflict = is_pi_row(tid, None, payload, nref)
+            if conflict or (not pi_ok and cp not in ps.deleted_pi_paths) or tid in ps.imported_thread_ids:
+                if conflict or tid in ps.imported_thread_ids:
+                    protect_path(cp, "@note_active", title)
+            else:
+                d_ts = parse_iso_utc(deleted_at)
+                detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
+                prev = ps.deleted_pi_paths.get(cp)
+                if prev is None or is_later_ts(d_ts, prev[2]):
+                    ps.deleted_pi_paths[cp] = (detail, title or (prev[1] if prev else ""), d_ts)
+        else:
+            protect_path(cp, "@note_active", "")
+
+    for tid, _provider, pjson in cur.execute(
+        "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
+    ):
+        if tid in ps.deleted_threads:
+            continue
+        title = ps.live_threads.get(tid, ("", None))[0]
+        for u in _pi_extract_all_uuids(pjson):
+            protect_uuid(u, "@note_subagent", title)
+        payload = _parse_json_strict(pjson, f"subagents({tid})")
+        for key in ("nativeThreadId", "childSessionId"):
+            cp = _pi_canon_path(payload.get(key))
+            if cp is not None and cp[1].endswith(".jsonl"):
+                protect_path(cp, "@note_subagent", title)
+
+    def _protect_by_ids(tag: str, title: str, *, tids: Iterable[str] = (), ptids: Iterable[str] = (), psids: Iterable[str] = (), raw_text: str = "") -> None:
+        all_tids: Set[str] = {t for t in tids if t}
+        for pt in ptids:
+            if pt:
+                for cp in paths_by_ptid.get(pt, ()):
+                    protect_path(cp, tag, title)
+                if pt in tid_by_ptid:
+                    all_tids.add(tid_by_ptid[pt])
+        for ps_id in psids:
+            if ps_id:
+                for cp in paths_by_psid.get(ps_id, ()):
+                    protect_path(cp, tag, title)
+                if ps_id in tid_by_psid:
+                    all_tids.add(tid_by_psid[ps_id])
+        for t in all_tids:
+            for cp in paths_by_tid.get(t, ()):
+                protect_path(cp, tag, title)
+        for u in _pi_extract_all_uuids(raw_text):
+            protect_uuid(u, tag, title)
+
+    def _extract_id_refs(payload: dict) -> Tuple[List[str], List[str], List[str]]:
+        tids_r: List[str] = []
+        ptids_r: List[str] = []
+        psids_r: List[str] = []
+        stack: List[object] = [payload]
+        while stack:
+            cur_obj = stack.pop()
+            if isinstance(cur_obj, dict):
+                for k, v in cur_obj.items():
+                    if isinstance(v, str) and v.strip():
+                        if k in ("threadId", "sourceThreadId", "targetThreadId", "childThreadId"):
+                            tids_r.append(v.strip())
+                        elif k == "providerThreadId":
+                            ptids_r.append(v.strip())
+                        elif k == "providerSessionId":
+                            psids_r.append(v.strip())
+                    elif isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur_obj, list):
+                stack.extend(cur_obj)
+        return tids_r, ptids_r, psids_r
+
+    # Protect live forkedFrom.providerThreadId and handoffIds.
+    _protect_by_ids("@note_active", "", ptids=live_fork_ptids)
+
+    # Non-terminal handoffs / transfers / outbox (including 'failed' for Pi!) protect via ID reverse lookup + UUIDs.
+    for row in cur.execute(
+        "SELECT thread_id, status, payload_json FROM orchestration_v2_projection_context_handoffs"
+    ):
+        tid, status, pjson = row
+        payload = _parse_json_strict(pjson, f"context_handoffs({tid})")
+        hid = payload.get("handoffId") if isinstance(payload.get("handoffId"), str) else ""
+        if (status not in PI_TERMINAL_HANDOFF_STATUSES) or (hid and hid in live_handoff_ids):
+            t_r, pt_r, ps_r = _extract_id_refs(payload)
+            _protect_by_ids("@note_handoff", ps.live_threads.get(tid, ("", None))[0], tids=[tid, *t_r], ptids=pt_r, psids=ps_r, raw_text=pjson or "")
+
+    for src_tid, dst_tid, status, pjson in cur.execute(
+        "SELECT source_thread_id, target_thread_id, status, payload_json "
+        "FROM orchestration_v2_projection_context_transfers"
+    ):
+        if status not in PI_TERMINAL_TRANSFER_STATUSES:
+            payload = _parse_json_strict(pjson, f"context_transfers({src_tid})")
+            t_r, pt_r, ps_r = _extract_id_refs(payload)
+            title = ps.live_threads.get(dst_tid, ("", None))[0] or ps.live_threads.get(src_tid, ("", None))[0]
+            _protect_by_ids("@note_transfer", title, tids=[src_tid, dst_tid, *t_r], ptids=pt_r, psids=ps_r, raw_text=pjson or "")
+
+    for tid, status, pjson in cur.execute(
+        "SELECT thread_id, status, payload_json FROM orchestration_v2_effect_outbox"
+    ):
+        if status not in PI_TERMINAL_OUTBOX_STATUSES:
+            payload = _parse_json_strict(pjson, f"effect_outbox({tid})")
+            t_r, pt_r, ps_r = _extract_id_refs(payload)
+            _protect_by_ids("@note_outbox", ps.live_threads.get(tid, ("", None))[0], tids=[tid, *t_r], ptids=pt_r, psids=ps_r, raw_text=pjson or "")
+
+    return ps
+
+
+def _pi_is_proc_match(comm: str, args_str: str) -> bool:
+    """Exact Pi executable/command match (never substring matching 'pip'/'pipewire')."""
+    comm_base = os.path.basename(comm.strip())
+    if comm_base in PI_EXACT_PROC_NAMES:
+        return True
+    try:
+        tokens = shlex.split(args_str)
+    except ValueError:
+        tokens = args_str.split()
+    if not tokens:
+        return False
+    a0 = tokens[0]
+    a0_base = os.path.basename(a0)
+    if a0_base in PI_EXACT_PROC_NAMES or a0.endswith("/.bin/pi"):
+        return True
+    if a0_base in ("node", "bun", "deno"):
+        for tok in tokens[1:5]:
+            if tok.startswith("-"):
+                continue
+            tb = os.path.basename(tok)
+            if tb in PI_EXACT_PROC_NAMES or tok.endswith("/.bin/pi") or tok.endswith("/pi-coding-agent/dist/cli.js"):
+                return True
+            break
+    return False
+
+
+def _detect_active_pi_cwds() -> Tuple[Set[str], Set[str], Optional[str]]:
+    """Heuristic active Pi process cwd probe (fail-closed on probe error); returns (cwds, thread_ids, err)."""
+    cwds: Set[str] = set()
+    thread_ids: Set[str] = set()
+    own_pid = os.getpid()
+    plat = platform_family()
+
+    if plat == "darwin":
+        try:
+            ps_res = subprocess.run(["/bin/ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, check=False)
+        except OSError as exc:
+            return cwds, thread_ids, f"ps failed: {sanitize_display_text(str(exc))}"
+        if ps_res.returncode != 0:
+            return cwds, thread_ids, f"ps exited {ps_res.returncode}"
+        pi_pids: List[int] = []
+        for line in ps_res.stdout.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            if pid == own_pid:
+                continue
+            comm = parts[1]
+            args_str = parts[2] if len(parts) > 2 else comm
+            if _pi_is_proc_match(comm, args_str):
+                pi_pids.append(pid)
+        if not pi_pids:
+            return cwds, thread_ids, None
+        lsof_bin = "/usr/sbin/lsof" if os.path.isfile("/usr/sbin/lsof") else (shutil.which("lsof") or "/usr/sbin/lsof")
+        try:
+            lres = subprocess.run(
+                [lsof_bin, "-a", "-d", "cwd", "-Fn", "-p", ",".join(str(p) for p in pi_pids)],
+                capture_output=True, text=True, check=False,
+            )
+        except OSError as exc:
+            return cwds, thread_ids, f"lsof failed: {sanitize_display_text(str(exc))}"
+        found_pids: Set[int] = set()
+        cur_pid: Optional[int] = None
+        for ln in lres.stdout.splitlines():
+            if ln.startswith("p") and ln[1:].isdigit():
+                cur_pid = int(ln[1:])
+            elif ln.startswith("n") and cur_pid is not None:
+                norm = _pi_norm_cwd(ln[1:])
+                if norm:
+                    cwds.add(norm)
+                    found_pids.add(cur_pid)
+        if lres.returncode != 0:
+            missing_live = [p for p in pi_pids if p not in found_pids and _pid_alive(p)]
+            if missing_live:
+                return cwds, thread_ids, f"lsof cwd incomplete for live pi pid(s): {missing_live[:4]}"
+        return cwds, thread_ids, None
+
+    # Linux /proc probe
+    proc_root = _proc_root()
+    if not proc_root.is_dir():
+        return cwds, thread_ids, f"procfs unavailable at {proc_root}"
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError as exc:
+        return cwds, thread_ids, f"cannot list {proc_root}: {sanitize_display_text(str(exc))}"
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == own_pid:
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        argv_toks = [t.decode("utf-8", errors="ignore") for t in raw_cmd.split(b"\x00") if t]
+        args_str = " ".join(shlex.quote(t) for t in argv_toks)
+        if not _pi_is_proc_match(comm, args_str):
+            continue
+        try:
+            raw_cwd = _strip_proc_deleted(os.readlink(entry / "cwd"))
+            norm = _pi_norm_cwd(raw_cwd)
+            if norm:
+                cwds.add(norm)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if _pid_alive(pid):
+                return cwds, thread_ids, f"cannot read cwd for pi pid {pid}: {sanitize_display_text(str(exc))}"
+        # Best-effort environ check: only expands protection via T3CODE_THREAD_ID.
+        try:
+            env_bytes = (entry / "environ").read_bytes()
+            for item in env_bytes.split(b"\x00"):
+                if item.startswith(b"T3CODE_THREAD_ID="):
+                    val = item[17:].decode("utf-8", errors="ignore").strip()
+                    if val:
+                        thread_ids.add(val)
+        except OSError:
+            pass
+    return cwds, thread_ids, None
+
+
+def _detect_open_pi_files(paths: Sequence[Path], *, skip_lsof: bool) -> Tuple[Set[Tuple[int, int]], Optional[str]]:
+    """Supplement open-file check for Pi .jsonl candidates; returns (open_inodes, err)."""
+    if skip_lsof or not paths:
+        return set(), None
+    target_inodes: Set[Tuple[int, int]] = set()
+    for p in paths:
+        try:
+            st = p.lstat()
+            target_inodes.add((st.st_dev, st.st_ino))
+        except OSError:
+            continue
+    if not target_inodes:
+        return set(), None
+    if platform_family() == "darwin":
+        lsof_bin = "/usr/sbin/lsof" if os.path.isfile("/usr/sbin/lsof") else (shutil.which("lsof") or "/usr/sbin/lsof")
+        try:
+            res = subprocess.run([lsof_bin, "-Fn", "--", *(str(p) for p in paths)], capture_output=True, text=True, check=False)
+        except OSError as exc:
+            return set(), f"lsof failed: {sanitize_display_text(str(exc))}"
+        if res.returncode not in (0, 1):
+            return set(), f"lsof exited {res.returncode}"
+        open_set: Set[Tuple[int, int]] = set()
+        for ln in res.stdout.splitlines():
+            if ln.startswith("n"):
+                try:
+                    st = Path(ln[1:]).lstat()
+                    if (st.st_dev, st.st_ino) in target_inodes:
+                        open_set.add((st.st_dev, st.st_ino))
+                except OSError:
+                    pass
+        return open_set, None
+    # Linux /proc
+    proc_root = _proc_root()
+    verr = _verify_proc_readable(proc_root)
+    if verr is not None:
+        return set(), verr
+    open_set = set()
+    own_pid = os.getpid()
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit() or int(entry.name) == own_pid:
+                continue
+            fd_dir = entry / "fd"
+            try:
+                fd_names = os.listdir(fd_dir)
+            except OSError:
+                continue
+            for fn in fd_names:
+                try:
+                    fst = os.stat(fd_dir / fn)
+                    if (fst.st_dev, fst.st_ino) in target_inodes:
+                        open_set.add((fst.st_dev, fst.st_ino))
+                except OSError:
+                    continue
+    except OSError as exc:
+        return set(), f"proc scan failed: {sanitize_display_text(str(exc))}"
+    return open_set, None
+
+
+def _scan_pi_disk(
+    pi_home: Path,
+    *,
+    tr: Optional[Translator] = None,
+) -> Tuple[Optional[Path], Optional[int], Dict[Tuple[Path, str], dict], Set[str], Set[Tuple[Path, str]], List[str], Optional[str]]:
+    """Recursively enumerate <pi_home>/sessions/**/*.jsonl with strict ownership/dev/header checks."""
+    euid = os.geteuid()
+    info_warnings: List[str] = []
+    try:
+        resolved_root = pi_home.resolve(strict=True)
+        hst = resolved_root.lstat()
+    except FileNotFoundError:
+        return None, None, {}, set(), set(), info_warnings, None
+    except OSError as exc:
+        return None, None, {}, set(), set(), info_warnings, f"{escape_display_path(str(pi_home))}: {sanitize_display_text(str(exc))}"
+    if not stat.S_ISDIR(hst.st_mode):
+        return None, None, {}, set(), set(), info_warnings, f"{escape_display_path(str(pi_home))} is not a directory"
+    root_dev = hst.st_dev
+
+    sessions_dir = resolved_root / "sessions"
+    try:
+        sst = sessions_dir.lstat()
+    except FileNotFoundError:
+        return resolved_root, root_dev, {}, set(), set(), info_warnings, None
+    except OSError as exc:
+        return resolved_root, root_dev, {}, set(), set(), info_warnings, f"{escape_display_path(str(sessions_dir))}: {sanitize_display_text(str(exc))}"
+    if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+        return resolved_root, root_dev, {}, set(), set(), info_warnings, f"{escape_display_path(str(sessions_dir))} is not a real directory"
+    if sst.st_dev != root_dev:
+        return resolved_root, root_dev, {}, set(), set(), info_warnings, f"{escape_display_path(str(sessions_dir))} crosses filesystem boundary"
+    if sst.st_uid != euid:
+        return resolved_root, root_dev, {}, set(), set(), info_warnings, f"{escape_display_path(str(sessions_dir))} owner mismatch"
+
+    entries: Dict[Tuple[Path, str], dict] = {}
+    uuid_counts: Dict[str, int] = {}
+    subagent_uuid_dirs: Set[Tuple[Path, str]] = set()
+    stack: List[Tuple[Path, int]] = [(sessions_dir, 0)]
+
+    while stack:
+        cur_dir, depth = stack.pop()
+        try:
+            children = sorted(cur_dir.iterdir())
+        except OSError as exc:
+            return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Cannot read {escape_display_path(str(cur_dir))}: {sanitize_display_text(str(exc))}"
+        for child in children:
+            try:
+                cst = child.lstat()
+            except OSError as exc:
+                return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Cannot stat {escape_display_path(str(child))}: {sanitize_display_text(str(exc))}"
+            if stat.S_ISLNK(cst.st_mode):
+                if child.suffix == ".jsonl" or depth <= 1:
+                    return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Symlink inside Pi sessions: {escape_display_path(str(child))}"
+                continue
+            if stat.S_ISDIR(cst.st_mode):
+                if cst.st_dev != root_dev or cst.st_uid != euid:
+                    return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Directory boundary/owner violation: {escape_display_path(str(child))}"
+                if depth == 1 and is_uuid(child.name.lower()):
+                    subagent_uuid_dirs.add((cur_dir.resolve(), child.name.lower()))
+                stack.append((child, depth + 1))
+                continue
+            if not stat.S_ISREG(cst.st_mode) or child.suffix != ".jsonl":
+                continue
+            if cst.st_dev != root_dev or cst.st_uid != euid:
+                return resolved_root, root_dev, {}, set(), set(), info_warnings, f"File boundary/owner violation: {escape_display_path(str(child))}"
+            # Read header line with 1 MiB cap.
+            try:
+                with child.open("rb") as fh:
+                    first_raw = fh.readline(PI_FIRST_LINE_MAX_BYTES + 1)
+            except OSError as exc:
+                return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Cannot read Pi session {escape_display_path(child.name)}: {sanitize_display_text(str(exc))}"
+            if len(first_raw) > PI_FIRST_LINE_MAX_BYTES:
+                return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Pi session header exceeds 1 MiB: {escape_display_path(child.name)}"
+            if not first_raw.strip():
+                return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Empty Pi session file: {escape_display_path(child.name)}"
+            try:
+                hdr = json.loads(first_raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+                return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Corrupt Pi session header in {escape_display_path(child.name)}: {sanitize_display_text(str(exc))}"
+            if not isinstance(hdr, dict):
+                return resolved_root, root_dev, {}, set(), set(), info_warnings, f"Non-object Pi session header in {escape_display_path(child.name)}"
+
+            is_fragment = hdr.get("type") != "session"
+            if is_fragment and tr is not None:
+                info_warnings.append(tr("pi_fragment_warn", path=escape_display_path(str(child))))
+            f_uid = _pi_extract_filename_uuid(child.name)
+            if f_uid:
+                uuid_counts[f_uid] = uuid_counts.get(f_uid, 0) + 1
+            canon = (child.parent.resolve(), child.name)
+            entries[canon] = {
+                "path": child,
+                "canon": canon,
+                "depth": depth,
+                "is_top_level": (depth == 1 and f_uid is not None),
+                "filename_uuid": f_uid,
+                "is_fragment": is_fragment,
+                "version": hdr.get("version"),
+                "header_id": hdr.get("id") if isinstance(hdr.get("id"), str) else "",
+                "header_ts": parse_iso_utc(hdr.get("timestamp")) if isinstance(hdr.get("timestamp"), str) else None,
+                "cwd": hdr.get("cwd") if isinstance(hdr.get("cwd"), str) else "",
+                "parent_session": hdr.get("parentSession") if isinstance(hdr.get("parentSession"), str) else "",
+                "size": cst.st_size,
+                "mtime": cst.st_mtime,
+                "ctime": cst.st_ctime,
+                "mtime_ns": cst.st_mtime_ns,
+                "dev": cst.st_dev,
+                "ino": cst.st_ino,
+                "nlink": cst.st_nlink,
+            }
+
+    dup_uuids = {u for u, cnt in uuid_counts.items() if cnt > 1}
+    return resolved_root, root_dev, entries, dup_uuids, subagent_uuid_dirs, info_warnings, None
+
+
+def _inspect_pi_blobs(
+    root_dev: int, jsonl_path: Path, uid: str
+) -> Tuple[Optional[Path], Dict[str, Tuple[int, int, int, int]], List[Tuple[int, float, float]], Optional[str]]:
+    """Inspect forward-derived <UUID>-blobs/ sidecar; only regular single-link .txt files on same dev/euid allowed."""
+    euid = os.geteuid()
+    blobs_dir = jsonl_path.parent / f"{uid}-blobs"
+    try:
+        bst = blobs_dir.lstat()
+    except FileNotFoundError:
+        return None, {}, [], None
+    except OSError as exc:
+        return None, {}, [], f"cannot stat {escape_display_path(blobs_dir.name)}: {sanitize_display_text(str(exc))}"
+    if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
+        return None, {}, [], f"{escape_display_path(blobs_dir.name)} is not a real directory"
+    if bst.st_dev != root_dev or bst.st_uid != euid:
+        return None, {}, [], f"{escape_display_path(blobs_dir.name)} crosses dev or owner boundary"
+    fps: Dict[str, Tuple[int, int, int, int]] = {}
+    stats_list: List[Tuple[int, float, float]] = []
+    try:
+        children = sorted(blobs_dir.iterdir())
+    except OSError as exc:
+        return None, {}, [], f"cannot read {escape_display_path(blobs_dir.name)}: {sanitize_display_text(str(exc))}"
+    for child in children:
+        try:
+            cst = child.lstat()
+        except OSError as exc:
+            return None, {}, [], f"cannot stat {escape_display_path(child.name)}: {sanitize_display_text(str(exc))}"
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode) or child.suffix != ".txt":
+            return None, {}, [], f"unexpected entry {escape_display_path(child.name)} in {escape_display_path(blobs_dir.name)}"
+        if cst.st_dev != root_dev or cst.st_uid != euid or cst.st_nlink > 1:
+            return None, {}, [], f"blob file {escape_display_path(child.name)} fails dev/owner/nlink check"
+        fps[child.name] = (cst.st_dev, cst.st_ino, cst.st_size, cst.st_mtime_ns)
+        stats_list.append((cst.st_size, cst.st_mtime, cst.st_ctime))
+    return blobs_dir, fps, stats_list, None
+
+
+def _extract_structured_spill_paths(obj: object, out: Set[Tuple[Path, str]]) -> None:
+    """Extract structured JSON 'spillPath' fields only (never plain-text tool output)."""
+    stack: List[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if k == "spillPath" and isinstance(v, str) and v.strip():
+                    sp = Path(v.strip())
+                    if sp.is_absolute():
+                        bdir = sp.parent
+                        cp = _pi_canon_path(str(bdir))
+                        if cp is not None:
+                            out.add(cp)
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def _parse_pi_jsonl_refs(path: Path) -> Tuple[Optional[Tuple[Path, str]], Set[Tuple[Path, str]], bool]:
+    """Read full Pi .jsonl to extract parentSession canon path and all structured spillPath blob dirs."""
+    parent_cp: Optional[Tuple[Path, str]] = None
+    spill_dirs: Set[Tuple[Path, str]] = set()
+    try:
+        with path.open("rb") as fh:
+            for idx, raw_ln in enumerate(fh):
+                if not raw_ln.strip():
+                    continue
+                d = json.loads(raw_ln.decode("utf-8"))
+                if not isinstance(d, dict):
+                    return None, set(), True
+                if idx == 0 and d.get("type") == "session":
+                    ps_raw = d.get("parentSession")
+                    if isinstance(ps_raw, str) and ps_raw.strip():
+                        parent_cp = _pi_canon_path(ps_raw)
+                if b'"spillPath"' in raw_ln:
+                    _extract_structured_spill_paths(d, spill_dirs)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None, set(), True
+    return parent_cp, spill_dirs, False
+
+
+def _compute_pi_retained_closure(
+    all_entries: Dict[Tuple[Path, str], dict],
+    approved_canons: Set[Tuple[Path, str]],
+    blob_canon_by_session: Dict[Tuple[Path, str], Tuple[Path, str]],
+    parse_cache: Dict[Tuple[Path, int, int, int, int], Tuple[Optional[Tuple[Path, str]], Set[Tuple[Path, str]], bool]],
+) -> Tuple[Set[Tuple[Path, str]], Optional[str]]:
+    """Iteratively rescue candidates referenced via parentSession or structured spillPath from retained = all - approved."""
+    approved = set(approved_canons)
+    while approved:
+        retained = set(all_entries.keys()) - approved
+        rescued: Set[Tuple[Path, str]] = set()
+        blob_to_session = {
+            blob_canon_by_session[c]: c for c in approved if c in blob_canon_by_session
+        }
+        for rc in retained:
+            info = all_entries[rc]
+            ckey = (info["path"], info["dev"], info["ino"], info["size"], info["mtime_ns"])
+            cached = parse_cache.get(ckey)
+            if cached is None:
+                cached = _parse_pi_jsonl_refs(info["path"])
+                parse_cache[ckey] = cached
+            parent_cp, spill_dirs, err = cached
+            if err:
+                return set(), f"Cannot parse retained Pi session {escape_display_path(info['path'].name)}; aborting Pi batch."
+            if parent_cp is not None and parent_cp in approved:
+                rescued.add(parent_cp)
+            for sd in spill_dirs:
+                owner_c = blob_to_session.get(sd)
+                if owner_c is not None:
+                    rescued.add(owner_c)
+        if not rescued:
+            break
+        approved -= rescued
+    return approved, None
+
+
+def _load_pi_entry_ids(path: Path) -> Optional[Set[str]]:
+    ids: Set[str] = set()
+    try:
+        with path.open("rb") as fh:
+            for raw_ln in fh:
+                if not raw_ln.strip():
+                    continue
+                d = json.loads(raw_ln.decode("utf-8"))
+                if not isinstance(d, dict):
+                    return None
+                eid = d.get("id")
+                if isinstance(eid, str) and eid.strip():
+                    ids.add(eid.strip())
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return ids
+
+
+def _verify_pi_candidate_full(
+    info: dict,
+    pi_state: PiState,
+    parent_ids_cache: Dict[Path, Optional[Set[str]]],
+    *,
+    tr: Optional[Translator] = None,
+) -> Tuple[Optional[str], Optional[Tuple[int, int, int, int]], str]:
+    """Verify Pi deleted candidate purity: head alignment, parent existence, and zero-tolerance completed turn reconciliation."""
+    fp: Path = info["path"]
+    canon: Tuple[Path, str] = info["canon"]
+    try:
+        st_pre = fp.lstat()
+    except OSError:
+        return (tr("rev_removed") if tr else "removed"), None, ""
+    if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode) or st_pre.st_nlink > 1:
+        return (tr("rev_modified") if tr else "modified"), None, ""
+
+    heads = pi_state.head_ids_by_path.get(canon, set())
+    if canon in pi_state.head_conflict_paths or len(heads) != 1:
+        return (tr("rev_pi_purity") if tr else "missing or conflicting head ref"), None, ""
+    expected_head = next(iter(heads))
+
+    parent_raw: str = info["parent_session"]
+    parent_ids: Optional[Set[str]] = None
+    if parent_raw:
+        p_cp = _pi_canon_path(parent_raw)
+        if p_cp is None:
+            return (tr("rev_pi_parent") if tr else "invalid parentSession"), None, ""
+        p_path = p_cp[0] / p_cp[1]
+        if not p_path.is_file():
+            return (tr("rev_pi_parent") if tr else "parentSession missing"), None, ""
+        if p_path not in parent_ids_cache:
+            parent_ids_cache[p_path] = _load_pi_entry_ids(p_path)
+        parent_ids = parent_ids_cache[p_path]
+        if parent_ids is None:
+            return (tr("rev_pi_parent") if tr else "parentSession unreadable"), None, ""
+
+    turns = pi_state.turns_by_path.get(canon, [])
+    turn_native_ids = {t.native_turn_id for t in turns if t.native_turn_id}
+    completed_intervals = [
+        (t.started_at, t.completed_at)
+        for t in turns
+        if t.status == "completed" and t.started_at is not None and t.completed_at is not None and t.started_at <= t.completed_at
+    ]
+    header_ts: Optional[float] = info["header_ts"]
+
+    last_id = ""
+    session_name = ""
+    try:
+        with fp.open("rb") as fh:
+            for idx, raw_ln in enumerate(fh):
+                if not raw_ln.strip():
+                    continue
+                d = json.loads(raw_ln.decode("utf-8"))
+                if not isinstance(d, dict):
+                    return (tr("rev_pi_purity") if tr else "non-object line"), None, ""
+                eid = d.get("id")
+                if isinstance(eid, str) and eid.strip():
+                    last_id = eid.strip()
+                    if last_id in pi_state.orphan_live_turn_ids:
+                        return (tr("rev_active") if tr else "orphan live turn match"), None, ""
+                if idx == 0:
+                    if d.get("type") != "session" or d.get("version") != 3:
+                        return (tr("rev_pi_purity") if tr else "invalid header"), None, ""
+                    continue
+                if d.get("type") == "session_info" and isinstance(d.get("name"), str) and d["name"].strip():
+                    session_name = d["name"].strip()
+                if d.get("type") == "message":
+                    msg = d.get("message")
+                    if isinstance(msg, dict) and msg.get("role") == "user":
+                        e_id_s = eid.strip() if isinstance(eid, str) and eid.strip() else ""
+                        e_ts = parse_iso_utc(d.get("timestamp")) if isinstance(d.get("timestamp"), str) else None
+                        matched = False
+                        if e_id_s and e_id_s in turn_native_ids:
+                            matched = True
+                        elif (
+                            parent_ids is not None
+                            and e_id_s
+                            and e_id_s in parent_ids
+                            and e_ts is not None
+                            and header_ts is not None
+                            and e_ts < header_ts
+                        ):
+                            matched = True
+                        elif e_ts is not None:
+                            # Zero-tolerance closed interval match ONLY against status=="completed" turns.
+                            if any(s_ts <= e_ts <= c_ts for s_ts, c_ts in completed_intervals):
+                                matched = True
+                        if not matched:
+                            return (tr("rev_pi_purity") if tr else "unreconciled user message"), None, ""
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return (tr("rev_pi_purity") if tr else "corrupt jsonl"), None, ""
+
+    if not last_id or last_id != expected_head:
+        return (tr("rev_pi_purity") if tr else "head mismatch"), None, ""
+
+    try:
+        st_post = fp.lstat()
+    except OSError:
+        return (tr("rev_removed") if tr else "removed"), None, ""
+    pre_sig = (st_pre.st_dev, st_pre.st_ino, st_pre.st_size, st_pre.st_mtime_ns)
+    post_sig = (st_post.st_dev, st_post.st_ino, st_post.st_size, st_post.st_mtime_ns)
+    if pre_sig != post_sig:
+        return (tr("rev_modified") if tr else "changed during read"), None, ""
+    return None, post_sig, session_name
+
+
+def _pi_validate_managed_path(_root_resolved: Path, rel: Path) -> Optional[str]:
+    """Strict 3-layer relative path allowlist: sessions/<slug>/<TS>_<UUID>.jsonl or <UUID>-blobs."""
+    if len(rel.parts) != 3 or rel.parts[0] != "sessions":
+        return f"Pi path {escape_display_path(rel.as_posix())} violates strict 3-layer sessions layout"
+    slug, leaf = rel.parts[1], rel.parts[2]
+    if not slug or slug in (".", ".."):
+        return f"Invalid Pi slug directory in {escape_display_path(rel.as_posix())}"
+    if PI_SESSION_FILENAME_RE.match(leaf) or PI_BLOBS_DIR_RE.match(leaf):
+        return None
+    return f"Path {escape_display_path(rel.as_posix())} is not a managed Pi session file or blobs directory"
+
+
+def _pi_post_move_verify(
+    _root_resolved: Path,
+    moved_items: List[Tuple[str, Path, Path, Path]],
+    *,
+    expected_stats: Dict[Path, Tuple[int, int, int, int]],
+    blob_file_fingerprints: Dict[Path, Dict[str, Tuple[int, int, int, int]]],
+    bundle_dir: Path,
+    tr: Translator,
+) -> Optional[str]:
+    """Verify neither original path reappeared (appendFileSync race) nor staged files drifted before Trash."""
+    for _uid, _rel, orig_path, staged_path in moved_items:
+        if orig_path.exists() or orig_path.is_symlink():
+            return tr(
+                "pi_merge_hint",
+                orig=escape_display_path(str(orig_path)),
+                staged=escape_display_path(str(staged_path)),
+            )
+        if orig_path in expected_stats:
+            try:
+                sst = staged_path.lstat()
+            except OSError as exc:
+                return f"staged file disappeared ({escape_display_path(staged_path.name)}): {sanitize_display_text(str(exc))}"
+            if (sst.st_dev, sst.st_ino, sst.st_size, sst.st_mtime_ns) != expected_stats[orig_path]:
+                return f"staged Pi file changed after move: {escape_display_path(staged_path.name)}"
+        if orig_path in blob_file_fingerprints:
+            err = _verify_blob_dir_fingerprints(staged_path, blob_file_fingerprints[orig_path])
+            if err is not None:
+                return err
+    return None
+
+
+def _pi_post_trash_verify(
+    _root_resolved: Path,
+    moved_items: List[Tuple[str, Path, Path, Path]],
+    bname: str,
+    *,
+    tr: Translator,
+) -> Optional[str]:
+    """Check once after Trash whether Pi recreated an original path via appendFileSync; warn with bundle name."""
+    reappeared = [orig_path for _uid, _rel, orig_path, _staged in moved_items if orig_path.exists() or orig_path.is_symlink()]
+    if reappeared:
+        return tr(
+            "pi_post_trash_reappeared",
+            bundle=escape_display_path(bname),
+            path=escape_display_path(str(reappeared[0])),
+        )
+    return None
+
+
+def build_pi_plan(
+    t3_home: Path,
+    *,
+    state_db: Optional[Path] = None,
+    pi_home: Optional[Path] = None,
+    pi_scope: str = "off",
+    min_age_hours: float = 24.0,
+    skip_lsof: bool = False,
+    strict_circuit_breaker: bool = True,
+    tr: Optional[Translator] = None,
+) -> Tuple[Optional[ProfileReport], Optional[PiState]]:
+    """Build a fail-closed Pi ProfileReport (v1: DELETED only; SUPERSEDED strictly protected as rollback target)."""
+    if pi_scope not in PI_SCOPES:
+        raise ValueError(f"invalid pi_scope: {pi_scope!r}")
+    userdata_dir = t3_home / "userdata"
+    db_path = state_db if state_db is not None else _find_state_db(userdata_dir)
+
+    raw_home, disable_err, info_warnings = resolve_pi_home(t3_home, pi_home)
+    if disable_err is not None:
+        if strict_circuit_breaker:
+            raise ContractError(disable_err, diag=format_diag(code="pi_config"))
+        return ProfileReport(
+            "pi", PI_PROFILE_LABEL, raw_home,
+            scan_error=disable_err, scan_diag=format_diag(code="pi_config"),
+            info_warnings=info_warnings,
+        ), None
+
+    resolved_home, root_dev, all_entries, dup_uuids, subagent_dirs, disk_warns, scan_err = _scan_pi_disk(raw_home, tr=tr)
+    info_warnings.extend(disk_warns)
+    if scan_err is not None:
+        if strict_circuit_breaker:
+            raise ContractError(f"Pi storage check failed: {scan_err}", diag=format_diag(code="pi_scan"))
+        return ProfileReport(
+            "pi", PI_PROFILE_LABEL, raw_home,
+            scan_error=scan_err, scan_diag=format_diag(code="pi_scan"),
+            info_warnings=info_warnings,
+        ), None
+    if resolved_home is None or root_dev is None:
+        if info_warnings:
+            return ProfileReport("pi", PI_PROFILE_LABEL, raw_home, info_warnings=info_warnings), None
+        return None, None
+
+    owner_mismatch_err = inspect_owner_mismatch(db_path, resolved_home, provider="pi")
+    staging_leftovers, staging_err = scan_staging_leftovers(resolved_home, provider="pi")
+
+    conn = open_readonly_sqlite(db_path)
+    try:
+        conn.execute("BEGIN")
+        try:
+            pi_state = _load_pi_state(conn, db_path, userdata_dir)
+        except ContractError as exc:
+            # Missing Pi schema on a machine with zero Pi files & non-strict preview stays quiet.
+            if not strict_circuit_breaker and not all_entries and not staging_leftovers and not staging_err and not owner_mismatch_err:
+                return None, None
+            if strict_circuit_breaker:
+                raise
+            return ProfileReport(
+                "pi", PI_PROFILE_LABEL, resolved_home,
+                scan_error=str(exc), scan_diag=exc.diag or format_diag(exc),
+                info_warnings=info_warnings,
+            ), None
+    finally:
+        conn.close()
+
+    if not all_entries:
+        if staging_leftovers or staging_err or info_warnings or owner_mismatch_err:
+            return ProfileReport(
+                "pi", PI_PROFILE_LABEL, resolved_home,
+                staging_leftovers=staging_leftovers, owner_mismatch_error=owner_mismatch_err,
+                staging_error=staging_err, info_warnings=info_warnings,
+            ), pi_state
+        return None, pi_state
+
+    # Active 0-match circuit breaker for Pi.
+    active_matches = [cp for cp in pi_state.active_pi_paths if cp in all_entries]
+    if pi_state.has_live_pi_threads and pi_state.active_pi_paths and not active_matches:
+        msg = (
+            f"Safety circuit breaker triggered for Pi: T3 reports live Pi threads and "
+            f"{len(all_entries)} session file(s) exist under {escape_display_path(str(resolved_home))}, "
+            f"but 0 matched active Pi paths."
+        )
+        if strict_circuit_breaker:
+            raise ContractError(msg, diag=format_diag(code="pi_breaker"))
+        return ProfileReport(
+            "pi", PI_PROFILE_LABEL, resolved_home,
+            scan_error=msg, scan_diag=format_diag(code="pi_breaker"),
+            info_warnings=info_warnings,
+        ), pi_state
+
+    active_cwds, active_env_tids, proc_probe_err = _detect_active_pi_cwds()
+    if proc_probe_err is not None:
+        warn_msg = tr("pi_probe_warn", err=proc_probe_err) if tr is not None else f"Pi probe failed: {proc_probe_err}"
+        info_warnings.append(warn_msg)
+
+    # Expand protection for any T3CODE_THREAD_ID observed in a live Linux Pi process environment.
+    for cp, tids in pi_state.path_threads.items():
+        if tids & active_env_tids:
+            pi_state.protected_paths.setdefault(cp, ("@note_active", ""))
+            u = _pi_extract_filename_uuid(cp[1])
+            if u:
+                pi_state.protected_uuids.setdefault(u, ("@note_active", ""))
+
+    # Determine preliminary DELETED candidates (narrow 8-rule verification + blobs inspection).
+    prelim_deleted: Dict[Tuple[Path, str], dict] = {}
+    blob_canon_by_session: Dict[Tuple[Path, str], Tuple[Path, str]] = {}
+    parent_ids_cache: Dict[Path, Optional[Set[str]]] = {}
+    candidate_paths_for_lsof: List[Path] = []
+    verified_meta: Dict[Tuple[Path, str], dict] = {}
+
+    for canon, info in all_entries.items():
+        if not info["is_top_level"] or info["is_fragment"]:
+            continue
+        f_uid = info["filename_uuid"]
+        if not f_uid or f_uid in dup_uuids:
+            continue
+        if canon not in pi_state.deleted_pi_paths:
+            continue
+        if canon in pi_state.protected_paths or f_uid in pi_state.protected_uuids:
+            continue
+        # Complement whitelist: ALL referencing threads must exist and have deleted_at IS NOT NULL (and not imported).
+        ref_tids = pi_state.path_threads.get(canon, set())
+        if not ref_tids or any(t not in pi_state.deleted_threads or t in pi_state.imported_thread_ids for t in ref_tids):
+            continue
+        # Rule 3: all associated provider_sessions must exist and be 'stopped'.
+        sess_statuses = list(pi_state.sessions_by_path.get(canon, ()))
+        for t in ref_tids:
+            sess_statuses.extend(pi_state.sessions_by_thread.get(t, ()))
+        if not sess_statuses or any(st_v != "stopped" for st_v in sess_statuses):
+            continue
+        # Rule 4: version == 3, header.id == filename_uuid, nlink == 1, no sibling <UUID>/ subagents dir.
+        if info["version"] != 3 or info["header_id"].lower() != f_uid or info["nlink"] > 1:
+            continue
+        if (info["path"].parent.resolve(), f_uid) in subagent_dirs:
+            continue
+        blobs_dir, blobs_fps, blobs_stats, blobs_err = _inspect_pi_blobs(root_dev, info["path"], f_uid)
+        if blobs_err is not None:
+            continue
+        purity_err, verified_sig, sess_name = _verify_pi_candidate_full(info, pi_state, parent_ids_cache, tr=tr)
+        if purity_err is not None or verified_sig is None:
+            continue
+        prelim_deleted[canon] = info
+        if blobs_dir is not None:
+            blob_canon_by_session[canon] = (blobs_dir.parent.resolve(), blobs_dir.name)
+        candidate_paths_for_lsof.append(info["path"])
+        verified_meta[canon] = {
+            "blobs_dir": blobs_dir,
+            "blobs_fps": blobs_fps,
+            "blobs_stats": blobs_stats,
+            "verified_sig": verified_sig,
+            "sess_name": sess_name,
+        }
+
+    # Joint parentSession + structured spillPath closure over retained = all - prelim_deleted.
+    parse_cache: Dict[Tuple[Path, int, int, int, int], Tuple[Optional[Tuple[Path, str]], Set[Tuple[Path, str]], bool]] = {}
+    surviving_deleted, closure_err = _compute_pi_retained_closure(
+        all_entries, set(prelim_deleted.keys()), blob_canon_by_session, parse_cache,
+    )
+    if closure_err is not None:
+        if strict_circuit_breaker:
+            raise ContractError(closure_err, diag=format_diag(code="pi_closure"))
+        return ProfileReport(
+            "pi", PI_PROFILE_LABEL, resolved_home,
+            scan_error=closure_err, scan_diag=format_diag(code="pi_closure"),
+            info_warnings=info_warnings,
+        ), pi_state
+
+    open_inodes, open_err = _detect_open_pi_files(candidate_paths_for_lsof, skip_lsof=skip_lsof)
+    if open_err is not None:
+        info_warnings.append(tr("pi_probe_warn", err=open_err) if tr is not None else open_err)
+
+    now = time.time()
+    min_age_secs = max(0.0, min_age_hours) * 3600.0
+    floor_secs = max(PI_GUARD_SECS, min_age_secs)
+    allowed_cats = PI_SCOPES[pi_scope]
+    sessions: List[SessionRecord] = []
+
+    for canon, info in all_entries.items():
+        if not info["is_top_level"]:
+            continue
+        f_uid = info["filename_uuid"]
+        if not f_uid:
+            continue
+        fp: Path = info["path"]
+        native_id = str(fp.resolve())
+
+        if canon in surviving_deleted:
+            detail, t3_title, d_ts = pi_state.deleted_pi_paths[canon]
+            vmeta = verified_meta[canon]
+            blobs_dir: Optional[Path] = vmeta["blobs_dir"]
+            blobs_stats: List[Tuple[int, float, float]] = vmeta["blobs_stats"]
+            # Explicit order: [jsonl, blobs] (never sorted).
+            paths = [fp] + ([blobs_dir] if blobs_dir is not None else [])
+            size_bytes = info["size"] + sum(sz for sz, _, _ in blobs_stats)
+            latest_mtime = max([info["mtime"]] + [mt for _, mt, _ in blobs_stats])
+            latest_ctime = max([info["ctime"]] + [ct for _, _, ct in blobs_stats])
+            # Unconditional 24h cooldown including st_ctime and deleted_at (missing deleted_at = hard block).
+            cooldown_24h = (d_ts is None) or ((now - max(latest_mtime, latest_ctime, d_ts)) < floor_secs)
+            sess_cwd = _pi_norm_cwd(info["cwd"])
+            cwd_busy = (proc_probe_err is not None) or (open_err is not None) or (sess_cwd is not None and sess_cwd in active_cwds)
+            is_locked = (info["dev"], info["ino"]) in open_inodes
+            hard_block = (
+                "pi_cwd_busy" if cwd_busy
+                else ("pi_cooldown_24h" if cooldown_24h else None)
+            )
+            eligible = "DELETED" in allowed_cats
+            skip_reason = (
+                "@note_locked" if (eligible and is_locked)
+                else ("@note_pi_cwd" if (eligible and cwd_busy)
+                else ("@note_pi_24h" if (eligible and cooldown_24h) else None))
+            )
+            selected = eligible and skip_reason is None
+            title = _claude_display_title(info["cwd"], t3_title, vmeta["sess_name"])
+            sessions.append(SessionRecord(
+                "pi", PI_PROFILE_LABEL, resolved_home, native_id, f_uid, "DELETED",
+                detail, title, paths, size_bytes, latest_mtime,
+                locked=is_locked, too_recent=cooldown_24h, selected=selected, skip_reason=skip_reason,
+                hard_block_reason=hard_block, preview_jsonl_stat=vmeta["verified_sig"],
+            ))
+            continue
+
+        if canon in pi_state.superseded_pi_paths and canon not in pi_state.active_pi_paths:
+            detail, t3_title = pi_state.superseded_pi_paths[canon]
+            title = _claude_display_title(info["cwd"], t3_title, "")
+            sessions.append(SessionRecord(
+                "pi", PI_PROFILE_LABEL, resolved_home, native_id, f_uid, "SUPERSEDED",
+                detail, title, [fp], info["size"], info["mtime"],
+                hard_block_reason="pi_rollback_target",
+            ))
+            continue
+
+        # Only display T3-known protected/active Pi sessions (never surface unrelated native Pi CLI sessions).
+        if canon in pi_state.active_pi_paths or canon in pi_state.path_threads:
+            detail, t3_title = pi_state.protected_paths.get(canon, ("@note_active", ""))
+            title = _claude_display_title(info["cwd"], t3_title, "")
+            sessions.append(SessionRecord(
+                "pi", PI_PROFILE_LABEL, resolved_home, native_id, f_uid, "ACTIVE",
+                detail, title, [fp], info["size"], info["mtime"],
+            ))
+
+    if not sessions and not staging_leftovers and not staging_err and not info_warnings and not owner_mismatch_err:
+        return None, pi_state
+
+    order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
+    sessions.sort(key=lambda s: (order[s.category], -s.size_bytes))
+    rep = ProfileReport(
+        "pi", PI_PROFILE_LABEL, resolved_home, sessions,
+        staging_leftovers=staging_leftovers, owner_mismatch_error=owner_mismatch_err,
+        staging_error=staging_err, probe_failed=(proc_probe_err is not None or open_err is not None),
+        info_warnings=info_warnings,
+    )
+    return rep, pi_state
+
+
+def reverify_pi_before_execute(
+    t3_home: Path,
+    tr: Translator,
+    chosen: List[SessionRecord],
+    *,
+    pi_home: Optional[Path] = None,
+    min_age_hours: float = 24.0,
+    skip_lsof: bool = False,
+) -> ReverifyResult:
+    """8-step convergent re-verification for Pi before moving any files; returns explicit [jsonl, blobs] move plans."""
+    if not chosen:
+        return ReverifyResult(approved=[], blocked=[])
+    userdata_dir = t3_home / "userdata"
+    raw_home, disable_err, _ = resolve_pi_home(t3_home, pi_home)
+    if disable_err is not None:
+        raise ContractError(disable_err, diag=format_diag(code="pi_config"))
+
+    remaining: List[SessionRecord] = list(chosen)
+    blocked: List[Tuple[SessionRecord, str]] = []
+    parse_cache: Dict[Tuple[Path, int, int, int, int], Tuple[Optional[Tuple[Path, str]], Set[Tuple[Path, str]], bool]] = {}
+
+    for _round in range(PI_REVERIFY_MAX_ROUNDS):
+        if not remaining:
+            return ReverifyResult(approved=[], blocked=blocked)
+        db_path = _find_state_db(userdata_dir)
+        resolved_home, root_dev, all_entries, dup_uuids, subagent_dirs, _warns, scan_err = _scan_pi_disk(raw_home, tr=tr)
+        if scan_err is not None:
+            raise ContractError(f"Pi storage check failed: {scan_err}", diag=format_diag(code="pi_scan"))
+        if resolved_home is None or root_dev is None:
+            blocked.extend((s, tr("rev_removed")) for s in remaining)
+            return ReverifyResult(approved=[], blocked=blocked)
+        owner_err = inspect_owner_mismatch(db_path, resolved_home, provider="pi")
+        if owner_err:
+            raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err)))
+
+        conn = open_readonly_sqlite(db_path)
+        try:
+            conn.execute("BEGIN")
+            _verify_t3_schema(conn, db_path)
+            pi_state = _load_pi_state(conn, db_path, userdata_dir)
+        finally:
+            conn.close()
+
+        active_matches = [cp for cp in pi_state.active_pi_paths if cp in all_entries]
+        if pi_state.has_live_pi_threads and pi_state.active_pi_paths and not active_matches:
+            raise ContractError("Safety circuit breaker triggered for Pi during reverify", diag=format_diag(code="pi_breaker"))
+
+        # Steps 2-4: candidate stat/blobs/full-file purity checks (approved can only shrink).
+        now = time.time()
+        floor_secs = max(PI_GUARD_SECS, max(0.0, min_age_hours) * 3600.0)
+        parent_ids_cache: Dict[Path, Optional[Set[str]]] = {}
+        stage_ok: List[Tuple[SessionRecord, Tuple[Path, str], dict, Optional[Path], Dict[str, Tuple[int, int, int, int]], Tuple[int, int, int, int]]] = []
+        blob_canon_by_session: Dict[Tuple[Path, str], Tuple[Path, str]] = {}
+
+        for s in remaining:
+            if s.category != "DELETED":
+                blocked.append((s, tr("rev_active")))
+                continue
+            cp = _pi_canon_path(s.native_id)
+            if cp is None or cp not in all_entries:
+                blocked.append((s, tr("rev_removed")))
+                continue
+            info = all_entries[cp]
+            f_uid = info["filename_uuid"]
+            if not info["is_top_level"] or info["is_fragment"] or not f_uid or f_uid != s.uuid or f_uid in dup_uuids:
+                blocked.append((s, tr("rev_modified")))
+                continue
+            if cp not in pi_state.deleted_pi_paths or cp in pi_state.protected_paths or f_uid in pi_state.protected_uuids:
+                blocked.append((s, tr("rev_active")))
+                continue
+            ref_tids = pi_state.path_threads.get(cp, set())
+            if not ref_tids or any(t not in pi_state.deleted_threads or t in pi_state.imported_thread_ids for t in ref_tids):
+                blocked.append((s, tr("rev_active")))
+                continue
+            sess_statuses = list(pi_state.sessions_by_path.get(cp, ()))
+            for t in ref_tids:
+                sess_statuses.extend(pi_state.sessions_by_thread.get(t, ()))
+            if not sess_statuses or any(st_v != "stopped" for st_v in sess_statuses):
+                blocked.append((s, tr("rev_active")))
+                continue
+            if info["version"] != 3 or info["header_id"].lower() != f_uid or info["nlink"] > 1:
+                blocked.append((s, tr("rev_modified")))
+                continue
+            if (info["path"].parent.resolve(), f_uid) in subagent_dirs:
+                blocked.append((s, tr("rev_active")))
+                continue
+            if s.preview_jsonl_stat is not None:
+                cur_sig = (info["dev"], info["ino"], info["size"], info["mtime_ns"])
+                if cur_sig != s.preview_jsonl_stat:
+                    blocked.append((s, tr("rev_modified")))
+                    continue
+            blobs_dir, blobs_fps, blobs_stats, blobs_err = _inspect_pi_blobs(root_dev, info["path"], f_uid)
+            if blobs_err is not None:
+                blocked.append((s, tr("rev_modified")))
+                continue
+            # Never expand beyond previewed path set (if blobs_dir appeared after preview, block).
+            new_paths = [info["path"].resolve()] + ([blobs_dir.resolve()] if blobs_dir is not None else [])
+            old_paths = {p.resolve() for p in s.paths}
+            if not set(new_paths).issubset(old_paths):
+                blocked.append((s, tr("rev_modified")))
+                continue
+            _, _, d_ts = pi_state.deleted_pi_paths[cp]
+            latest_mtime = max([info["mtime"]] + [mt for _, mt, _ in blobs_stats])
+            latest_ctime = max([info["ctime"]] + [ct for _, _, ct in blobs_stats])
+            if d_ts is None or (now - max(latest_mtime, latest_ctime, d_ts)) < floor_secs:
+                blocked.append((s, tr("rev_pi_24h")))
+                continue
+            purity_err, verified_sig, _ = _verify_pi_candidate_full(info, pi_state, parent_ids_cache, tr=tr)
+            if purity_err is not None or verified_sig is None:
+                blocked.append((s, purity_err or tr("rev_pi_purity")))
+                continue
+            if blobs_dir is not None:
+                blob_canon_by_session[cp] = (blobs_dir.parent.resolve(), blobs_dir.name)
+            stage_ok.append((s, cp, info, blobs_dir, blobs_fps, verified_sig))
+
+        # Step 5: convergent retained = all - approved closure.
+        approved_canons = {cp for _s, cp, *_ in stage_ok}
+        surviving, closure_err = _compute_pi_retained_closure(
+            all_entries, approved_canons, blob_canon_by_session, parse_cache,
+        )
+        if closure_err is not None:
+            raise ContractError(closure_err, diag=format_diag(code="pi_closure"))
+
+        after_closure = []
+        for item in stage_ok:
+            s, cp = item[0], item[1]
+            if cp not in surviving:
+                blocked.append((s, tr("rev_pi_closure")))
+            else:
+                after_closure.append(item)
+
+        if not after_closure:
+            return ReverifyResult(approved=[], blocked=blocked)
+
+        # Step 6: re-read DB + process cwd + open handles + check for new disk files; if anything shrank/appeared, re-loop!
+        active_cwds, active_env_tids, proc_err = _detect_active_pi_cwds()
+        open_inodes, open_err = _detect_open_pi_files([item[2]["path"] for item in after_closure], skip_lsof=skip_lsof)
+        conn2 = open_readonly_sqlite(db_path)
+        try:
+            conn2.execute("BEGIN")
+            _verify_t3_schema(conn2, db_path)
+            pi_state2 = _load_pi_state(conn2, db_path, userdata_dir)
+        finally:
+            conn2.close()
+        _r2, _d2, all_entries2, _dup2, _sub2, _w2, scan_err2 = _scan_pi_disk(raw_home, tr=tr)
+        if scan_err2 is not None:
+            raise ContractError(f"Pi storage check failed: {scan_err2}", diag=format_diag(code="pi_scan"))
+
+        new_disk_files = set(all_entries2.keys()) - set(all_entries.keys())
+        post_ok = []
+        shrank = False
+        now2 = time.time()
+        for item in after_closure:
+            s, cp, info, blobs_dir, blobs_fps, verified_sig = item
+            f_uid = info["filename_uuid"]
+            ref_tids2 = pi_state2.path_threads.get(cp, set())
+            sess_st2 = list(pi_state2.sessions_by_path.get(cp, ()))
+            for t in ref_tids2:
+                sess_st2.extend(pi_state2.sessions_by_thread.get(t, ()))
+            sess_cwd = _pi_norm_cwd(info["cwd"])
+            reason = ""
+            if proc_err is not None or open_err is not None or (sess_cwd is not None and sess_cwd in active_cwds):
+                reason = tr("rev_pi_cwd")
+            elif (info["dev"], info["ino"]) in open_inodes:
+                reason = tr("rev_locked")
+            elif ref_tids2 & active_env_tids:
+                reason = tr("rev_active")
+            elif (
+                cp not in pi_state2.deleted_pi_paths
+                or cp in pi_state2.protected_paths
+                or f_uid in pi_state2.protected_uuids
+                or not ref_tids2
+                or any(t not in pi_state2.deleted_threads or t in pi_state2.imported_thread_ids for t in ref_tids2)
+                or not sess_st2
+                or any(st_v != "stopped" for st_v in sess_st2)
+            ):
+                reason = tr("rev_active")
+            elif cp not in all_entries2:
+                reason = tr("rev_removed")
+            else:
+                info2 = all_entries2[cp]
+                if (info2["dev"], info2["ino"], info2["size"], info2["mtime_ns"]) != verified_sig:
+                    reason = tr("rev_modified")
+                else:
+                    _, _, d_ts2 = pi_state2.deleted_pi_paths[cp]
+                    if d_ts2 is None or (now2 - max(info2["mtime"], info2["ctime"], d_ts2)) < floor_secs:
+                        reason = tr("rev_pi_24h")
+            if reason:
+                blocked.append((s, reason))
+                shrank = True
+            else:
+                post_ok.append(item)
+
+        if shrank or new_disk_files:
+            remaining = [item[0] for item in post_ok]
+            continue
+
+        # Converged! Build explicit [jsonl, blobs] move plans and exact fingerprints.
+        approved: List[SessionRecord] = []
+        expected_stats: Dict[Path, Tuple[int, int, int, int]] = {}
+        move_plans: Dict[Tuple[str, Path, str], List[Path]] = {}
+        blob_fingerprints: Dict[Path, Dict[str, Tuple[int, int, int, int]]] = {}
+        for s, _cp, info, blobs_dir, blobs_fps, verified_sig in post_ok:
+            jp_res = info["path"].resolve()
+            ordered_paths = [jp_res]
+            expected_stats[jp_res] = verified_sig
+            if blobs_dir is not None:
+                bd_res = blobs_dir.resolve()
+                ordered_paths.append(bd_res)
+                blob_fingerprints[bd_res] = blobs_fps
+            s.root = resolved_home
+            s.paths = ordered_paths
+            s.size_bytes, s.latest_mtime = measure_paths(ordered_paths)
+            move_plans[s.composite_key] = ordered_paths
+            approved.append(s)
+        return ReverifyResult(
+            approved=approved,
+            blocked=blocked,
+            expected_stats=expected_stats,
+            move_plans=move_plans,
+            blob_file_fingerprints=blob_fingerprints,
+        )
+
+    # Bounded convergence exceeded: fail-closed and abort remaining Pi batch.
+    blocked.extend((s, tr("rev_modified")) for s in remaining)
+    return ReverifyResult(approved=[], blocked=blocked)
+
+
 # ------------------------- Provider Registry -------------------------
 
 
@@ -6521,7 +8231,90 @@ CLAUDE_SPEC = ProviderSpec(
     restore_notes=("# Note: Claude Code may expire old sessions after its cleanupPeriodDays (default 30d).",),
 )
 
-PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (ANTIGRAVITY_SPEC, CLAUDE_SPEC)
+def _pi_layout(root: Path) -> StorageLayout:
+    return StorageLayout(
+        root=root,
+        staging_parent=root,
+        managed_dirs=PI_MANAGED_DIRS,
+        same_device=True,
+        atomic_no_overwrite_rollback=True,
+        reverse_restore_in_group=True,
+        cross_device_safe_restore=True,
+    )
+
+
+def _pi_scan(
+    t3_home: Path,
+    state: T3State,
+    state_db: Path,
+    access: ProviderAccess,
+    *,
+    min_age_hours: float,
+    skip_lsof: bool,
+    probe_index: bool,
+    tr: Optional[Translator],
+) -> List[ProfileReport]:
+    scope_str = "deleted" if "deleted" in access.scopes else "off"
+    try:
+        rep, _ = build_pi_plan(
+            t3_home,
+            state_db=state_db,
+            pi_home=access.home_override,
+            pi_scope=scope_str,
+            min_age_hours=min_age_hours,
+            skip_lsof=skip_lsof,
+            strict_circuit_breaker=access.apply,
+            tr=tr,
+        )
+    except Exception as exc:
+        if access.apply:
+            raise
+        fallback = access.home_override if access.home_override is not None else (Path.home() / ".pi" / "agent")
+        rep = ProfileReport(
+            "pi", PI_PROFILE_LABEL, fallback,
+            scan_error=str(exc), scan_diag=getattr(exc, "diag", "") or format_diag(exc),
+        )
+    return [rep] if rep is not None else []
+
+
+def _pi_reverify(
+    t3_home: Path,
+    tr: Translator,
+    chosen: List[SessionRecord],
+    *,
+    skip_lsof: bool,
+    min_age_hours: float,
+    home_override: Optional[Path] = None,
+    diag_out: Optional[List[str]] = None,
+) -> ReverifyResult:
+    return reverify_pi_before_execute(
+        t3_home, tr, chosen, pi_home=home_override, min_age_hours=min_age_hours, skip_lsof=skip_lsof,
+    )
+
+
+PI_SPEC = ProviderSpec(
+    key="pi",
+    display_name=PI_PROFILE_LABEL,
+    drivers=("pi",),
+    scope_defs=(
+        ScopeDef("deleted", "m_del_old", "pi_scope_deleted", default_on=True),
+    ),
+    default_cli_enabled=False,
+    default_enable_scopes=frozenset({"deleted"}),
+    scan=_pi_scan,
+    reverify=_pi_reverify,
+    layout=_pi_layout,
+    validate_managed_path=_pi_validate_managed_path,
+    extra_conflict_paths=lambda _root, _uid, _known: [],
+    owner_extra_paths=lambda _root: ((), ()),
+    bundle_suffix=lambda _root, _multi: "-pi",
+    restore_header="# Generated by t3-session-cleaner: restores bundled Pi session files.",
+    restore_notes=("# Note: Pi sessions are restored blobs-first and never overwrite existing files.",),
+    post_move_verify=_pi_post_move_verify,
+    post_trash_verify=_pi_post_trash_verify,
+)
+
+PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (ANTIGRAVITY_SPEC, CLAUDE_SPEC, PI_SPEC)
 PROVIDER_BY_KEY: Dict[str, ProviderSpec] = {s.key: s for s in PROVIDER_SPECS}
 
 
@@ -6588,6 +8381,9 @@ _HARD_BLOCK_NOTE_KEYS: Dict[str, str] = {
     "unknown_unverified": "note_idx_read_err",
     "claude_cooldown": "note_claude_24h",
     "agy_active_24h": "note_agy",
+    "pi_cooldown_24h": "note_pi_24h",
+    "pi_cwd_busy": "note_pi_cwd",
+    "pi_rollback_target": "note_pi_rollback",
 }
 
 
@@ -6710,11 +8506,17 @@ def print_report(
             c_scope_val = _claude_scopes_to_str(c_acc.scopes) if (c_acc is not None and c_acc.apply) else (_resolved_claude_arg(args) or "off")
             c_scope_lbl = tr(CLAUDE_SCOPE_KEYS[c_scope_val][0])
             hdr = f"{st.hi(CLAUDE_PROFILE_LABEL)} {st.accent('· ' + c_scope_lbl)}"
+        elif rep.provider == "pi":
+            p_acc = access_map.get("pi") if access_map is not None else None
+            p_scope_val = "deleted" if (p_acc is not None and p_acc.apply and "deleted" in p_acc.scopes) else (_resolved_pi_arg(args) or "off")
+            p_scope_lbl = tr(PI_SCOPE_KEYS[p_scope_val])
+            hdr = f"{st.hi(PI_PROFILE_LABEL)} {st.accent('· ' + p_scope_lbl)}"
         else:
             hdr = f"{st.hi('Profile')} {st.accent(sanitize_display_text(rep.profile_name)[:12])}"
         print(f"\n  {hdr}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
         if rep.scan_error:
-            print(f"  {st.yellow('⚠ ' + tr('claude_scan_warn', err=sanitize_message_text(rep.scan_error)))}")
+            warn_key = "pi_scan_warn" if rep.provider == "pi" else "claude_scan_warn"
+            print(f"  {st.yellow('⚠ ' + tr(warn_key, err=sanitize_message_text(rep.scan_error)))}")
             if rep.scan_diag:
                 print(f"    {st.dim(tr('diag_copy', line=rep.scan_diag))}")
         for warn in rep.info_warnings:
@@ -6776,6 +8578,21 @@ def print_report(
                     flag_parts.append(f"--min-age {args.min_age:g}")
                 print(
                     f"  {st.subtle(tr('cli_claude_hint', n=len(cleanable_c), sz=format_bytes(sum(s.size_bytes for s in cleanable_c)), flags=' '.join(flag_parts)))}"
+                )
+        if (
+            rep.provider == "pi"
+            and _resolved_pi_arg(args) is None
+            and "pi" not in (getattr(args, "enable", None) or ())
+            and not any(r.owner_mismatch_error for r in reports)
+        ):
+            cleanable_p = [
+                s for s in all_s
+                if s.category == "DELETED"
+                and not s.locked and not s.too_recent and s.hard_block_reason is None
+            ]
+            if cleanable_p:
+                print(
+                    f"  {st.subtle(tr('cli_pi_hint', n=len(cleanable_p), sz=format_bytes(sum(s.size_bytes for s in cleanable_p)), flags='--pi deleted'))}"
                 )
         if rep.index is not None and rep.index.summaries_db_exists:
             if rep.index.summaries_read_error:
@@ -7284,6 +9101,9 @@ def tui_confirm_cleanup(
                     head.append(box_row(st, st.yellow(wl), inner_w))
             elif any(s.provider == "claude" and s.category == "SUPERSEDED" for s in chosen):
                 for wl in wrap_display_lines("⚠ " + tr("confirm_claude_super"), body_w):
+                    head.append(box_row(st, st.yellow(wl), inner_w))
+            if any(s.provider == "pi" and s.category == "DELETED" for s in chosen):
+                for wl in wrap_display_lines("⚠ " + tr("confirm_pi_del"), body_w):
                     head.append(box_row(st, st.yellow(wl), inner_w))
             head.append(blank)
         elif index_only and orphan_summary_count > 0:
@@ -8333,6 +10153,8 @@ def confirm_execution(
             print(f"  {st.yellow('⚠ ' + tr('confirm_claude_del'))}")
         if any(s.provider == "claude" and s.category == "SUPERSEDED" for s in chosen):
             print(f"  {st.yellow('⚠ ' + tr('confirm_claude_super'))}")
+        if any(s.provider == "pi" and s.category == "DELETED" for s in chosen):
+            print(f"  {st.yellow('⚠ ' + tr('confirm_pi_del'))}")
         for s in chosen:
             print(f"    • {st.dim(s.uuid[:8])}  {pad_left(format_bytes(s.size_bytes), 9)}  {truncate_width(session_title(s, tr), 42)}  {st.dim('[' + s.category + ']')}")
     if prune_summaries and orphan_summary_count > 0:
@@ -11172,6 +12994,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--claude", action="append", choices=("off", "forks", "deleted", "all"), default=None,
         help="Include or disable T3-created Claude Code sessions (forks: old compaction chains; deleted: deleted threads; all: both; off: disable).",
     )
+    parser.add_argument(
+        "--pi", action="append", choices=("off", "deleted"), default=None,
+        help="Include or disable T3-created deleted Pi sessions (deleted: deleted threads only, mandatory 24h floor; off: disable).",
+    )
     parser.add_argument("--include-superseded", action="store_true", help="In CLI mode, also include superseded Antigravity segments of live threads.")
     parser.add_argument("--include-unknown", action="store_true", help="In CLI mode, also include unreferenced UNKNOWN Antigravity sessions (use with caution).")
     parser.add_argument("--min-age", type=parse_min_age, default=24.0, metavar="HOURS", help="Cooldown window in hours (default: 24).")
@@ -11180,6 +13006,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lang", choices=("zh", "en"), default=None, help="Override display language for this run (zh or en); defaults to saved preference or system locale.")
     parser.add_argument("--t3-home", type=Path, default=None, help="Override T3 data root directory (default: $T3CODE_HOME or ~/.t3).")
     parser.add_argument("--claude-home", type=Path, default=None, help="Override Claude Code data directory (default: T3 settings, $CLAUDE_CONFIG_DIR, or ~/.claude).")
+    parser.add_argument("--pi-home", type=Path, default=None, help="Override Pi agent data directory (default: T3 settings, $PI_CODING_AGENT_DIR, or ~/.pi/agent).")
     parser.add_argument("--skip-lsof", action="store_true", help="Bypass open-file check for session files (lsof on macOS, /proc on Linux; index safety checks still run).")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all active protected sessions.")
@@ -11196,12 +13023,23 @@ def _resolved_claude_arg(args: argparse.Namespace) -> Optional[str]:
     return vals[-1] if vals else None
 
 
+def _resolved_pi_arg(args: argparse.Namespace) -> Optional[str]:
+    raw = getattr(args, "pi", None)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return raw
+    vals = list(raw)
+    return vals[-1] if vals else None
+
+
 def resolve_cli_provider_access(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
     *,
     is_tui: bool,
     claude_home: Optional[Path] = None,
+    pi_home: Optional[Path] = None,
 ) -> Dict[str, ProviderAccess]:
     """Validate CLI provider flags/conflicts (exits 2 on conflict) and produce per-provider ProviderAccess."""
     enabled_set = set(getattr(args, "enable", None) or ())
@@ -11217,10 +13055,21 @@ def resolve_cli_provider_access(
         parser.error(f"Conflicting --claude values: {', '.join(claude_vals)}.")
     claude_val = next(iter(unique_claude)) if unique_claude else None
 
+    raw_pi = getattr(args, "pi", None)
+    pi_vals = ([raw_pi] if isinstance(raw_pi, str) else list(raw_pi or ()))
+    unique_pi = set(pi_vals)
+    if len(unique_pi) > 1:
+        parser.error(f"Conflicting --pi values: {', '.join(pi_vals)}.")
+    pi_val = next(iter(unique_pi)) if unique_pi else None
+
     if claude_val == "off" and "claude" in enabled_set:
         parser.error("--enable claude cannot be combined with --claude off.")
     if "claude" in disabled_set and claude_val in ("forks", "deleted", "all"):
         parser.error(f"--disable claude cannot be combined with --claude {claude_val}.")
+    if pi_val == "off" and "pi" in enabled_set:
+        parser.error("--enable pi cannot be combined with --pi off.")
+    if "pi" in disabled_set and pi_val == "deleted":
+        parser.error("--disable pi cannot be combined with --pi deleted.")
     if "antigravity" in disabled_set and (args.include_superseded or args.include_unknown or args.prune_summaries):
         parser.error("--disable antigravity cannot be combined with --include-superseded, --include-unknown, or --prune-summaries.")
 
@@ -11250,14 +13099,27 @@ def resolve_cli_provider_access(
         claude_apply = False
         claude_scopes = frozenset()
 
-    if args.apply and not agy_apply and not claude_apply:
+    pi_explicit_disable = ("pi" in disabled_set) or (pi_val == "off")
+    if pi_explicit_disable:
+        pi_apply = False
+        pi_scopes: FrozenSet[str] = frozenset()
+    elif pi_val == "deleted" or "pi" in enabled_set:
+        pi_apply = True
+        pi_scopes = PI_SPEC.default_enable_scopes
+    else:
+        pi_apply = False
+        pi_scopes = frozenset()
+
+    if args.apply and not agy_apply and not claude_apply and not pi_apply:
         parser.error("--apply requires at least one enabled provider.")
 
     agy_scan = not agy_explicit_disable
     if is_tui:
         claude_scan = claude_apply
+        pi_scan = pi_apply
     else:
         claude_scan = (not claude_explicit_disable) and (args.dry_run or (not args.apply) or claude_apply)
+        pi_scan = (not pi_explicit_disable) and (args.dry_run or (not args.apply) or pi_apply)
 
     return {
         "antigravity": ProviderAccess(
@@ -11272,6 +13134,13 @@ def resolve_cli_provider_access(
             explicit_disable=claude_explicit_disable,
             scopes=claude_scopes,
             home_override=claude_home,
+        ),
+        "pi": ProviderAccess(
+            scan=pi_scan,
+            apply=pi_apply,
+            explicit_disable=pi_explicit_disable,
+            scopes=pi_scopes,
+            home_override=pi_home,
         ),
     }
 
@@ -11293,10 +13162,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--update cannot be combined with -n/--dry-run, --apply, or -i/--interactive.")
     if args.schedule is not None and (
         args.update or args.ssh is not None or args.dry_run or args.apply or args.interactive or args.yes
-        or args.enable is not None or args.disable is not None
+        or args.enable is not None or args.disable is not None or args.pi is not None
         or args.claude is not None or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
     ):
-        parser.error("--schedule can only be combined with --t3-home, --claude-home, --lang and --no-color.")
+        parser.error("--schedule can only be combined with --t3-home, --claude-home, --pi-home, --lang and --no-color.")
     if args.ssh is not None and args.update:
         parser.error("--ssh cannot be combined with --update.")
     if args.ssh is None and args.remote_python is not None:
@@ -11307,7 +13176,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     is_tui = args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty())
     if args.schedule is None and not args.update:
         # Defer expanduser() until after --ssh forwarding so remote ~user paths are not expanded locally.
-        access_map = resolve_cli_provider_access(args, parser, is_tui=is_tui, claude_home=None)
+        access_map = resolve_cli_provider_access(args, parser, is_tui=is_tui, claude_home=None, pi_home=None)
     else:
         access_map = {}
 
@@ -11324,11 +13193,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_self_update(st, tr)
     t3_home = (args.t3_home if args.t3_home is not None else default_t3_home()).expanduser()
     claude_home = args.claude_home.expanduser() if args.claude_home is not None else None
+    pi_home = args.pi_home.expanduser() if args.pi_home is not None else None
     if "claude" in access_map and claude_home is not None:
         ca = access_map["claude"]
         access_map["claude"] = ProviderAccess(
             scan=ca.scan, apply=ca.apply, explicit_disable=ca.explicit_disable,
             scopes=ca.scopes, home_override=claude_home,
+        )
+    if "pi" in access_map and pi_home is not None:
+        pa = access_map["pi"]
+        access_map["pi"] = ProviderAccess(
+            scan=pa.scan, apply=pa.apply, explicit_disable=pa.explicit_disable,
+            scopes=pa.scopes, home_override=pi_home,
         )
 
     if args.schedule is not None:
@@ -11476,9 +13352,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     idx_mode = "include_orphans" if args.prune_summaries else "none"
+    home_overrides: Dict[str, Path] = {}
+    if claude_home is not None:
+        home_overrides["claude"] = claude_home
+    if pi_home is not None:
+        home_overrides["pi"] = pi_home
     return execute_cleanup(
         t3_home, chosen, index_prune_mode=idx_mode,
-        skip_lsof=args.skip_lsof, min_age_hours=args.min_age, claude_home=claude_home, st=st, tr=tr,
+        skip_lsof=args.skip_lsof, min_age_hours=args.min_age,
+        home_overrides=home_overrides, st=st, tr=tr,
     )
 
 

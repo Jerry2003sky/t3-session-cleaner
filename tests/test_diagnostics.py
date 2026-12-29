@@ -25,6 +25,8 @@ class TestDiagnostics(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        self.fake_home = self.root / "home"
+        self.fake_home.mkdir()
         self.script = self.root / "bin" / "t3-session-cleaner"
         self.script.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(base.SCRIPT, self.script)
@@ -33,8 +35,14 @@ class TestDiagnostics(unittest.TestCase):
         self.trash_stub = base.make_stub_trash(self.root / "bin", self.trash_dir)
         self.xdg_cfg = self.root / "xdg_cfg"
         self.xdg_data = self.root / "xdg_data"
+        self._env_patch = mock.patch.dict(os.environ, {"HOME": str(self.fake_home)}, clear=False)
+        self._env_patch.start()
+        for k in ("CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"):
+            os.environ.pop(k, None)
+        self.addCleanup(self._env_patch.stop)
         self.env = {
             **os.environ,
+            "HOME": str(self.fake_home),
             "PATH": f"{self.root / 'bin'}:{os.environ.get('PATH', '')}",
             "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
             "XDG_CONFIG_HOME": str(self.xdg_cfg),

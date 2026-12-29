@@ -163,7 +163,7 @@ class TestClaudeCleanup(unittest.TestCase):
         }
         self._env_patch = mock.patch.dict(os.environ, self._env_overrides, clear=False)
         self._env_patch.start()
-        for k in ("ANTIGRAVITY_CONVERSATION_ID", "T3CODE_HOME", "T3_CLEAN_PROC_ROOT"):
+        for k in ("ANTIGRAVITY_CONVERSATION_ID", "T3CODE_HOME", "T3_CLEAN_PROC_ROOT", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"):
             os.environ.pop(k, None)
         self.addCleanup(self._env_patch.stop)
         self.env = dict(os.environ)

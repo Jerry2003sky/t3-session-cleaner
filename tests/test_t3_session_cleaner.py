@@ -371,6 +371,9 @@ class TestT3SessionCleaner(unittest.TestCase):
         os.environ.pop("T3CODE_HOME", None)
         os.environ.pop("T3_CLEAN_PROC_ROOT", None)
         os.environ.pop("T3_CLEAN_SSH_BIN", None)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        os.environ.pop("PI_CODING_AGENT_DIR", None)
+        os.environ.pop("PI_CODING_AGENT_SESSION_DIR", None)
         os.environ.pop("NO_COLOR", None)
         os.environ.pop("LC_ALL", None)
         os.environ.pop("LC_MESSAGES", None)
@@ -10406,9 +10409,10 @@ class TestT3SessionCleaner(unittest.TestCase):
             ["--disable", "antigravity", "--include-unknown"],
             ["--disable", "antigravity", "--prune-summaries"],
             ["--disable", "antigravity", "--apply"],
-            ["--disable", "antigravity", "--disable", "claude", "--apply"],
+            ["--disable", "antigravity", "--disable", "claude", "--disable", "pi", "--apply"],
             ["--schedule", "on", "--enable", "claude"],
             ["--schedule", "status", "--disable", "antigravity"],
+            ["--schedule", "on", "--pi", "deleted"],
         )
         for argv in conflict_cases:
             with self.subTest(argv=argv):
@@ -10424,10 +10428,11 @@ class TestT3SessionCleaner(unittest.TestCase):
         missing_t3 = self.root / "missing_t3_home"
         with mock.patch.object(mod, "build_plan", side_effect=AssertionError("antigravity must not be scanned")), \
                 mock.patch.object(mod, "build_claude_plan", side_effect=AssertionError("claude must not be scanned")), \
+                mock.patch.object(mod, "build_pi_plan", side_effect=AssertionError("pi must not be scanned")), \
                 redirect_stdout(io.StringIO()):
             rc_all_off = mod.main([
                 "--t3-home", str(missing_t3), "--claude-home", str(claude_dir),
-                "-n", "--no-color", "--disable", "antigravity", "--disable", "claude",
+                "-n", "--no-color", "--disable", "antigravity", "--disable", "claude", "--disable", "pi",
             ])
         self.assertEqual(rc_all_off, 0)
 

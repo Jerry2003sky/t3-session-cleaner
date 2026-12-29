@@ -1151,7 +1151,7 @@ class TestSchedule(AutoCleanCase):
                 **v2_valid,
                 "providers": {
                     **v2_valid["providers"],
-                    "pi": {"enabled": True, "deleted": True},
+                    "pi": {"enabled": True, "deleted": False},
                 },
             },
             {
