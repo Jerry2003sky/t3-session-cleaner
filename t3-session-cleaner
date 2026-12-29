@@ -1081,6 +1081,7 @@ class SummaryRow:
     parent_id: str
     has_title_col: bool
     has_step_col: bool
+    spawner_id: str = ""
 
     @property
     def is_empty_shell(self) -> bool:
@@ -1971,8 +1972,9 @@ def read_summary_index(acp_dir: Path) -> Tuple[bool, Dict[str, SummaryRow], Opti
             t_col = "title" if has_title else "NULL"
             s_col = "step_count" if has_step else "NULL"
             p_col = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
-            for cid, title, steps, parent in conn.execute(
-                f"SELECT conversation_id, {t_col}, {s_col}, {p_col} FROM conversation_summaries"
+            sp_col = "spawner_conversation_id" if "spawner_conversation_id" in cols else "''"
+            for cid, title, steps, parent, spawner in conn.execute(
+                f"SELECT conversation_id, {t_col}, {s_col}, {p_col}, {sp_col} FROM conversation_summaries"
             ).fetchall():
                 if is_uuid(cid):
                     parsed_steps: Optional[int] = None
@@ -1987,6 +1989,7 @@ def read_summary_index(acp_dir: Path) -> Tuple[bool, Dict[str, SummaryRow], Opti
                         parent_id=parent if is_uuid(parent) else "",
                         has_title_col=has_title,
                         has_step_col=has_step,
+                        spawner_id=spawner if is_uuid(spawner) else "",
                     )
         finally:
             conn.close()
@@ -2000,8 +2003,10 @@ def collect_subagent_graph(
 ) -> Dict[str, Set[str]]:
     children: Dict[str, Set[str]] = {}
     for cid, row in summaries.items():
-        if row.parent_id:
+        if row.parent_id and row.parent_id != cid:
             children.setdefault(row.parent_id, set()).add(cid)
+        if row.spawner_id and row.spawner_id != cid:
+            children.setdefault(row.spawner_id, set()).add(cid)
 
     brain_dir = acp_dir / "brain"
     if brain_dir.is_dir():

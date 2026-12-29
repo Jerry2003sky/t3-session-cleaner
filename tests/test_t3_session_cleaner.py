@@ -2281,6 +2281,54 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue(by_id[u_del_worker].selected)
         self.assertEqual(by_id[u_sym_worker].category, "UNKNOWN")
 
+    def test_spawner_conversation_id_graph_protection(self):
+        t = self.root / "spawner_edge"
+        acp_dirs, del_uuids = make_fixture(t, del_sizes=(4096,))
+        acp = acp_dirs[0]
+        u_act = "11111111-1111-1111-1111-111111111111"
+        u_del = del_uuids[0]
+        u_act_child = "33333333-3333-3333-3333-100000000001"
+        u_act_grand = "33333333-3333-3333-3333-100000000002"
+        u_del_child = "33333333-3333-3333-3333-100000000003"
+        u_conflict = "33333333-3333-3333-3333-100000000004"
+        u_self_loop = "33333333-3333-3333-3333-100000000005"
+
+        old_ts = time.time() - 72 * 3600
+        for uid in (u_act_child, u_act_grand, u_del_child, u_conflict, u_self_loop):
+            p = acp / "conversations" / f"{uid}.db"
+            p.write_bytes(b"S" * 1024)
+            os.utime(p, (old_ts, old_ts))
+
+        sdb = acp / "conversation_summaries.db"
+        with sqlite3.connect(str(sdb)) as conn:
+            conn.execute("ALTER TABLE conversation_summaries ADD COLUMN spawner_conversation_id TEXT NOT NULL DEFAULT ''")
+            now_s = "2026-01-01T00:00:00Z"
+            conn.executemany(
+                "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, "
+                "parent_conversation_id, spawner_conversation_id) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (u_act_child, "Spawned by active", 3, now_s, "", u_act),
+                    (u_act_grand, "Grandchild via spawner", 2, now_s, "", u_act_child),
+                    (u_del_child, "Spawned by deleted", 3, now_s, "", u_del),
+                    (u_conflict, "Deleted parent active spawner", 3, now_s, u_del, u_act),
+                    (u_self_loop, "Self spawner", 3, now_s, "", u_self_loop),
+                ],
+            )
+            conn.commit()
+
+        _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
+        by_id = {s.uuid: s for s in reps[0].sessions}
+        self.assertEqual(by_id[u_act_child].category, "ACTIVE")
+        self.assertEqual(by_id[u_act_child].detail, "@note_subagent")
+        self.assertEqual(by_id[u_act_grand].category, "ACTIVE")
+        self.assertEqual(by_id[u_act_grand].detail, "@note_subagent")
+        self.assertEqual(by_id[u_conflict].category, "ACTIVE")
+        self.assertEqual(by_id[u_conflict].detail, "@note_subagent")
+        self.assertEqual(by_id[u_del_child].category, "DELETED")
+        self.assertEqual(by_id[u_del_child].detail, "@note_del_subagent")
+        self.assertTrue(by_id[u_del_child].selected)
+        self.assertEqual(by_id[u_self_loop].category, "UNKNOWN")
+
     @staticmethod
     def _pb_varint(val: int) -> bytes:
         out = bytearray()
