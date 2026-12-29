@@ -363,7 +363,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_idx_staging": "检测到残留暂存目录 .t3-clean-staging，请先处理后再清理索引。",
         "notice_idx_staging_err": "无法检查暂存目录 .t3-clean-staging（{err}），暂不清理索引。",
         "notice_idx_read_err": "conversation_summaries.db 读取失败（{err}），无法确认索引状态。",
-        "notice_none_sel": "未选中任何项目。",
+        "notice_none_sel": "未选中任何项目",
         "notice_cancelled": "已取消操作。",
         "notice_refreshed": "已重新扫描磁盘与运行状态。",
         "notice_refresh_err": "刷新失败：{err}",
@@ -682,7 +682,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_mode_interval_desc": "On the hour, counted from 00:00",
         "auto_time": "Time",
         "auto_time_desc": "←→ moves by 30 minutes",
-        "auto_gap": "Interval",
+        "auto_gap": "Every",
         "auto_cooldown": "Cooldown",
         "auto_cooldown_24": "24 hours",
         "auto_cooldown_24_desc": "Deleted threads wait 24 hours",
@@ -1648,10 +1648,6 @@ def box_split_row(st: Style, left: str, right: str, inner_w: int, margin: str = 
     return box_row(st, truncate_width(strip_ansi(left), body_w), inner_w, margin)
 
 
-def box_divider(st: Style, inner_w: int, margin: str = "  ") -> str:
-    return margin + st.border("│" + "─" * inner_w + "│")
-
-
 def box_focus_row(st: Style, content: str, inner_w: int, *, focused: bool, margin: str = "  ") -> str:
     """Focusable card row aligned to the outer menu row_bar grid (1-cell side margin inside box)."""
     row_w = inner_w - 6
@@ -1694,25 +1690,6 @@ def render_reclaim_bar(st: Style, bar_w: int, reclaimable: int, total: int) -> s
     rw = max(1, min(usable - 1, round(usable * reclaimable / total)))
     lw = usable - rw
     return st.border("─" * lw) + " " + st.accent("━" * rw)
-
-
-def render_storage_bar(st: Style, bar_w: int, segments: Sequence[Tuple[int, Callable[[str], str]]]) -> str:
-    """Segmented slim bar with 1-cell breathing gaps between non-zero segments."""
-    present = [(v, fn) for v, fn in segments if v > 0]
-    total = sum(v for v, _ in present)
-    if total <= 0 or bar_w <= 0:
-        return st.border("─" * max(0, bar_w))
-    usable = max(len(present), bar_w - max(0, len(present) - 1))
-    widths = [max(1, round(usable * v / total)) for v, _ in present]
-    while sum(widths) > usable:
-        i = max(range(len(widths)), key=lambda idx: widths[idx])
-        if widths[i] <= 1:
-            break
-        widths[i] -= 1
-    while sum(widths) < usable:
-        i = max(range(len(widths)), key=lambda idx: present[idx][0])
-        widths[i] += 1
-    return " ".join(fn("━" * w) for w, (_, fn) in zip(widths, present))
 
 
 def format_footer_lines(
@@ -9991,29 +9968,56 @@ def tui_view_all_sessions(
     while True:
         width = term_width()
         inner_w = width - 6
-        footer_pairs = [("↑↓", tr("k_scroll")), ("l", tr("k_lang")), ("Esc / Enter", tr("k_back"))]
-        footer_lines, page_size = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 8, len(display_rows))
+        body_w = inner_w - 4
+
+        badge_counts: Dict[Tuple[str, str], int] = {}
+        for s in all_sessions:
+            bk = session_badge(s, tr)
+            badge_counts[bk] = badge_counts.get(bk, 0) + 1
+        cat_order = (
+            (tr("b_active"), "green"),
+            (tr("b_deleted"), "yellow"),
+            (tr("b_super"), "lavender"),
+            (tr("b_unknown"), "orange"),
+            (tr("b_buffer"), "cyan"),
+            (tr("b_locked"), "subtle"),
+        )
+        cat_parts = [
+            f"{colorize(st, col, lbl)} {st.hi(str(badge_counts[(lbl, col)]))}"
+            for lbl, col in cat_order if badge_counts.get((lbl, col), 0) > 0
+        ]
+        if not cat_parts:
+            summary_lines = [st.subtle(tr("status_empty"))]
+        else:
+            sep = st.border(" · ")
+            sep_w = 3
+            summary_lines = []
+            cur_parts: List[str] = []
+            cur_w = 0
+            for part in cat_parts:
+                pw = display_width(part)
+                need = pw if not cur_parts else (sep_w + pw)
+                if cur_parts and cur_w + need > body_w:
+                    summary_lines.append(sep.join(cur_parts))
+                    cur_parts, cur_w = [part], pw
+                else:
+                    cur_parts.append(part)
+                    cur_w += need
+            if cur_parts:
+                summary_lines.append(sep.join(cur_parts))
+
+        footer_pairs = [("↑↓", tr("k_scroll")), ("l", tr("k_lang")), ("Enter / Esc", tr("k_back"))]
+        footer_lines, page_size = paged_footer(
+            st, tr, footer_pairs, width, _term_size()[1] - (7 + len(summary_lines)), len(display_rows)
+        )
         max_offset = max(0, len(display_rows) - page_size)
         offset = max(0, min(offset, max_offset))
 
-        cat_specs = (
-            ("b_active", "green", sum(1 for s in all_sessions if s.category == "ACTIVE")),
-            ("b_deleted", "yellow", sum(1 for s in all_sessions if s.category == "DELETED" and not s.locked)),
-            ("b_super", "lavender", sum(1 for s in all_sessions if s.category == "SUPERSEDED" and not s.locked and not s.rollback_buffer)),
-            ("b_unknown", "orange", sum(1 for s in all_sessions if s.category == "UNKNOWN" and not s.locked)),
-            ("b_buffer", "cyan", sum(1 for s in all_sessions if s.rollback_buffer)),
-            ("b_locked", "subtle", sum(1 for s in all_sessions if s.locked and s.category != "ACTIVE")),
-        )
-        cat_parts = [
-            f"{colorize(st, col, tr(lbl))} {st.hi(str(cnt))}"
-            for lbl, col, cnt in cat_specs if cnt > 0
-        ]
-        summary_line = st.border(" · ").join(cat_parts) if cat_parts else st.subtle(tr("status_empty"))
         top_right = st.subtle(f"{format_bytes(total_bytes)} · {tr('sessions_cnt', n=len(all_sessions))}")
         buf = [
             "",
             box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("v_details_title")), top_right),
-            box_row(st, summary_line, inner_w),
+            *(box_row(st, ln, inner_w) for ln in summary_lines),
             box_bottom(st, inner_w),
             "",
         ]
@@ -10947,13 +10951,13 @@ def tui_provider_scope_drawer(
             dot = st.green("●") if on else (st.accent("○") if is_cur else st.dim("○"))
             lbl = (st.accent_bold if is_cur else (st.hi if on else st.subtle))(pad_right(tr(sd.label_key), lbl_w))
             if auto_mode:
-                right_raw = tr(scope_desc_keys.get((spec.key, sd.key), sd.desc_key))
+                buf.append(box_focus_row(st, f"{dot} {lbl}", inner_w, focused=is_cur))
             else:
                 right_raw = _drawer_scope_stat(spec, sd, rep_list, snap, tr, enabled=pref.enabled)
-            avail_r = max(8, row_w - lbl_w - 4)
-            right = (st.soft if is_cur else st.subtle)(truncate_width(right_raw, avail_r))
-            gap = " " * max(2, row_w - 2 - lbl_w - display_width(right))
-            buf.append(box_focus_row(st, f"{dot} {lbl}{gap}{right}", inner_w, focused=is_cur))
+                avail_r = max(8, row_w - lbl_w - 4)
+                right = (st.soft if is_cur else st.subtle)(truncate_width(right_raw, avail_r))
+                gap = " " * max(2, row_w - 2 - lbl_w - display_width(right))
+                buf.append(box_focus_row(st, f"{dot} {lbl}{gap}{right}", inner_w, focused=is_cur))
 
         buf.append(box_row(st, "", inner_w))
         if defs:
@@ -13311,8 +13315,13 @@ def tui_auto_clean(
         head += [box_row(st, st.subtle(wl), inner_w) for ln in info for wl in wrap_display_lines(ln, body_w)]
         warn_lines = [wl for w in warns for wl in wrap_display_lines("⚠ " + w, body_w)]
 
-        name_w = max(display_width(r[1]) for r in global_rows)
-        val_w = max(display_width(r[2]) for r in global_rows) + 4
+        name_w = max(display_width(tr(k)) for k in ("auto_mode", "auto_time", "auto_gap", "auto_cooldown"))
+        val_candidates = (
+            tr("auto_mode_daily"), tr("auto_mode_interval"), "23:30",
+            tr("auto_every", h=max(AUTO_INTERVALS)),
+            tr("auto_cooldown_24"), tr("auto_cooldown_0"),
+        )
+        val_w = max(display_width(v) for v in val_candidates) + 4
         tail = [box_bottom(st, inner_w), ""]
         for i, (_key, name, val, desc) in enumerate(global_rows):
             cur = i == cursor

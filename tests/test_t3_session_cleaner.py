@@ -1999,7 +1999,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 (b"y", "1 idx"),
                 (b"j\r", "Select Sessions"),
                 (b" \r", "Also remove 1 matching summaries.db"),
-                (b"y", "removed 1 index"),
+                (b"y", "pruned 1 index"),
                 (b"k\r", "Back up and prune ~1 stale index"),
                 (b"y", "Pruned 1 stale index"),
                 b"q",
@@ -2012,7 +2012,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("Also remove 1 matching summaries.db", strip_ansi(caps[5].split("\x1b[H")[-1]))
         home_after_custom = strip_ansi(caps[6].split("\x1b[H")[-1])
         self.assertIn("1 idx", home_after_custom)
-        self.assertIn("removed 1 index", home_after_custom)
+        self.assertIn("pruned 1 index", home_after_custom)
         self.assertIn("Pruned 1 stale index", strip_ansi(caps[8].split("\x1b[H")[-1]))
 
         self.assertFalse((acp / "conversations" / f"{del_old[0]}.db").exists())
@@ -7293,7 +7293,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue(p2_db.exists(), "profile 2 session opened during profile 1 trash must remain intact")
         self.assertIn("Blocked by live re-check", res.stdout)
         self.assertIn("open by process", res.stdout)
-        self.assertIn("moved 1 session(s) to Trash", res.stdout)
+        self.assertIn("moved 1 session(s) (2.0 KB) to Trash", res.stdout)
         c1 = sqlite3.connect(acps[0] / "conversation_summaries.db")
         c2 = sqlite3.connect(acps[1] / "conversation_summaries.db")
         try:
@@ -7332,7 +7332,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
         self.assertFalse((acps_ok[0] / "conversations" / f"{del_ok[0]}.db").exists())
         self.assertFalse(p2_ok.exists())
-        self.assertIn("moved 2 session(s) to Trash", res_ok.stdout)
+        self.assertIn("moved 2 session(s) (4.0 KB) to Trash", res_ok.stdout)
 
         # ContractError during second profile re-check aborts subsequent writes with exit 2 while preserving profile 1 result.
         t_ce = self.root / "t_mp_ce"
@@ -10719,6 +10719,33 @@ class TestT3SessionCleaner(unittest.TestCase):
             mod.tui_show_cleanup_result(outcome_err, st=st, tr=tr)
         self.assertEqual(len({len(f) for f in res_frames}), 1, [len(f) for f in res_frames])
         self.assertNotIn("Restorable", "\n".join(res_frames[0]))
+
+        # View all sessions: counts sum exactly to len(all_sessions) (no buffer+deleted/locked overlap)
+        # AND 74-col EN with all 6 categories stays strictly inside the 74-col card border!
+        v_sessions = [
+            mod.SessionRecord("antigravity", "p", root, "k0", "00000000-0000-0000-0000-000000000000", "ACTIVE", "@note_active", "Act", [], 1024, 0.0),
+            mod.SessionRecord("antigravity", "p", root, "k1", "00000000-0000-0000-0000-000000000001", "DELETED", "@note_deleted_on:12-20", "Del", [], 1024, 0.0),
+            mod.SessionRecord("antigravity", "p", root, "k2", "00000000-0000-0000-0000-000000000002", "SUPERSEDED", "@note_super", "Sup", [], 1024, 0.0),
+            mod.SessionRecord("antigravity", "p", root, "k3", "00000000-0000-0000-0000-000000000003", "UNKNOWN", "@note_unknown", "Unk", [], 1024, 0.0),
+            mod.SessionRecord("claude", "Claude Code", root, "k4", "00000000-0000-0000-0000-000000000004", "DELETED", "", "BufDelLocked", [], 1024, 0.0, locked=True, rollback_buffer=True),
+            mod.SessionRecord("antigravity", "p", root, "k5", "00000000-0000-0000-0000-000000000005", "DELETED", "", "Lock", [], 1024, 0.0, locked=True),
+        ]
+        v_reps = [mod.ProfileReport("antigravity", "p", root, v_sessions[:4] + [v_sessions[5]]), mod.ProfileReport("claude", "Claude Code", root, [v_sessions[4]])]
+        v_frames: List[List[str]] = []
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: v_frames.append(list(lines))), \
+                mock.patch.object(mod, "read_key", return_value="esc"):
+            mod.tui_view_all_sessions(v_reps, st, tr)
+        self.assertEqual(len(v_frames), 1)
+        vf = v_frames[0]
+        self.assertLessEqual(len(vf), 20, vf)
+        box_lines = [ln for ln in vf if "│" in ln]
+        for bl in box_lines:
+            self.assertEqual(mod.display_width(bl), 72, bl)  # exact 74-col box border width, zero overflow!
+        joined_box = " ".join(ln.strip().strip("│").strip() for ln in box_lines)
+        counts = [int(m) for m in re.findall(r"(?:Active|Deleted|Superseded|Unlinked|Buffer|Locked) (\d+)", joined_box)]
+        self.assertEqual(len(counts), 6, joined_box)
+        self.assertEqual(sum(counts), len(v_sessions), (counts, joined_box))
 
 
 if __name__ == "__main__":
