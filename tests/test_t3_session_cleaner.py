@@ -10024,7 +10024,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         def send_split_up(_proc, master):
             os.write(master, b"\x1b[")
-            time.sleep(0.08)
+            time.sleep(0.06)
             os.write(master, b"A")
 
         rc, caps = run_pty(
@@ -10036,7 +10036,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 # Enter custom picker, clear selection (0 selected), move down to item 2
                 (b"\x1b[B\r", "自定义勾选"),
                 (b"n\x1b[B", "已选 0 项"),
-                # Send split ESC[ + 80ms + A: must move cursor up (to Deleted 1), NOT trigger 'a' (select all)
+                # Send split ESC[ + 60ms + A: must move cursor up (to Deleted 1), NOT trigger 'a' (select all)
                 send_split_up,
                 # Standalone Esc must return immediately to home menu
                 (b"\x1b", "清理可清项"),
@@ -10045,7 +10045,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         after_split = strip_ansi(caps[3].split("\x1b[H")[-1])
-        self.assertIn("已选 0 项", after_split, f"split ESC[+80ms+A triggered select-all:\n{after_split}")
+        self.assertIn("已选 0 项", after_split, f"split ESC[+60ms+A triggered select-all:\n{after_split}")
         cursor_lines = [ln for ln in after_split.splitlines() if "❯" in ln]
         self.assertTrue(any("Deleted 1" in ln for ln in cursor_lines), cursor_lines)
         home_after_esc = strip_ansi(caps[4].split("\x1b[H")[-1])

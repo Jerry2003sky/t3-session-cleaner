@@ -31,18 +31,22 @@ jobs:
             os: ubuntu-24.04
             python-version: "3.8"
             python-bin: python3
+            jobs: 4
           - label: Ubuntu / Python 3.12
             os: ubuntu-latest
             python-version: "3.12"
             python-bin: python3
+            jobs: 4
           - label: macOS / System Python 3.9
             os: macos-latest
             python-version: ""
             python-bin: /usr/bin/python3
+            jobs: 2
           - label: macOS / Python 3.12
             os: macos-latest
             python-version: "3.12"
             python-bin: python3
+            jobs: 2
     steps:
       - uses: actions/checkout@v7
 
@@ -58,4 +62,4 @@ jobs:
 
       - name: Run full test suite
         run: |
-          "${{ matrix.python-bin }}" tests/run_parallel.py -j 4 "${{ matrix.python-bin }}"
+          "${{ matrix.python-bin }}" tests/run_parallel.py -j "${{ matrix.jobs }}" "${{ matrix.python-bin }}"
