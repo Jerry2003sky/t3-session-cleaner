@@ -5,6 +5,7 @@
 **安全预览、交互筛选并清理 T3 Code 残留的 Antigravity、Claude Code 与 Pi 会话数据，支持本机与远程 SSH**（macOS & Linux）。
 
 [![Release](https://img.shields.io/badge/release-v0.9.0-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
+[![CI](https://github.com/Jerry2003sky/t3-session-cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerry2003sky/t3-session-cleaner/actions/workflows/ci.yml)
 [![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#快速开始)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#快速开始)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](#快速开始)
@@ -194,9 +195,10 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 ## 开发与许可
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 tests/run_parallel.py               # 并行全测（与 CI 使用同一运行器）
+python3 -m unittest discover -s tests -v    # 串行全测
 ```
 
-全部测试在隔离临时目录中运行，使用模拟 `trash` / `/proc` 夹具，不会触碰真实 `~/.t3`、`~/.claude`、`~/.config` 或系统废纸篓。
+全部测试在隔离临时目录中运行，使用模拟 `trash` / `/proc` 夹具，不会触碰真实 `~/.t3`、`~/.claude`、`~/.pi`、`~/.config` 或系统废纸篓。
 
 基于 [MIT 协议](./LICENSE) 开源。

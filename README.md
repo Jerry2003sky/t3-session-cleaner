@@ -5,6 +5,7 @@
 **Safely preview, select, and clean orphaned Antigravity, Claude Code, and Pi sessions left behind by T3 Code — locally or over SSH** *(macOS & Linux)*.
 
 [![Release](https://img.shields.io/badge/release-v0.9.0-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
+[![CI](https://github.com/Jerry2003sky/t3-session-cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerry2003sky/t3-session-cleaner/actions/workflows/ci.yml)
 [![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#quick-start)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#quick-start)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f)](#quick-start)
@@ -194,9 +195,10 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 ## Development & License
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 tests/run_parallel.py               # Parallel full suite (same runner used by CI)
+python3 -m unittest discover -s tests -v    # Serial full suite
 ```
 
-All tests run in isolated temporary directories with mock `trash` / `/proc` fixtures and never touch `~/.t3`, `~/.claude`, `~/.config`, or system Trash.
+All tests run in isolated temporary directories with mock `trash` / `/proc` fixtures and never touch `~/.t3`, `~/.claude`, `~/.pi`, `~/.config`, or system Trash.
 
 Licensed under the [MIT License](./LICENSE).
