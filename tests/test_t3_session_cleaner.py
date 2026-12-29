@@ -7068,7 +7068,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc_loc20, 0)
         loc20_txt = strip_ansi(caps_loc20[1])
-        self.assertIn("Move bundled folder to Trash", loc20_txt)
+        self.assertIn("Move to Trash · 5 session(s)", loc20_txt)
         self.assertIn("Cancel and go back", loc20_txt)
         self.assertGreaterEqual(loc20_txt.count("• 22222222"), 4, loc20_txt)
 
@@ -7081,7 +7081,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc_rem22, 0)
         rem22_txt = strip_ansi(caps_rem22[1])
-        self.assertIn("Move bundled folder to Trash", rem22_txt)
+        self.assertIn("Move to Trash · 4 session(s)", rem22_txt)
         self.assertIn("Cancel and go back", rem22_txt)
         self.assertBoxAligned(caps_rem22[1], 74, "narrow remote long-path confirm")
 
@@ -9971,7 +9971,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 "Pre-selected 1",
                 "Back up and prune ~1 stale index entries in summaries.db",
                 "Back up and prune stale index",
-                ("Single Trash bundle", "Move bundled folder to Trash"),
+                ("Single Trash bundle", "Move to Trash ·"),
             ),
         ):
             rc, caps = run_pty(
@@ -10670,6 +10670,55 @@ class TestT3SessionCleaner(unittest.TestCase):
                 post_trash_warnings=pt_warns,
             )
         self.assertTrue(pt_warns and bname_ok in pt_warns[0])
+
+    def test_tui_confirm_advisory_preservation_and_result_stability(self):
+        mod = load_module()
+        st, tr = mod.Style(False), mod.Translator("en")
+        root = self.root / "t_s7"
+        chosen = [
+            mod.SessionRecord("claude", "Claude Code", root, f"k{i}", f"44444444-0000-0000-0000-00000000000{i}",
+                              "DELETED" if i < 3 else "SUPERSEDED", "@note_deleted_on:12-20", f"[app] Chat {i}",
+                              [], 1024 * (i + 1), 0.0)
+            for i in range(6)
+        ]
+        # 74x20 with 6 sessions + both Claude deleted & superseded advisories + index line:
+        # list must paginate BEFORE truncating safety advisories, badge width must fit 'Superseded', index uses '+'.
+        frames: List[List[str]] = []
+        keys = iter(["pgdn", "esc"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: frames.append(list(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys)):
+            confirmed, _ = mod.tui_confirm_cleanup(
+                chosen, prune_summaries=True, orphan_summary_count=2, can_toggle_prune=True,
+                st=st, tr=tr,
+            )
+        self.assertFalse(confirmed)
+        self.assertEqual(len(frames), 2)
+        for frame in frames:
+            self.assertLessEqual(len(frame), 20, frame)
+            joined = " ".join(ln.strip().strip("│").strip() for ln in frame if "│" in ln)
+            # Full safety advisories stay intact (not truncated to ellipsis)!
+            self.assertIn("no longer resumable in Claude Code; restore via restore.sh in Trash.", joined)
+            self.assertIn("run restore.sh before rolling back past 2 compactions.", joined)
+            self.assertNotIn("Superse…", joined)
+            self.assertIn("+ Also remove 2 matching summaries.db", joined)
+            self.assertIn("Move to Trash · 6 session(s)", "\n".join(frame))
+        self.assertTrue(any("↓ +" in ln for ln in frames[0]))
+        self.assertTrue(any("↑ +" in ln for ln in frames[1]))
+
+        # Result page: height stays constant across scroll, error title omits "Trash · Restorable".
+        outcome_err = mod.CleanupOutcome(
+            exit_code=1, has_errors=True,
+            display_items=[("err", f"Failed item {i}: permission denied") for i in range(25)],
+        )
+        res_frames: List[List[str]] = []
+        rkeys = iter(["down", "pgdn", "esc"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: res_frames.append(list(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(rkeys)):
+            mod.tui_show_cleanup_result(outcome_err, st=st, tr=tr)
+        self.assertEqual(len({len(f) for f in res_frames}), 1, [len(f) for f in res_frames])
+        self.assertNotIn("Restorable", "\n".join(res_frames[0]))
 
 
 if __name__ == "__main__":

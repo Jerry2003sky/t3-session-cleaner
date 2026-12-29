@@ -381,7 +381,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_title": "确认执行清理",
         "v_confirm_sub_trash": "打包移入废纸篓 · 自带 restore.sh",
         "v_confirm_sub_idx": "备份原库至废纸篓 · 自带 restore.sh",
-        "v_confirm_body": "即将清理 {n} 个会话，预计释放 {sz}",
+        "v_confirm_body": "即将清理 {n} 个会话 · 共 {sz}",
         "v_confirm_body_idx": "备份后清理 summaries.db 约 {n} 条失效索引",
         "v_confirm_cooldown": "其中 {n} 项仍在冷静期内（<{h}h）",
         "confirm_claude_del": "含 Claude 已删会话：移走后无法再用 claude --resume 打开，可用废纸篓内 restore.sh 还原。",
@@ -397,15 +397,15 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_staging_err": "无法检查暂存目录，暂不清理对应的 summaries.db 索引",
         "v_confirm_idx_read_err": "索引读取失败，暂跳过 summaries.db 同步",
         "v_confirm_more_notices": "另有 {n} 条提示",
-        "v_confirm_ok": "确认清理并打包移入废纸篓",
+        "v_confirm_ok": "移入废纸篓 · {n} 个会话 · {sz}",
         "v_confirm_ok_idx": "确认备份并清理失效索引",
         "v_confirm_cancel": "取消，返回主菜单",
         "v_confirm_cancel_custom": "返回勾选页",
         "v_result_title_warn": "清理完成（含提示）",
         "v_result_title_err": "清理出现异常",
         "k_back_home": "返回主菜单",
-        "notice_done_trash": "已移入废纸篓 {n} 个会话，释放 {sz}。",
-        "notice_done_trash_idx": "已移入废纸篓 {n} 个会话 ({sz})，并同步清理 {r} 条索引。",
+        "notice_done_trash": "已移入废纸篓 {n} 个会话（{sz}），清空后释放空间。",
+        "notice_done_trash_idx": "已移入废纸篓 {n} 个会话（{sz}），清理 {r} 条索引（清空后释放空间）。",
         "notice_done_idx": "已清理 {r} 条失效索引（原库已备份至废纸篓）。",
         "notice_done_warn": "清理已完成，存在提示或跳过项（已刷新状态）。",
         "notice_done_err": "清理过程中出现错误（已刷新状态）。",
@@ -465,7 +465,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "claude_probe_warn": "Claude 存活探测异常（{err}），24 小时内动过的已删会话暂不清理",
         "claude_multi_home_warn": "检测到多个 Claude 数据目录，当前仅扫描 {path}",
         "exit_clean": "已退出，未改动任何文件。",
-        "done_trash": "完成：打包移入废纸篓 {n} 个会话，释放 {sz}。",
+        "done_trash": "完成：已移入废纸篓 {n} 个会话（{sz}），清空后释放空间。",
         "trashed_bundle": "已打包移入废纸篓：{name}（内含 manifest.json 与 restore.sh）",
         "trash_partial_rollback": "Profile {p} 移入废纸篓失败且部分文件未能回滚，原件保留在暂存目录：{path}（可运行其中的 restore.sh 恢复；未回滚：{files}）",
         "trash_uncertain": "Profile {p} 移入废纸篓返回错误，且文件已不在原位与暂存目录，请检查废纸篓中的 {name}：{err}",
@@ -790,7 +790,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_title": "Confirm Cleanup",
         "v_confirm_sub_trash": "Single Trash bundle · restore.sh included",
         "v_confirm_sub_idx": "Back up DB to Trash · restore.sh included",
-        "v_confirm_body": "Ready to clean {n} session(s), freeing {sz}",
+        "v_confirm_body": "Ready to clean {n} session(s) · {sz}",
         "v_confirm_body_idx": "Back up and prune ~{n} stale index entries in summaries.db",
         "v_confirm_cooldown": "{n} of these still in cooldown (<{h}h)",
         "confirm_claude_del": "Includes deleted Claude session(s): no longer resumable in Claude Code; restore via restore.sh in Trash.",
@@ -806,15 +806,15 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_idx_staging_err": "Cannot inspect staging dir: matching summaries.db rows kept",
         "v_confirm_idx_read_err": "Summaries DB unreadable; skipping index sync",
         "v_confirm_more_notices": "+{n} more notice(s)",
-        "v_confirm_ok": "Move bundled folder to Trash",
+        "v_confirm_ok": "Move to Trash · {n} session(s) · {sz}",
         "v_confirm_ok_idx": "Back up and prune stale index",
         "v_confirm_cancel": "Cancel and go back",
         "v_confirm_cancel_custom": "Back to selection",
         "v_result_title_warn": "Cleanup Completed with Notices",
         "v_result_title_err": "Cleanup Failed",
         "k_back_home": "Back to menu",
-        "notice_done_trash": "Moved {n} session(s) to Trash, freed {sz}.",
-        "notice_done_trash_idx": "Moved {n} session(s) ({sz}) · removed {r} index.",
+        "notice_done_trash": "Moved {n} session(s) ({sz}) to Trash; empty Trash to free space.",
+        "notice_done_trash_idx": "Moved {n} session(s) ({sz}) to Trash · pruned {r} index (empty Trash to free space).",
         "notice_done_idx": "Pruned {r} stale index entry(ies) (backup in Trash).",
         "notice_done_warn": "Cleanup finished with notices (refreshed).",
         "notice_done_err": "Cleanup encountered error(s) (refreshed).",
@@ -874,7 +874,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "claude_probe_warn": "Claude live-session probe failed ({err}); deleted sessions touched within 24h kept",
         "claude_multi_home_warn": "Multiple Claude data dirs detected; scanning only {path}",
         "exit_clean": "Exited without changing any files.",
-        "done_trash": "Done: moved {n} session(s) to Trash, freed {sz}.",
+        "done_trash": "Done: moved {n} session(s) ({sz}) to Trash; empty Trash to free space.",
         "trashed_bundle": "Moved bundle to Trash: {name} (includes manifest.json & restore.sh)",
         "trash_partial_rollback": "Profile {p} trash failed with incomplete rollback; originals kept at: {path} (run restore.sh inside to recover; unrolled: {files})",
         "trash_uncertain": "Profile {p} trash returned an error and file(s) are no longer at source or staging; check Trash for {name}: {err}",
@@ -10066,6 +10066,7 @@ def tui_confirm_cleanup(
         for spec in PROVIDER_SPECS
     ]
     involved_provs = [(sp, items) for sp, items in involved_provs if items]
+    multi_prov = len(involved_provs) >= 2
 
     while True:
         width = term_width()
@@ -10091,8 +10092,8 @@ def tui_confirm_cleanup(
         advisory_specs: List[Tuple[str, List[str]]] = []
 
         if chosen:
-            head.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
-            if len(involved_provs) >= 2:
+            head.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.hi(format_bytes(total_bytes))), inner_w))
+            if multi_prov:
                 for sp, p_items in involved_provs:
                     line_p = tr("v_confirm_prov_sum", name=sp.display_name, n=len(p_items), sz=format_bytes(sum(x.size_bytes for x in p_items)))
                     prov_sum_rows.append(box_row(st, st.subtle("  " + truncate_width(line_p, body_w - 2)), inner_w))
@@ -10155,7 +10156,7 @@ def tui_confirm_cleanup(
             idx_line, dot_fn, txt_fn = idx_spec
             tail.append(blank)
             for i, wl in enumerate(clip_lines(wrap_display_lines(idx_line, body_w - 2), 3)):
-                pfx = f"{dot_fn('•')} " if i == 0 else "  "
+                pfx = f"{dot_fn('+')} " if i == 0 else "  "
                 idx_rows.append(box_row(st, pfx + txt_fn(wl), inner_w))
             tail.extend(idx_rows)
         part_rows: List[str] = []
@@ -10163,18 +10164,22 @@ def tui_confirm_cleanup(
         if prune_summaries and (orphan_summary_count > 0 or extra_orphan_count > 0) and skipped_busy_summaries > 0:
             part_line_raw = tr("v_confirm_idx_partial_busy", n=str(skipped_busy_summaries))
             for i, wl in enumerate(wrap_display_lines(part_line_raw, body_w - 2)):
-                pfx = f"{st.yellow('•')} " if i == 0 else "  "
+                pfx = f"{st.yellow('+')} " if i == 0 else "  "
                 part_rows.append(box_row(st, pfx + st.subtle(wl), inner_w))
             tail.extend(part_rows)
-        tail.extend([box_bottom(st, inner_w), ""])
+        bottom_border = box_bottom(st, inner_w)
+        tail.extend([bottom_border, ""])
 
-        ok_label = tr("v_confirm_ok_idx" if index_only else "v_confirm_ok")
+        ok_label = (
+            tr("v_confirm_ok_idx") if index_only
+            else tr("v_confirm_ok", n=len(chosen), sz=format_bytes(total_bytes))
+        )
         cancel_label = tr("v_confirm_cancel_custom" if from_custom else "v_confirm_cancel")
         for idx, label in enumerate((ok_label, cancel_label)):
             if focus == idx:
-                tail.append("    " + row_bar(st, st.accent_bold(f" ❯ {label}"), width - 8))
+                tail.append("    " + row_bar(st, st.accent_bold(f" ❯ {truncate_width(label, width - 12)}"), width - 8))
             else:
-                tail.append(f"       {st.subtle(label)}")
+                tail.append(f"       {st.subtle(truncate_width(label, width - 10))}")
 
         tail.append("")
         footer_pairs = [("↑↓", tr("k_select")), ("Enter", tr("k_confirm")), ("y", tr("k_quick_y"))]
@@ -10182,9 +10187,10 @@ def tui_confirm_cleanup(
             footer_pairs.append(("p", tr("k_idx")))
         footer_pairs.extend([("l", tr("k_lang")), ("Esc", tr("k_back"))])
         footer_lines = format_footer_lines(st, footer_pairs, width, margin="     ")
+        max_rows_h = _term_size()[1]
 
         def room() -> int:
-            return _term_size()[1] - len(head) - len(tail) - len(footer_lines)
+            return max_rows_h - len(head) - len(tail) - len(footer_lines)
 
         def _replace_block(lines: List[str], old_block: List[str], new_block: List[str]) -> bool:
             if not old_block:
@@ -10195,100 +10201,128 @@ def tui_confirm_cleanup(
                     return True
             return False
 
-        target_rows = min(4, len(chosen)) + (2 if len(chosen) > 4 else 0)
+        def _drop_inner_blanks(lines: List[str], count: int) -> List[str]:
+            if count <= 0:
+                return lines
+            out: List[str] = []
+            for ln in lines:
+                if count > 0 and ln == blank:
+                    count -= 1
+                    continue
+                out.append(ln)
+            return out
+
+        # Compaction priority (S7): blanks -> provider summary -> paginate list (min 2 items) -> advisories LAST!
         if room() < len(chosen):
-            head = drop_blanks(head, min(8, len(chosen)) + 2 - room())
-            tail = drop_blanks(tail, min(8, len(chosen)) + 2 - room())
-        # Progressively compact multi-provider summaries & advisories on tight 20-row screens so list stays visible & never overflows.
-        if prov_sum_rows and room() < target_rows:
-            joined = " · ".join(
-                f"{sp.display_name} {len(p_items)} ({format_bytes(sum(x.size_bytes for x in p_items))})"
-                for sp, p_items in involved_provs
-            )
-            compact_row = box_row(st, st.subtle("  " + truncate_width(joined, body_w - 2)), inner_w)
-            _replace_block(head, prov_sum_rows, [compact_row])
-            prov_sum_rows = [compact_row]
-        if advisory_specs and room() < target_rows:
-            new_specs: List[Tuple[str, List[str]]] = []
-            for raw_adv, old_adv in advisory_specs:
-                if len(old_adv) > 1:
-                    one_adv = [box_row(st, st.yellow(truncate_width(raw_adv, body_w)), inner_w)]
-                    _replace_block(head, old_adv, one_adv)
-                    new_specs.append((raw_adv, one_adv))
-                else:
-                    new_specs.append((raw_adv, old_adv))
-            advisory_specs = new_specs
-        if len(advisory_specs) > 1 and room() < target_rows:
-            first_raw, first_rows = advisory_specs[0]
-            all_adv_rows = [ln for _, rs in advisory_specs for ln in rs]
-            suffix = " · " + tr("v_confirm_more_notices", n=len(advisory_specs) - 1)
-            compact_adv = box_row(
-                st,
-                st.yellow(truncate_width(first_raw, max(12, body_w - display_width(suffix))) + suffix),
-                inner_w,
-            )
-            _replace_block(head, all_adv_rows, [compact_adv])
-            advisory_specs = [(first_raw, [compact_adv])]
-        if len(idx_rows) > 1 and idx_spec is not None and room() < target_rows:
-            idx_line, dot_fn, txt_fn = idx_spec
-            one_idx = [box_row(st, f"{dot_fn('•')} " + txt_fn(truncate_width(idx_line, body_w - 2)), inner_w)]
-            if _replace_block(tail, idx_rows, one_idx):
-                idx_rows = one_idx
-        if len(part_rows) > 1 and part_line_raw and room() < target_rows:
-            one_part = [box_row(st, f"{st.yellow('•')} " + st.subtle(truncate_width(part_line_raw, body_w - 2)), inner_w)]
-            if _replace_block(tail, part_rows, one_part):
-                part_rows = one_part
+            need = len(chosen) - room()
+            head = _drop_inner_blanks(head, need)
+            if room() < len(chosen):
+                tail = _drop_inner_blanks(tail, len(chosen) - room())
+            if prov_sum_rows and room() < len(chosen):
+                joined = " · ".join(
+                    f"{sp.display_name} {len(p_items)} ({format_bytes(sum(x.size_bytes for x in p_items))})"
+                    for sp, p_items in involved_provs
+                )
+                compact_row = box_row(st, st.subtle("  " + truncate_width(joined, body_w - 2)), inner_w)
+                _replace_block(head, prov_sum_rows, [compact_row])
+                prov_sum_rows = [compact_row]
+
         paged = room() < len(chosen)
-        if paged:  # the reserved ↑/↓ rows below double as spacers
-            head, tail = head[: -1 if head[-1] == blank else None], tail[1 if tail[0] == blank else 0 :]
+        min_paged_room = min(2, len(chosen)) + 1  # >=2 items + compact pager when len(chosen) >= 2
+        if paged:
+            if head and head[-1] == blank:
+                head = head[:-1]
+            if tail and tail[0] == blank:
+                tail = tail[1:]
             footer_pairs.insert(1, ("PgUp/PgDn", tr("k_page")))
             footer_lines = format_footer_lines(st, footer_pairs, width, margin="     ")
-            head = drop_blanks(head, max(0, 3 - room()))
-            tail = drop_blanks(tail, max(0, 3 - room()))
-            if room() < 2 and idx_spec is not None and len(idx_rows) > 1:
+            if room() < min_paged_room:
+                head = drop_blanks(head, min_paged_room - room())
+            if room() < min_paged_room:
+                tail = drop_blanks(tail, min_paged_room - room())
+            if room() < min_paged_room and prov_sum_rows:
+                _replace_block(head, prov_sum_rows, [])
+                prov_sum_rows = []
+            if room() < min_paged_room and len(idx_rows) > 1 and idx_spec is not None:
                 idx_line, dot_fn, txt_fn = idx_spec
-                one_idx = [box_row(st, f"{dot_fn('•')} " + txt_fn(truncate_width(idx_line, body_w - 2)), inner_w)]
+                one_idx = [box_row(st, f"{dot_fn('+')} " + txt_fn(truncate_width(idx_line, body_w - 2)), inner_w)]
                 if _replace_block(tail, idx_rows, one_idx):
                     idx_rows = one_idx
-            # Last-resort compaction for extreme 20-row SSH + multi-provider combos so >=2 rows remain for 1 item + pager.
+            if room() < min_paged_room and len(part_rows) > 1 and part_line_raw:
+                one_part = [box_row(st, f"{st.yellow('+')} " + st.subtle(truncate_width(part_line_raw, body_w - 2)), inner_w)]
+                if _replace_block(tail, part_rows, one_part):
+                    part_rows = one_part
+            # Only compact safety advisories if pagination alone still cannot fit min_paged_room.
+            if room() < min_paged_room and advisory_specs:
+                new_specs: List[Tuple[str, List[str]]] = []
+                for raw_adv, old_adv in advisory_specs:
+                    if len(old_adv) > 1 and room() < min_paged_room:
+                        one_adv = [box_row(st, st.yellow(truncate_width(raw_adv, body_w)), inner_w)]
+                        _replace_block(head, old_adv, one_adv)
+                        new_specs.append((raw_adv, one_adv))
+                    else:
+                        new_specs.append((raw_adv, old_adv))
+                advisory_specs = new_specs
+            if room() < min_paged_room and len(advisory_specs) > 1:
+                first_raw, _ = advisory_specs[0]
+                all_adv_rows = [ln for _, rs in advisory_specs for ln in rs]
+                suffix = " · " + tr("v_confirm_more_notices", n=len(advisory_specs) - 1)
+                compact_adv = box_row(
+                    st,
+                    st.yellow(truncate_width(first_raw, max(12, body_w - display_width(suffix))) + suffix),
+                    inner_w,
+                )
+                _replace_block(head, all_adv_rows, [compact_adv])
+                advisory_specs = [(first_raw, [compact_adv])]
             if room() < 2 and part_rows:
                 _replace_block(tail, part_rows, [])
                 part_rows = []
             if room() < 2 and advisory_specs:
                 _replace_block(head, [ln for _, rs in advisory_specs for ln in rs], [])
                 advisory_specs = []
-            if room() < 2 and prov_sum_rows:
-                _replace_block(head, prov_sum_rows, [])
-                prov_sum_rows = []
-        compact_pager = paged and room() < 3
+
+        compact_pager = paged and room() < (min(2, len(chosen)) + 2)
         max_items = max(1, room() - (1 if compact_pager else 2)) if paged else len(chosen)
         max_offset = max(0, len(chosen) - max_items)
         offset = max(0, min(offset, max_offset))
 
+        uniform_bw = (
+            min(10, max(6, *(display_width(session_badge(s, tr)[0]) for s in chosen)))
+            if chosen else 6
+        )
         items: List[str] = []
         for s in chosen[offset : offset + max_items]:
             b_txt, b_col = session_badge(s, tr)
-            bw = min(8, max(6, display_width(b_txt)))
-            prof = f"[{sanitize_display_text(s.profile_name)[:12]}] " if show_profile else ""
+            if s.provider == "antigravity" and show_profile:
+                prof = f"[{sanitize_display_text(s.profile_name)[:12]}] "
+            elif multi_prov:
+                prof = f"{get_provider_spec(s.provider).display_name} · "
+            else:
+                prof = ""
             items.append(box_row(
                 st,
                 f"{colorize(st, b_col, '•')} {st.dim(s.uuid[:8])}  "
                 f"{st.hi(pad_left(format_bytes(s.size_bytes), 9))}  "
-                f"{colorize(st, b_col, pad_right(b_txt, bw))}  "
-                f"{st.dim(prof)}{truncate_width(session_title(s, tr), inner_w - 30 - bw - display_width(prof))}",
+                f"{colorize(st, b_col, pad_right(b_txt, uniform_bw))}  "
+                f"{st.dim(prof)}{truncate_width(session_title(s, tr), max(6, body_w - 25 - uniform_bw - display_width(prof)))}",
                 inner_w,
             ))
         if paged:
             rem = max_offset - offset
             if compact_pager:
-                # Single merged marker line keeps height constant across first/middle/last pages on 20-row screens.
                 parts = ([f"↑ +{offset}"] if offset else []) + ([f"↓ +{rem}"] if rem else [])
                 items.append(box_row(st, st.dim("  " + "  ·  ".join(parts)), inner_w))
             else:
                 items.insert(0, box_row(st, st.dim(f"  ↑ +{offset}"), inner_w) if offset else blank)
                 items.append(box_row(st, st.dim(f"  ↓ +{rem}"), inner_w) if rem else blank)
+
+        # If a spare row remains, give it back between the card bottom and action buttons first.
+        if bottom_border in tail:
+            bi = tail.index(bottom_border)
+            if bi + 1 < len(tail) and tail[bi + 1] != "" and (len(head) + len(items) + len(tail) + len(footer_lines)) < max_rows_h:
+                tail.insert(bi + 1, "")
+
         page = head + items + tail + footer_lines
-        max_rows_h = _term_size()[1]
         if len(page) > max_rows_h:
             page = drop_blanks(page, len(page) - max_rows_h)
         while len(page) > max_rows_h and len(items) > (2 if paged else 1):
@@ -10339,23 +10373,32 @@ def tui_show_cleanup_result(
                 else:
                     rendered.append("  " + st.subtle(wl))
 
-        max_lines = max(1, _term_size()[1] - 8)
+        # Overhead = top blank 1 + box_top 1 + top pad 1 + bottom pad 1 + box_bottom 1 + gap 1 + footer 1 = 7
+        avail_lines = max(1, _term_size()[1] - 7)
+        overflow = len(rendered) > avail_lines
+        max_lines = max(1, avail_lines - 2) if overflow else len(rendered)
         max_offset = max(0, len(rendered) - max_lines)
         offset = max(0, min(offset, max_offset))
 
         is_err = outcome.has_errors or outcome.exit_code != 0
         h_left = (
-            st.bold_red("◆ " + tr("v_result_title_err")) if is_err
-            else st.yellow("◆ " + tr("v_result_title_warn"))
+            st.bold_red("◆ ") + st.hi(tr("v_result_title_err")) if is_err
+            else st.yellow("◆ ") + st.hi(tr("v_result_title_warn"))
         )
-        h_right = st.subtle(tr("mode_trash_short"))
-        buf = ["", box_top(st, inner_w, h_left, h_right), box_row(st, "", inner_w)]
-        if offset > 0:
-            buf.append(box_row(st, st.dim(f"  ↑ +{offset}"), inner_w))
+        h_right = "" if is_err else st.subtle(tr("mode_trash_short"))
+        blank = box_row(st, "", inner_w)
+        buf = ["", box_top(st, inner_w, h_left, h_right)]
+        if overflow:
+            buf.append(box_row(st, st.dim(f"  ↑ +{offset}"), inner_w) if offset > 0 else blank)
+        else:
+            buf.append(blank)
         for line in rendered[offset : offset + max_lines]:
             buf.append(box_row(st, line, inner_w))
-        if (rem := len(rendered) - (offset + max_lines)) > 0:
-            buf.append(box_row(st, st.dim(f"  ↓ +{rem}"), inner_w))
+        if overflow:
+            rem = max_offset - offset
+            buf.append(box_row(st, st.dim(f"  ↓ +{rem}"), inner_w) if rem > 0 else blank)
+        else:
+            buf.append(blank)
         buf.extend([box_bottom(st, inner_w), ""])
 
         footer_pairs = [("Enter / Esc", tr("k_back_home"))]
@@ -11747,7 +11790,7 @@ def run_interactive_menu(
                     t3_home=t3_home,
                     min_age_hours=args.min_age,
                     from_custom=action_key == "custom",
-                    show_profile=len([r for r in reports if prefs.get(r.provider, TuiProviderPref(False, set())).enabled]) > 1,
+                    show_profile=len([r for r in reports if r.provider == "antigravity" and prefs.get("antigravity", TuiProviderPref(False, set())).enabled]) > 1,
                     st=st,
                     tr=tr,
                 )
