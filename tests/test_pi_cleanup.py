@@ -1333,7 +1333,7 @@ class TestPiCleanup(unittest.TestCase):
                 "-n", "--no-color", "--lang", "en", "--pi", "deleted", "--skip-lsof",
             ])
         self.assertEqual(rc_mix, 1, buf_mix.getvalue())
-        self.assertIn("Profile ", buf_mix.getvalue())  # Antigravity report still rendered!
+        self.assertIn("Antigravity · ", buf_mix.getvalue())  # Antigravity report still rendered!
         self.assertIn("Pi", buf_mix.getvalue())
 
         buf_pi_only = io.StringIO()

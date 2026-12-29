@@ -916,7 +916,7 @@ class TestSchedule(AutoCleanCase):
                     mod.run_schedule_command("status", t, mod.Style(False), self.tr)
                     job = mod.read_auto_job()
                 self.assertEqual(vars(mod.load_auto_settings(job.config_dir)), vars(settings))
-                for text in ("every 1h", "Unlinked", "Cooldown ignored", "Last run: 1"):
+                for text in ("every 1h", "Unlinked", "Cooldown Ignored", "Last run: 1"):
                     self.assertIn(text, out.getvalue())
                 self.assertNotIn("none yet", out.getvalue())
 

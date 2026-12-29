@@ -7564,7 +7564,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(r_dry.returncode, 0, r_dry.stdout + r_dry.stderr)
         self.assertIn("Index read failed", r_dry.stdout)
-        p0_section = r_dry.stdout.split("Profile cccc3333")[0]
+        p0_section = r_dry.stdout.split("Antigravity · cccc3333")[0]
         self.assertNotIn("Stale index: clean", p0_section)
 
         _, reps_bad = mod.build_plan(t, include_superseded=False, include_unknown=True, min_age_hours=24, skip_lsof=True)

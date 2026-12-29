@@ -264,6 +264,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_bad": "设置有误",
         "auto_daily": "每天 {t}",
         "auto_every": "每 {h} 小时",
+        "auto_scopes_hdr": "清理范围",
         "auto_mode": "运行方式",
         "auto_mode_daily": "每天固定时间",
         "auto_mode_interval": "每隔几小时",
@@ -344,6 +345,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_toggle": "勾选",
         "k_apply": "应用",
         "k_discard": "放弃",
+        "k_discard_changes": "放弃修改",
         "k_all_del": "全选已删",
         "k_none": "清空",
         "k_show_act": "显示活跃",
@@ -421,7 +423,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "b_super": "旧版",
         "b_unknown": "未关联",
         "b_locked": "占用",
-        "b_trash": "移废纸篓",
         "b_skip": "已跳过",
         "note_active": "活跃对话",
         "note_archived": "已归档",
@@ -457,10 +458,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "cli_space": "空间变化",
         "cli_free_est": "预计释放 {sz}",
         "cli_no_free": "当前无待释放项",
-        "cli_idx_left": "失效索引：{n} 条记录（每条 <1 KB，无活跃 Antigravity 会话时可用 --prune-summaries 清理）",
+        "cli_idx_left": "失效索引：{n} 条（agy 空闲时加 --prune-summaries 清理）",
         "cli_idx_clean": "失效索引：已干净（0 条记录）",
         "cli_idx_read_err": "索引读取失败：{err}（已暂禁该 Profile 的未关联会话清理）",
-        "cli_claude_hint": "发现 Claude 残留 {n} 项（{sz}）；清理请加 {flags}",
+        "cli_claude_hint": "发现 {n} 项可清理 Claude 会话（{sz}）；如需清理请加 {flags}",
+        "cli_total_clean": "合计可清理 {n} 项 · {sz}",
         "claude_scan_warn": "Claude 扫描失败：{err}",
         "claude_probe_warn": "Claude 存活探测异常（{err}），24 小时内动过的已删会话暂不清理",
         "claude_multi_home_warn": "检测到多个 Claude 数据目录，当前仅扫描 {path}",
@@ -580,7 +582,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_pi_closure": "被其他保留会话的 parentSession 或 spillPath 引用",
         "rev_pi_purity": "未通过 Pi 纯 T3 轮次对账或末条对齐校验",
         "rev_pi_parent": "分叉父会话文件在磁盘缺失",
-        "cli_pi_hint": "（检测到 {n} 个可清理 Pi 会话，共 {sz}；如需清理请附加 {flags}）",
+        "cli_pi_hint": "发现 {n} 项可清理 Pi 会话（{sz}）；如需清理请加 {flags}",
         "confirm_pi_del": "Pi 已删会话移入废纸篓后将无法在 Pi 中直接恢复，直到运行包内 restore.sh。",
         "cli_meta_parallel": "冷静期 {h}h · 已启用：{enabled}",
         "cli_enabled_none": "无",
@@ -673,9 +675,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_bad": "Invalid settings",
         "auto_daily": "daily {t}",
         "auto_every": "every {h}h",
+        "auto_scopes_hdr": "Scopes",
         "auto_mode": "Run",
-        "auto_mode_daily": "daily",
-        "auto_mode_interval": "interval",
+        "auto_mode_daily": "Daily",
+        "auto_mode_interval": "Interval",
         "auto_mode_interval_desc": "On the hour, counted from 00:00",
         "auto_time": "Time",
         "auto_time_desc": "←→ moves by 30 minutes",
@@ -683,7 +686,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_cooldown": "Cooldown",
         "auto_cooldown_24": "24 hours",
         "auto_cooldown_24_desc": "Deleted threads wait 24 hours",
-        "auto_cooldown_0": "ignored",
+        "auto_cooldown_0": "Ignored",
         "auto_cooldown_0_desc": "Deleted threads go next run",
         "auto_super_desc": "Left by undo, /clear, etc.",
         "auto_unknown_desc": "No T3 record; enable with care",
@@ -753,6 +756,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_toggle": "Toggle",
         "k_apply": "Apply",
         "k_discard": "Discard",
+        "k_discard_changes": "Discard changes",
         "k_all_del": "All deleted",
         "k_none": "Clear",
         "k_show_act": "Show active",
@@ -830,7 +834,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "b_super": "Superseded",
         "b_unknown": "Unlinked",
         "b_locked": "Locked",
-        "b_trash": "Trash",
         "b_skip": "Skip",
         "note_active": "Active thread",
         "note_archived": "Archived",
@@ -866,10 +869,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "cli_space": "Storage",
         "cli_free_est": "freeing {sz}",
         "cli_no_free": "nothing to free",
-        "cli_idx_left": "Stale index: {n} entry(ies) (<1 KB each; run --prune-summaries when Antigravity is idle)",
+        "cli_idx_left": "Stale index: {n} entry(ies) (pass --prune-summaries when agy is idle)",
         "cli_idx_clean": "Stale index: clean (0 entries)",
         "cli_idx_read_err": "Index read failed: {err} (unlinked session cleanup blocked for this profile)",
-        "cli_claude_hint": "Found {n} Claude leftover(s) ({sz}); pass {flags} to clean",
+        "cli_claude_hint": "Found {n} cleanable Claude session(s) ({sz}); pass {flags} to clean",
+        "cli_total_clean": "Total to clean: {n} item(s) · {sz}",
         "claude_scan_warn": "Claude scan failed: {err}",
         "claude_probe_warn": "Claude live-session probe failed ({err}); deleted sessions touched within 24h kept",
         "claude_multi_home_warn": "Multiple Claude data dirs detected; scanning only {path}",
@@ -989,7 +993,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_pi_closure": "referenced by retained session parentSession or spillPath",
         "rev_pi_purity": "failed Pi T3 turn reconciliation or head alignment",
         "rev_pi_parent": "parentSession file is missing on disk",
-        "cli_pi_hint": "({n} cleanable Pi session(s), {sz}; pass {flags} to include)",
+        "cli_pi_hint": "Found {n} cleanable Pi session(s) ({sz}); pass {flags} to clean",
         "confirm_pi_del": "Deleted Pi sessions cannot be resumed in Pi until restored via restore.sh.",
         "cli_meta_parallel": "Cooldown {h}h · Enabled: {enabled}",
         "cli_enabled_none": "none",
@@ -9334,15 +9338,16 @@ def print_report(
             u=tr("on") if args.include_unknown else tr("off"),
         ))
     print()
-    print(box_top(st, inner_w))
     title_left = st.accent("◆ ") + st.hi("t3-session-cleaner") + "  " + mode_label
-    if display_width(title_left) + 2 + display_width(meta) <= inner_w - 4:
-        print(box_split_row(st, title_left, meta, inner_w))
-    else:
-        print(box_row(st, title_left, inner_w))
-        print(box_row(st, truncate_width(meta, inner_w - 4), inner_w))
     ssh_badge = _format_ssh_header_badge()
-    if ssh_badge:
+    ssh_in_top = False
+    if ssh_badge and display_width(title_left) + display_width(ssh_badge) + 7 <= inner_w:
+        print(box_top(st, inner_w, title_left, st.bold_cyan(ssh_badge)))
+        ssh_in_top = True
+    else:
+        print(box_top(st, inner_w, title_left))
+    print(box_row(st, truncate_width(meta, inner_w - 4), inner_w))
+    if ssh_badge and not ssh_in_top:
         print(box_row(st, st.bold_cyan(truncate_width(ssh_badge, inner_w - 4)), inner_w))
     print(box_bottom(st, inner_w))
 
@@ -9353,6 +9358,17 @@ def print_report(
         profiles_path = escape_display_path(str(t3_home / "userdata" / "providers" / "antigravity"))
         print(f"\n  {st.subtle(tr('no_profiles', path=profiles_path))}")
         return
+
+    # Compute uniform table column widths once across all sections & providers in this report.
+    all_report_tuples: List[Tuple[str, str, str, str, str, str]] = []
+    for rep in reports:
+        for s in rep.sessions:
+            ov_b = tr("b_skip") if s.skip_reason is not None else None
+            all_report_tuples.extend(make_session_tuples([s], now, tr, ov_b))
+    shared_widths = compute_table_widths(all_report_tuples, width - 2, 4, tr)
+
+    grand_clean_cnt = 0
+    grand_clean_bytes = 0
 
     for rep in reports:
         all_s = rep.sessions
@@ -9366,6 +9382,8 @@ def print_report(
         ]
         active = [s for s in all_s if s.is_protected]
         sel_bytes = sum(s.size_bytes for s in to_clean)
+        grand_clean_cnt += len(to_clean)
+        grand_clean_bytes += sel_bytes
 
         if rep.provider == "claude":
             c_acc = access_map.get("claude") if access_map is not None else None
@@ -9378,7 +9396,7 @@ def print_report(
             p_scope_lbl = tr(PI_SCOPE_KEYS[p_scope_val])
             hdr = f"{st.hi(PI_PROFILE_LABEL)} {st.accent('· ' + p_scope_lbl)}"
         else:
-            hdr = f"{st.hi('Profile')} {st.accent(sanitize_display_text(rep.profile_name)[:12])}"
+            hdr = f"{st.hi(get_provider_spec(rep.provider).display_name)} {st.accent('· ' + sanitize_display_text(rep.profile_name)[:12])}"
         print(f"\n  {hdr}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
         if rep.scan_error:
             warn_key = "pi_scan_warn" if rep.provider == "pi" else "claude_scan_warn"
@@ -9402,12 +9420,11 @@ def print_report(
                 return
             print(f"\n  {colorize(st, color, '● ' + title)} " + st.subtle(f"({len(items)} · {format_bytes(sum(s.size_bytes for s in items))})"))
             tuples = make_session_tuples(items, now, tr, badge)
-            widths = compute_table_widths(tuples, width - 2, 4, tr)
             ov = (badge, color) if badge else None
             for s, t in zip(items, tuples):
-                print(format_plain_session_row(st, s, t, widths, tr, ov))
+                print(format_plain_session_row(st, s, t, shared_widths, tr, ov))
 
-        render_section(tr("sec_clean"), to_clean, "yellow", tr("b_trash"))
+        render_section(tr("sec_clean"), to_clean, "yellow")
         render_section(tr("sec_skip"), skipped, "yellow", tr("b_skip"))
         render_section(tr("sec_report"), report_only, "lavender")
 
@@ -9417,9 +9434,9 @@ def print_report(
             render_section(tr("sec_active"), active, "green")
         else:
             buf_sfx = f"  {tr('cli_buf_cnt', n=buf_cnt)}" if buf_cnt > 0 else ""
+            expand_sfx = f"  {st.dim('[' + tr('cli_expand_hint') + ']')}" if active else ""
             print(
-                f"\n  {st.green('✓')} {tr('sec_active')}{tr('colon')}{st.hi(str(len(active)))} ({format_bytes(act_bytes)}){st.subtle(buf_sfx)}  "
-                + st.dim(f"[{tr('cli_expand_hint')}]")
+                f"\n  {st.green('✓')} {tr('sec_active')}{tr('colon')}{st.hi(str(len(active)))} ({format_bytes(act_bytes)}){st.subtle(buf_sfx)}{expand_sfx}"
             )
 
         free_txt = st.green(f"({tr('cli_free_est', sz=format_bytes(sel_bytes))})") if sel_bytes > 0 else st.dim(f"({tr('cli_no_free')})")
@@ -9471,6 +9488,13 @@ def print_report(
             else:
                 n_idx = len(rep.index.orphan_summary_ids)
                 print(f"  {st.subtle(tr('cli_idx_left', n=n_idx) if n_idx > 0 else tr('cli_idx_clean'))}")
+
+    if len(reports) >= 2:
+        print(f"\n  {st.border('─' * min(72, inner_w))}")
+        if grand_clean_cnt > 0:
+            print(f"  {st.hi(tr('cli_total_clean', n=grand_clean_cnt, sz=format_bytes(grand_clean_bytes)))}")
+        else:
+            print(f"  {st.subtle(tr('cli_no_free'))}")
 
 
 # ------------------------- Modern Arrow-Key TUI -------------------------
@@ -11857,15 +11881,22 @@ def confirm_execution(
         _print_remote_write_identity(st, tr, t3_home)
     if chosen:
         total_bytes = sum(s.size_bytes for s in chosen)
-        print("  " + tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))))
+        print("  " + tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.hi(format_bytes(total_bytes))))
         if any(s.provider == "claude" and s.category == "DELETED" for s in chosen):
             print(f"  {st.yellow('⚠ ' + tr('confirm_claude_del'))}")
         if any(s.provider == "claude" and s.category == "SUPERSEDED" for s in chosen):
             print(f"  {st.yellow('⚠ ' + tr('confirm_claude_super'))}")
         if any(s.provider == "pi" and s.category == "DELETED" for s in chosen):
             print(f"  {st.yellow('⚠ ' + tr('confirm_pi_del'))}")
+        uniform_bw = min(10, max(6, *(display_width(session_badge(s, tr)[0]) for s in chosen)))
         for s in chosen:
-            print(f"    • {st.dim(s.uuid[:8])}  {pad_left(format_bytes(s.size_bytes), 9)}  {truncate_width(session_title(s, tr), 42)}  {st.dim('[' + s.category + ']')}")
+            b_txt, b_col = session_badge(s, tr)
+            print(
+                f"    {colorize(st, b_col, '•')} {st.dim(s.uuid[:8])}  "
+                f"{st.hi(pad_left(format_bytes(s.size_bytes), 9))}  "
+                f"{colorize(st, b_col, pad_right(b_txt, uniform_bw))}  "
+                f"{truncate_width(session_title(s, tr), 42)}"
+            )
     if prune_summaries and orphan_summary_count > 0:
         print("  " + tr("v_confirm_idx", n=orphan_summary_count))
     if prune_summaries:
@@ -13289,12 +13320,12 @@ def tui_auto_clean(
             left = f" {(st.accent_bold if cur else st.soft)(('❯ ' if cur else '  ') + pad_right(name, name_w))}   {(st.hi if cur else st.soft)(pad_right(shown, val_w))}"
             line = left + "  " + st.subtle(truncate_width(desc, max(8, width - 12 - display_width(left))))
             tail.append("    " + (row_bar(st, line, width - 8) if cur else line.rstrip()))
-        tail.append("    " + st.border("─" * (inner_w - 2)))
+        tail.append(format_section_rule(st, st.subtle(tr("auto_scopes_hdr")), width - 5, margin="     "))
         for pidx, sp in enumerate(PROVIDER_SPECS):
             slot = len(global_rows) + pidx
             cur = slot == cursor
             row_txt = _format_provider_row_content(
-                sp, draft_prefs[sp.key], body_w - 2, st, tr, focused=cur, auto_mode=True,
+                sp, draft_prefs[sp.key], inner_w - 6, st, tr, focused=cur, auto_mode=True,
             )
             line = f" {st.accent_bold('❯ ') if cur else '  '}{row_txt}"
             tail.append("    " + (row_bar(st, line, width - 8) if cur else line.rstrip()))
@@ -13303,10 +13334,13 @@ def tui_auto_clean(
         for i, (_key, label) in enumerate(buttons, btn_base):
             tail.append("    " + row_bar(st, st.accent_bold(f" ❯ {label}"), width - 8) if i == cursor else f"       {st.subtle(label)}")
         tail.append("")
+        esc_lbl = tr("k_discard_changes" if is_dirty else "k_back")
         if on_provider:
-            fp = [("↑↓", tr("k_move")), ("Space", tr("k_prov_toggle")), ("Enter", tr("k_prov_scope")), ("l", tr("k_lang")), ("Esc", tr("k_back"))]
+            fp = [("↑↓", tr("k_move")), ("Space", tr("k_prov_toggle")), ("Enter", tr("k_prov_scope")), ("l", tr("k_lang")), ("Esc", esc_lbl)]
+        elif cur_key in ("save", "stop"):
+            fp = [("↑↓", tr("k_move")), ("Enter", tr("k_confirm")), ("l", tr("k_lang")), ("Esc", esc_lbl)]
         else:
-            fp = [("↑↓", tr("k_move")), ("←→", tr("k_change")), ("Enter", tr("k_confirm")), ("l", tr("k_lang")), ("Esc", tr("k_back"))]
+            fp = [("↑↓", tr("k_move")), ("←→", tr("k_change")), ("l", tr("k_lang")), ("Esc", esc_lbl)]
         tail += format_footer_lines(st, fp, width, margin="     ")
         rows_left = _term_size()[1] - len(drop_blanks(head + tail, len(head + tail)))
         if warn_lines and rows_left < 1:
