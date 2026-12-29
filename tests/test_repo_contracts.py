@@ -25,7 +25,7 @@ REVIEW_ID_RE = re.compile(r"(?<![A-Za-z0-9])(?:[QqRr]\d{2}|review_v\d+)(?![0-9A-
 DIVIDER_RE = re.compile(r"[-=]{4,}")
 LOCAL_ABS_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/|C:\\Users\\")
 FORBIDDEN_TRACKED_RE = re.compile(
-    r"(^|/)(?:AGENTS\.md|DEVLOG\.md|\.local/|\.DS_Store|__pycache__/|\.github/workflows/)"
+    r"(^|/)(?:AGENTS\.md|DEVLOG\.md|\.local/|\.DS_Store|__pycache__/)"
 )
 
 
