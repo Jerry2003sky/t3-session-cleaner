@@ -13,7 +13,7 @@ jobs:
     name: Verify tag matches __version__
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check script __version__ matches Git tag
         env:
@@ -54,7 +54,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Compute SHA256SUMS.txt
         run: |

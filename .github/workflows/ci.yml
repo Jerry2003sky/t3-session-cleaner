@@ -27,8 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Ubuntu / Python 3.8
-            os: ubuntu-latest
+          - label: Ubuntu 24.04 / Python 3.8
+            os: ubuntu-24.04
             python-version: "3.8"
             python-bin: python3
           - label: Ubuntu / Python 3.12
@@ -44,11 +44,11 @@ jobs:
             python-version: "3.12"
             python-bin: python3
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
         if: matrix.python-version != ''
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
