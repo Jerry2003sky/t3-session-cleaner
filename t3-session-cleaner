@@ -67,7 +67,7 @@ import urllib.parse
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 from xml.parsers.expat import ExpatError
 
 __version__ = "0.8.1"
@@ -1101,6 +1101,79 @@ class SummaryRow:
         return self.has_title_col and self.has_step_col and self.step_count == 0 and self.title.strip() == ""
 
 
+@dataclass(frozen=True)
+class ScopeDef:
+    key: str
+    label_key: str
+    desc_key: str
+    default_on: bool = False
+
+
+@dataclass(frozen=True)
+class ProviderAccess:
+    """Entry-point resolved permissions for one provider, separating scan/display from write authority."""
+    scan: bool
+    apply: bool
+    explicit_disable: bool
+    scopes: FrozenSet[str]
+    home_override: Optional[Path] = None
+
+
+@dataclass(frozen=True)
+class StorageLayout:
+    """Per-provider filesystem layout and rollback/restore safety capabilities."""
+    root: Path
+    staging_parent: Path
+    managed_dirs: Tuple[str, ...]
+    same_device: bool
+    atomic_no_overwrite_rollback: bool = False
+    reverse_restore_in_group: bool = False
+    cross_device_safe_restore: bool = False
+
+
+@dataclass(frozen=True)
+class ReverifyResult:
+    approved: List["SessionRecord"]
+    blocked: List[Tuple["SessionRecord", str]]
+    expected_stats: Dict[Path, Tuple[int, int, int, int]] = field(default_factory=dict)
+    move_plans: Dict[Tuple[str, Path, str], List[Path]] = field(default_factory=dict)
+    blob_file_fingerprints: Dict[Path, Dict[str, Tuple[int, int, int, int]]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SubagentRef:
+    """Structured subagent reference captured from T3 state (protection-only in Step 3a)."""
+    raw_provider: str
+    provider_instance_id: Optional[str]
+    canonical_provider: Optional[str]
+    parent_thread_id: str
+    origin: str
+    run_id: Optional[str]
+    child_thread_id: Optional[str]
+    provider_thread_id: Optional[str]
+    native_id: Optional[str]
+    status: Optional[str]
+
+
+INDEX_PRUNE_MODES: Tuple[str, ...] = ("none", "only_cleaned", "include_orphans", "auto_min_rows")
+
+
+@dataclass
+class AntigravityIndexState:
+    orphan_summary_ids: List[str] = field(default_factory=list)
+    summary_ids: Set[str] = field(default_factory=set)
+    summaries_db_exists: bool = False
+    summaries_open: bool = False
+    index_visibility_error: Optional[str] = None
+    active_ids: Set[str] = field(default_factory=set)
+    disk_ids: Set[str] = field(default_factory=set)
+    summaries_read_error: Optional[str] = None
+    summaries_read_diag: Optional[str] = None
+    proc_checked: bool = False
+    proc_in_use: bool = False
+    proc_error: Optional[str] = None
+
+
 @dataclass
 class T3State:
     active_uuids: Dict[str, Tuple[str, str]]
@@ -1109,6 +1182,7 @@ class T3State:
     superseded_uuids: Dict[str, Tuple[str, str]]
     has_live_antigravity_threads: bool
     antigravity_breaker_uuids: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    subagent_refs: List[SubagentRef] = field(default_factory=list)
     claude_active_heads: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
     claude_active_subagents: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     claude_pending_uuids: Dict[str, Tuple[str, str]] = field(default_factory=dict)
@@ -1120,8 +1194,10 @@ class T3State:
 
 @dataclass
 class SessionRecord:
+    provider: str
     profile_name: str
-    acp_dir: Path
+    root: Path
+    native_id: str
     uuid: str
     category: str  # ACTIVE | DELETED | SUPERSEDED | UNKNOWN
     detail: str
@@ -1133,58 +1209,70 @@ class SessionRecord:
     too_recent: bool = False
     selected: bool = False
     skip_reason: Optional[str] = None
-    unknown_blocked: bool = False
-    agy_blocked: bool = False
-    kind: str = "antigravity"
+    hard_block_reason: Optional[str] = None
+    reason: str = ""
     rollback_buffer: bool = False
-    claude_cooldown_blocked: bool = False
     preview_jsonl_stat: Optional[Tuple[int, int, int, int]] = None
 
     @property
+    def composite_key(self) -> Tuple[str, Path, str]:
+        return (self.provider, self.root, self.native_id)
+
+    @property
     def is_protected(self) -> bool:
-        return self.category == "ACTIVE" or self.rollback_buffer
+        return self.category == "ACTIVE" or self.rollback_buffer or self.hard_block_reason == "pi_rollback_target"
 
     @property
     def selectable_in_tui(self) -> bool:
         return (
             self.category != "ACTIVE"
             and not self.locked
-            and not self.unknown_blocked
-            and not self.agy_blocked
-            and not self.claude_cooldown_blocked
+            and self.hard_block_reason is None
         )
 
 
 @dataclass
 class ProfileReport:
+    provider: str
     profile_name: str
-    acp_dir: Path
+    root: Path
     sessions: List[SessionRecord] = field(default_factory=list)
-    orphan_summary_ids: List[str] = field(default_factory=list)
-    summary_ids: Set[str] = field(default_factory=set)
-    summaries_db_exists: bool = False
-    summaries_open: bool = False
     staging_leftovers: List[Path] = field(default_factory=list)
     lsof_error: Optional[str] = None
-    index_visibility_error: Optional[str] = None
     owner_mismatch_error: Optional[str] = None
-    active_ids: Set[str] = field(default_factory=set)
-    disk_ids: Set[str] = field(default_factory=set)
     staging_error: Optional[str] = None
-    summaries_read_error: Optional[str] = None
-    summaries_read_diag: Optional[str] = None
-    proc_checked: bool = False
-    proc_in_use: bool = False
-    proc_error: Optional[str] = None
-    kind: str = "antigravity"
-    claude_scan_error: Optional[str] = None
-    claude_scan_diag: Optional[str] = None
-    claude_probe_failed: bool = False
-    claude_info_warnings: List[str] = field(default_factory=list)
+    scan_error: Optional[str] = None
+    scan_diag: Optional[str] = None
+    probe_failed: bool = False
+    info_warnings: List[str] = field(default_factory=list)
+    index: Optional[AntigravityIndexState] = None
 
     @property
     def staging_blocked(self) -> bool:
         return bool(self.staging_leftovers or self.staging_error)
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    """Static registry entry describing one parallel session provider."""
+    key: str
+    display_name: str
+    drivers: Tuple[str, ...]
+    scope_defs: Tuple[ScopeDef, ...]
+    default_cli_enabled: bool
+    default_enable_scopes: FrozenSet[str]
+    scan: Callable[..., List[ProfileReport]]
+    reverify: Callable[..., ReverifyResult]
+    layout: Callable[[Path], StorageLayout]
+    validate_managed_path: Callable[[Path, Path], Optional[str]]
+    extra_conflict_paths: Callable[[Path, str, Set[Path]], List[Path]]
+    owner_extra_paths: Callable[[Path], Tuple[Tuple[Path, ...], Tuple[Path, ...]]]
+    bundle_suffix: Callable[[Path, bool], str]
+    restore_header: str
+    restore_notes: Tuple[str, ...] = ()
+    post_move_verify: Optional[Callable[..., Optional[str]]] = None
+    post_trash_verify: Optional[Callable[..., Optional[str]]] = None
+    prune_index: Optional[Callable[..., None]] = None
 
 
 @dataclass
@@ -1960,6 +2048,7 @@ def _load_t3_state_conn(
             deleted_threads[tid] = (recovered_title, deleted_at)
 
     active_native_subagent_runs: Set[Tuple[str, str]] = set()
+    subagent_refs: List[SubagentRef] = []
     for tid, provider, pjson in cur.execute(
         "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
     ):
@@ -1969,6 +2058,22 @@ def _load_t3_state_conn(
             tid, provider, payload, None, settings_drivers=s_drivers,
         )
         record_thread_inst(tid, provider, payload, drv, conflict, has_explicit)
+        subagent_refs.append(SubagentRef(
+            raw_provider=str(provider or ""),
+            provider_instance_id=_clean_instance_id(payload.get("providerInstanceId")),
+            canonical_provider=None if conflict else drv,
+            parent_thread_id=tid,
+            origin=str(payload.get("origin") or ""),
+            run_id=payload.get("runId") if isinstance(payload.get("runId"), str) else None,
+            child_thread_id=payload.get("childThreadId") if isinstance(payload.get("childThreadId"), str) else None,
+            provider_thread_id=payload.get("providerThreadId") if isinstance(payload.get("providerThreadId"), str) else None,
+            native_id=(
+                payload.get("nativeThreadId")
+                if isinstance(payload.get("nativeThreadId"), str)
+                else (payload.get("childSessionId") if isinstance(payload.get("childSessionId"), str) else None)
+            ),
+            status=payload.get("status") if isinstance(payload.get("status"), str) else None,
+        ))
         is_agy = (not conflict) and (drv == "antigravity")
         is_claude = (not conflict) and (drv == "claude")
         if tid in live_threads:
@@ -2112,6 +2217,7 @@ def _load_t3_state_conn(
     return T3State(
         active_uuids, deleted_uuids, deleted_timestamps, superseded_uuids, has_live_agy,
         antigravity_breaker_uuids=antigravity_breaker_uuids,
+        subagent_refs=subagent_refs,
         claude_active_heads=claude_active_heads,
         claude_active_subagents=claude_active_subagents,
         claude_pending_uuids=claude_pending_uuids,
@@ -2422,24 +2528,23 @@ def _strip_proc_deleted(target: str) -> str:
     return target[:-10] if target.endswith(" (deleted)") else target
 
 
-def inspect_owner_mismatch(state_db: Path, acp_dir: Path, *, kind: str = "antigravity") -> Optional[str]:
+def inspect_owner_mismatch(state_db: Path, root_dir: Path, *, provider: str = "antigravity") -> Optional[str]:
     """Fail-closed UID ownership check across T3 state, storage staging parent, and managed dirs."""
     euid = os.geteuid()
-    if kind == "claude":
-        required: Tuple[Path, ...] = (state_db, acp_dir)
-        optional: Tuple[Path, ...] = (
-            acp_dir / ".t3-clean-staging",
-            *(acp_dir / d for d in CLAUDE_MANAGED_DIRS),
-        )
-    else:
-        profile_dir = acp_dir.parent
-        required = (state_db, profile_dir, acp_dir)
-        optional = (
-            profile_dir / ".t3-clean-staging",
-            *(acp_dir / d for d in MANAGED_SESSION_DIRS),
-            *(acp_dir / f"conversation_summaries{suf}" for suf in SQLITE_SIDECAR_SUFFIXES),
-            acp_dir / JETBOX_SUMMARIES_FILENAME,
-        )
+    spec = get_provider_spec(provider)
+    layout = spec.layout(root_dir)
+    extra_req, extra_opt = spec.owner_extra_paths(root_dir)
+    required_list: List[Path] = [state_db]
+    for p in (layout.staging_parent, layout.root, *extra_req):
+        if p not in required_list:
+            required_list.append(p)
+    optional_list: List[Path] = [
+        layout.staging_parent / ".t3-clean-staging",
+        *(layout.root / d for d in layout.managed_dirs),
+        *extra_opt,
+    ]
+    required: Tuple[Path, ...] = tuple(required_list)
+    optional: Tuple[Path, ...] = tuple(optional_list)
 
     def check_path(p: Path, *, allow_missing: bool) -> Optional[str]:
         try:
@@ -3367,7 +3472,7 @@ def _linux_send_to_trash(
 
 
 def ensure_trash_available(
-    acp_dir: Path, *, for_backup: bool = False, tr: Optional[Translator] = None, kind: str = "antigravity"
+    root_dir: Path, *, for_backup: bool = False, tr: Optional[Translator] = None, provider: str = "antigravity"
 ) -> None:
     """Verify Trash mechanism is ready before mutating any session or index files."""
     override = trash_bin_override()
@@ -3384,7 +3489,7 @@ def ensure_trash_available(
         return
     t = tr or Translator("en")
     suffix = t("backup_refuse_suffix") if for_backup else ""
-    route_base = acp_dir if kind == "claude" else acp_dir.parent
+    route_base = get_provider_spec(provider).layout(root_dir).staging_parent
     try:
         route, _ = _linux_trash_route(route_base, t)
     except RuntimeError as exc:
@@ -3433,12 +3538,12 @@ def curl_bin_path() -> Path:
 # ------------------------- Trash Bundles, Summaries Guard & Backup -------------------------
 
 
-def _staging_parent_for(root_dir: Path, kind: str = "antigravity") -> Path:
-    return (root_dir if kind == "claude" else root_dir.parent) / ".t3-clean-staging"
+def _staging_parent_for(root_dir: Path, provider: str = "antigravity") -> Path:
+    return get_provider_spec(provider).layout(root_dir).staging_parent / ".t3-clean-staging"
 
 
-def create_staging_bundle(acp_dir: Path, bundle_name: str, *, kind: str = "antigravity") -> Tuple[Path, Path]:
-    staging_parent = _staging_parent_for(acp_dir, kind)
+def create_staging_bundle(root_dir: Path, bundle_name: str, *, provider: str = "antigravity") -> Tuple[Path, Path]:
+    staging_parent = _staging_parent_for(root_dir, provider)
     try:
         st = staging_parent.lstat()
     except FileNotFoundError:
@@ -3478,8 +3583,8 @@ def cleanup_empty_staging(staging_parent: Path) -> None:
         pass
 
 
-def scan_staging_leftovers(acp_dir: Path, *, kind: str = "antigravity") -> Tuple[List[Path], Optional[str]]:
-    staging_dir = _staging_parent_for(acp_dir, kind)
+def scan_staging_leftovers(root_dir: Path, *, provider: str = "antigravity") -> Tuple[List[Path], Optional[str]]:
+    staging_dir = _staging_parent_for(root_dir, provider)
     try:
         st = staging_dir.lstat()
     except FileNotFoundError:
@@ -3511,22 +3616,19 @@ def format_staging_warnings(leftovers: Sequence[Path], tr: Translator) -> List[s
     return warnings
 
 
-def build_restore_script(entries: List[dict], acp_resolved: Path, *, kind: str = "antigravity") -> str:
+def build_restore_script(entries: List[dict], root_resolved: Path, *, provider: str = "antigravity") -> str:
     """Generate a conflict-safe, UUID-grouped restore.sh with strict mkdir/mv checks."""
+    spec = get_provider_spec(provider)
+    layout = spec.layout(root_resolved)
     grouped: Dict[str, List[dict]] = {}
     for item in entries:
         grouped.setdefault(item["uuid"], []).append(item)
 
-    header_desc = (
-        "# Generated by t3-session-cleaner: restores bundled Claude Code session files."
-        if kind == "claude"
-        else "# Generated by t3-session-cleaner: restores bundled Antigravity session files."
-    )
     lines = [
         "#!/bin/sh",
-        header_desc,
+        spec.restore_header,
         "# Existing files at target paths are never overwritten; conflicts skip the whole UUID group.",
-        *(("# Note: Claude Code may expire old sessions after its cleanupPeriodDays (default 30d).",) if kind == "claude" else ()),
+        *spec.restore_notes,
         "set -eu",
         'BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"',
         "restored=0",
@@ -3537,13 +3639,41 @@ def build_restore_script(entries: List[dict], acp_resolved: Path, *, kind: str =
         "}",
         "",
     ]
+    if layout.cross_device_safe_restore:
+        lines.extend([
+            "restore_file_safe() {",
+            '  src="$1"; dst="$2"',
+            '  mkdir -p "$(dirname "$dst")"',
+            '  if [ -d "$src" ] && [ ! -L "$src" ]; then',
+            '    mv "$src" "$dst"',
+            "    return 0",
+            "  fi",
+            '  if ln "$src" "$dst" 2>/dev/null; then',
+            '    rm -f "$src"',
+            "    return 0",
+            "  fi",
+            '  tmp_dst="$(dirname "$dst")/.t3-restore-tmp.$$.part"',
+            '  rm -f "$tmp_dst"',
+            '  cp -p "$src" "$tmp_dst"',
+            '  if path_exists "$dst"; then',
+            '    rm -f "$tmp_dst"',
+            '    echo "[skip] target appeared concurrently ($dst)"',
+            "    return 1",
+            "  fi",
+            '  if ln "$tmp_dst" "$dst" 2>/dev/null; then',
+            '    rm -f "$tmp_dst"',
+            "  else",
+            '    mv "$tmp_dst" "$dst"',
+            "  fi",
+            '  rm -f "$src"',
+            "}",
+            "",
+        ])
 
     for uid, group in grouped.items():
-        manifest_dsts = {item["original_path"] for item in group}
-        extra_sidecars: List[str] = []
-        if kind != "claude":
-            candidates = (str(acp_resolved / "conversations" / f"{uid}{suf}") for suf in SQLITE_SIDECAR_SUFFIXES)
-            extra_sidecars = [c for c in candidates if c not in manifest_dsts]
+        manifest_dsts = {Path(item["original_path"]) for item in group}
+        extra_paths = spec.extra_conflict_paths(root_resolved, uid, manifest_dsts)
+        restore_order = list(reversed(group)) if layout.reverse_restore_in_group else group
 
         lines.append(f"# Session {uid}")
         lines.append("conflict_reason=''")
@@ -3554,8 +3684,8 @@ def build_restore_script(entries: List[dict], acp_resolved: Path, *, kind: str =
                 f'if [ -z "$conflict_reason" ] && path_exists "$BUNDLE_DIR/"{src_q} && path_exists {dst_q}; then '
                 f'conflict_reason={dst_q}; fi'
             )
-        for extra in extra_sidecars:
-            ex_q = shlex.quote(extra)
+        for extra in extra_paths:
+            ex_q = shlex.quote(str(extra))
             lines.append(
                 f'if [ -z "$conflict_reason" ] && path_exists {ex_q}; then '
                 f'conflict_reason={ex_q}; fi'
@@ -3566,12 +3696,15 @@ def build_restore_script(entries: List[dict], acp_resolved: Path, *, kind: str =
         )
         lines.append("  skipped_groups=$((skipped_groups + 1))")
         lines.append("else")
-        for item in group:
+        for item in restore_order:
             src_q = shlex.quote(item["bundle_relpath"])
             dst_q = shlex.quote(item["original_path"])
             lines.append(f'  if path_exists "$BUNDLE_DIR/"{src_q}; then')
-            lines.append(f'    mkdir -p "$(dirname {dst_q})"')
-            lines.append(f'    mv "$BUNDLE_DIR/"{src_q} {dst_q}')
+            if layout.cross_device_safe_restore:
+                lines.append(f'    restore_file_safe "$BUNDLE_DIR/"{src_q} {dst_q}')
+            else:
+                lines.append(f'    mkdir -p "$(dirname {dst_q})"')
+                lines.append(f'    mv "$BUNDLE_DIR/"{src_q} {dst_q}')
             lines.append("    restored=$((restored + 1))")
             lines.append("  fi")
         lines.append("fi")
@@ -3621,34 +3754,64 @@ def _check_managed_session_path(
     return None
 
 
+def _verify_blob_dir_fingerprints(
+    dir_path: Path, expected: Dict[str, Tuple[int, int, int, int]]
+) -> Optional[str]:
+    """Verify every regular file in a sidecar directory matches its reverified (dev, ino, size, mtime_ns) map."""
+    try:
+        entries = list(dir_path.iterdir())
+    except OSError as exc:
+        return f"cannot inspect {escape_display_path(dir_path.name)}: {sanitize_display_text(str(exc))}"
+    actual: Dict[str, Tuple[int, int, int, int]] = {}
+    for entry in entries:
+        try:
+            est = entry.lstat()
+        except OSError as exc:
+            return f"cannot stat {escape_display_path(entry.name)}: {sanitize_display_text(str(exc))}"
+        if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+            return f"unexpected entry {escape_display_path(entry.name)} in {escape_display_path(dir_path.name)}"
+        actual[entry.name] = (est.st_dev, est.st_ino, est.st_size, est.st_mtime_ns)
+    if actual != expected:
+        return f"sidecar directory {escape_display_path(dir_path.name)} changed right before move"
+    return None
+
+
 def trash_profile_bundle(
-    acp_dir: Path,
+    root_dir: Path,
     sessions: List[SessionRecord],
     tr: Translator,
     *,
     ts: str,
     multi_profile: bool,
-    kind: str = "antigravity",
+    provider: str = "antigravity",
     state_db: Optional[Path] = None,
     expected_stats: Optional[Dict[Path, Tuple[int, int, int, int]]] = None,
+    move_plans: Optional[Dict[Tuple[str, Path, str], List[Path]]] = None,
+    blob_file_fingerprints: Optional[Dict[Path, Dict[str, Tuple[int, int, int, int]]]] = None,
+    post_trash_warnings: Optional[List[str]] = None,
 ) -> str:
-    db_path = state_db if state_db is not None else (acp_dir.parents[3] / "statev2.sqlite")
-    owner_err = inspect_owner_mismatch(db_path, acp_dir, kind=kind)
+    spec = get_provider_spec(provider)
+    layout = spec.layout(root_dir)
+    db_path = state_db if state_db is not None else (root_dir.parents[3] / "statev2.sqlite")
+    owner_err = inspect_owner_mismatch(db_path, root_dir, provider=provider)
     if owner_err:
         raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err)))
-    ensure_trash_available(acp_dir, for_backup=False, tr=tr, kind=kind)
+    ensure_trash_available(root_dir, for_backup=False, tr=tr, provider=provider)
 
-    if kind == "claude":
-        suffix = "-claude"
-    else:
-        suffix = f"-{acp_dir.parent.name[:8]}" if multi_profile else ""
-    staging_parent, bundle_dir = create_staging_bundle(acp_dir, f"t3-session-cleaner-{ts}{suffix}", kind=kind)
-    acp_resolved = acp_dir.resolve()
-    allowed_dirs = CLAUDE_MANAGED_DIRS if kind == "claude" else MANAGED_SESSION_DIRS
-    expected_dev: Optional[int] = acp_resolved.lstat().st_dev if kind == "claude" else None
+    suffix = spec.bundle_suffix(root_dir, multi_profile)
+    staging_parent, bundle_dir = create_staging_bundle(root_dir, f"t3-session-cleaner-{ts}{suffix}", provider=provider)
+    root_resolved = root_dir.resolve()
+    allowed_dirs = layout.managed_dirs
+    expected_dev: Optional[int] = root_resolved.lstat().st_dev if layout.same_device else None
     moved_items: List[Tuple[str, Path, Path, Path]] = []
     manifest_dsts_by_uid: Dict[str, Set[Path]] = {}
     trash_name_sink: List[str] = []
+
+    def _validate_path(rel: Path) -> Optional[str]:
+        err = _check_managed_session_path(root_resolved, rel, allowed_dirs=allowed_dirs, expected_dev=expected_dev)
+        if err is not None:
+            return err
+        return spec.validate_managed_path(root_resolved, rel)
 
     try:
         planned_moves: List[Tuple[str, Path, Path, Path]] = []
@@ -3659,19 +3822,22 @@ def trash_profile_bundle(
                 "uuid": s.uuid, "category": s.category, "title": session_title(s, tr),
                 "detail": resolve_note(s.detail, tr), "size_bytes": s.size_bytes,
             })
-            for src in s.paths:
+            src_paths = move_plans.get(s.composite_key, s.paths) if move_plans is not None else s.paths
+            for src in src_paths:
                 try:
-                    rel = src.relative_to(acp_dir)
+                    rel = src.relative_to(root_dir)
                 except ValueError:
-                    rel = src.relative_to(acp_resolved)
+                    rel = src.relative_to(root_resolved)
                 # Validate managed parent directories before checking file existence so empty-target symlink swaps fail closed.
-                path_err = _check_managed_session_path(acp_resolved, rel, allowed_dirs=allowed_dirs, expected_dev=expected_dev)
+                path_err = _validate_path(rel)
                 if path_err is not None:
                     raise RuntimeError(path_err)
-                orig_path = acp_resolved / rel
+                orig_path = root_resolved / rel
                 if not orig_path.exists():
                     if expected_stats and orig_path in expected_stats:
                         raise RuntimeError(f"session file {escape_display_path(orig_path.name)} vanished right before move")
+                    if blob_file_fingerprints and orig_path in blob_file_fingerprints:
+                        raise RuntimeError(f"sidecar directory {escape_display_path(orig_path.name)} vanished right before move")
                     continue
                 dst = bundle_dir / rel
                 planned_moves.append((s.uuid, rel, orig_path, dst))
@@ -3681,37 +3847,63 @@ def trash_profile_bundle(
                 })
 
         # Write manifest.json and restore.sh inside try BEFORE moving any files so failures stay recoverable.
+        # Keep legacy manifest keys ("kind", "acp_dir") for compatibility with existing bundles.
         manifest = {
             "created_at": dt.datetime.now().isoformat(timespec="seconds"),
-            "kind": kind,
-            "acp_dir": str(acp_dir),
+            "kind": provider,
+            "acp_dir": str(root_dir),
             "session_count": len(sessions),
             "sessions": manifest_sessions,
             "files": manifest_files,
         }
         (bundle_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         restore_path = bundle_dir / "restore.sh"
-        restore_path.write_text(build_restore_script(manifest_files, acp_resolved, kind=kind), encoding="utf-8")
+        restore_path.write_text(build_restore_script(manifest_files, root_resolved, provider=provider), encoding="utf-8")
         restore_path.chmod(0o755)
 
         for uid, rel, orig_path, dst in planned_moves:
-            path_err = _check_managed_session_path(acp_resolved, rel, allowed_dirs=allowed_dirs, expected_dev=expected_dev)
+            path_err = _validate_path(rel)
             if path_err is not None:
                 raise RuntimeError(path_err)
             if not orig_path.exists():
                 if expected_stats and orig_path in expected_stats:
                     raise RuntimeError(f"session file {escape_display_path(orig_path.name)} vanished right before move")
+                if blob_file_fingerprints and orig_path in blob_file_fingerprints:
+                    raise RuntimeError(f"sidecar directory {escape_display_path(orig_path.name)} vanished right before move")
                 continue
             if expected_stats and orig_path in expected_stats:
                 cur_st = orig_path.lstat()
                 if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != expected_stats[orig_path]:
                     raise RuntimeError(f"session file {escape_display_path(orig_path.name)} changed right before move")
+            if blob_file_fingerprints and orig_path in blob_file_fingerprints:
+                fp_err = _verify_blob_dir_fingerprints(orig_path, blob_file_fingerprints[orig_path])
+                if fp_err is not None:
+                    raise RuntimeError(fp_err)
             dst.parent.mkdir(parents=True, exist_ok=True)
             # Record before rename so an interrupt right after the kernel rename never deletes the sole copy during rollback.
             moved_items.append((uid, rel, orig_path, dst))
             os.rename(orig_path, dst)
 
-        return send_bundle_to_trash(bundle_dir, label="trash", tr=tr, trash_name_sink=trash_name_sink)
+        if spec.post_move_verify is not None:
+            pm_err = spec.post_move_verify(
+                root_resolved,
+                moved_items,
+                expected_stats=expected_stats or {},
+                blob_file_fingerprints=blob_file_fingerprints or {},
+                bundle_dir=bundle_dir,
+                tr=tr,
+            )
+            if pm_err is not None:
+                raise RuntimeError(pm_err)
+
+        bname = send_bundle_to_trash(bundle_dir, label="trash", tr=tr, trash_name_sink=trash_name_sink)
+        if spec.post_trash_verify is not None:
+            pt_warn = spec.post_trash_verify(root_resolved, moved_items, bname, tr=tr)
+            if pt_warn and post_trash_warnings is not None:
+                post_trash_warnings.append(pt_warn)
+        return bname
+    except PartialRollbackError:
+        raise
     except (Exception, KeyboardInterrupt) as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)
         reason = str(exc) or (tr("err_interrupted") if interrupted else type(exc).__name__)
@@ -3737,15 +3929,14 @@ def trash_profile_bundle(
 
                 # Never roll back across a swapped symlink or mix old WAL sidecars with recreated DBs.
                 conflict = any(
-                    _check_managed_session_path(acp_resolved, rel, allowed_dirs=allowed_dirs, expected_dev=expected_dev) is not None
+                    _validate_path(rel) is not None
                     or ((dst.exists() or dst.is_symlink()) and (src.exists() or src.is_symlink()))
                     for rel, src, dst in pairs
                 )
-                if not conflict and kind != "claude":
+                if not conflict:
                     known = manifest_dsts_by_uid.get(uid, set())
-                    for suf in SQLITE_SIDECAR_SUFFIXES:
-                        cand = acp_resolved / "conversations" / f"{uid}{suf}"
-                        if cand not in known and (cand.exists() or cand.is_symlink()):
+                    for cand in spec.extra_conflict_paths(root_resolved, uid, known):
+                        if cand.exists() or cand.is_symlink():
                             conflict = True
                             break
 
@@ -3759,7 +3950,12 @@ def trash_profile_bundle(
                     if not dst.exists() and not dst.is_symlink():
                         continue
                     try:
-                        os.rename(dst, src)
+                        if layout.atomic_no_overwrite_rollback and not dst.is_dir() and not dst.is_symlink():
+                            # Atomic non-overwriting rollback: os.link fails with FileExistsError if orig reappeared.
+                            os.link(dst, src)
+                            os.unlink(dst)
+                        else:
+                            os.rename(dst, src)
                     except OSError:
                         failed_rollback.append(dst)
         except KeyboardInterrupt as rb_exc:
@@ -4379,12 +4575,12 @@ def _verify_index_after_backup(
                 t("prune_err_owner_mismatch", err=sanitize_display_text(rep.owner_mismatch_error)), backup_name,
                 fail_closed=True,
             )
-    current = next((rep for rep in reports if rep.acp_dir == acp_dir), None)
+    current = next((rep for rep in reports if rep.root == acp_dir), None)
     if current is None or not remove_ids <= _index_candidates(current, cleaned_ids, False):
         raise SummariesPruneError(t("prune_err_scope"), backup_name)
     busy, err = _index_usage(current)
     if busy:
-        source = "conversation_summaries.db / .pb" if current.summaries_open else "agy"
+        source = "conversation_summaries.db / .pb" if (current.index and current.index.summaries_open) else "agy"
         raise SummariesPruneError(t("prune_err_started_open", err=source), backup_name)
     if err:
         raise SummariesPruneError(t("prune_err_unverified", err=sanitize_display_text(err)), backup_name)
@@ -4437,15 +4633,16 @@ def estimate_pruned_summaries(
     only_cleaned: bool = False,
     allowed_acps: Optional[Set[Path]] = None,
 ) -> int:
-    chosen_by_acp: Dict[Path, Set[str]] = {}
+    chosen_by_root: Dict[Path, Set[str]] = {}
     for s in chosen:
-        chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
+        if s.provider == "antigravity":
+            chosen_by_root.setdefault(s.root, set()).add(s.uuid)
     total = 0
     for rep in reports:
-        if rep.staging_blocked or (allowed_acps is not None and rep.acp_dir not in allowed_acps):
+        if rep.index is None or rep.staging_blocked or (allowed_acps is not None and rep.root not in allowed_acps):
             continue
-        ids = set() if only_cleaned else set(rep.orphan_summary_ids)
-        ids.update(uid for uid in chosen_by_acp.get(rep.acp_dir, ()) if uid in rep.summary_ids)
+        ids = set() if only_cleaned else set(rep.index.orphan_summary_ids)
+        ids.update(uid for uid in chosen_by_root.get(rep.root, ()) if uid in rep.index.summary_ids)
         total += len(ids)
     return total
 
@@ -4461,9 +4658,13 @@ def build_plan(
     mode: str = "full",
     target_uuids: Optional[Dict[Path, Set[str]]] = None,
     probe_index: bool = True,
+    state: Optional[T3State] = None,
+    state_db: Optional[Path] = None,
+    include_deleted: bool = True,
 ) -> Tuple[T3State, List[ProfileReport]]:
     userdata_dir = t3_home / "userdata"
-    state_db, state = _open_verified_t3_state(userdata_dir)
+    if state is None or state_db is None:
+        state_db, state = _open_verified_t3_state(userdata_dir)
     is_reverify = mode == "reverify"
     is_index = mode == "index"
     do_index_probe = (not is_reverify) and (is_index or probe_index)
@@ -4509,9 +4710,12 @@ def build_plan(
             focused = focus is None or acp_dir in focus
             need_descendants = state.has_live_antigravity_threads and bool(disk_map) and not active_match
             if not focused:
-                u_owner_err = inspect_owner_mismatch(state_db, acp_dir)
+                u_owner_err = inspect_owner_mismatch(state_db, acp_dir, provider="antigravity")
                 if u_owner_err:
-                    reports.append(ProfileReport(profile_name, acp_dir, owner_mismatch_error=u_owner_err))
+                    reports.append(ProfileReport(
+                        "antigravity", profile_name, acp_dir,
+                        owner_mismatch_error=u_owner_err, index=AntigravityIndexState(),
+                    ))
                 if not need_descendants:
                     continue
 
@@ -4551,8 +4755,8 @@ def build_plan(
                     if is_reverify:
                         chosen_paths.setdefault(acp_dir, []).extend(paths)
 
-            staging_leftovers, staging_err = (([], None) if is_reverify else scan_staging_leftovers(acp_dir))
-            owner_mismatch_err = inspect_owner_mismatch(state_db, acp_dir)
+            staging_leftovers, staging_err = (([], None) if is_reverify else scan_staging_leftovers(acp_dir, provider="antigravity"))
+            owner_mismatch_err = inspect_owner_mismatch(state_db, acp_dir, provider="antigravity")
 
             profile_inodes[acp_dir] = session_inodes
             focused_data.append({
@@ -4562,6 +4766,7 @@ def build_plan(
                 "summaries_exists": summaries_exists,
                 "summaries": summaries,
                 "summaries_read_err": summaries_read_err,
+                "summaries_read_diag": summaries_read_diag,
                 "active_map": active_map,
                 "deleted_map": deleted_map,
                 "deleted_ts_map": deleted_ts_map,
@@ -4628,17 +4833,28 @@ def build_plan(
                 superseded_ids=set(superseded_map),
             )
             rep = ProfileReport(
-                profile_name, acp_dir, sessions, orphan_summary_ids, set(summaries.keys()),
-                summaries_exists, summaries_open, d["staging_leftovers"], lsof_err, visibility_err,
+                "antigravity",
+                profile_name,
+                acp_dir,
+                sessions,
+                staging_leftovers=d["staging_leftovers"],
+                lsof_error=lsof_err,
                 owner_mismatch_error=d["owner_mismatch_err"],
-                active_ids=set(active_map),
-                disk_ids=set(disk_map.keys()),
                 staging_error=d["staging_err"],
-                summaries_read_error=summaries_read_err,
-                summaries_read_diag=summaries_read_diag,
-                proc_checked=proc_checked,
-                proc_in_use=proc_in_use,
-                proc_error=proc_err,
+                index=AntigravityIndexState(
+                    orphan_summary_ids=orphan_summary_ids,
+                    summary_ids=set(summaries.keys()),
+                    summaries_db_exists=summaries_exists,
+                    summaries_open=summaries_open,
+                    index_visibility_error=visibility_err,
+                    active_ids=set(active_map),
+                    disk_ids=set(disk_map.keys()),
+                    summaries_read_error=summaries_read_err,
+                    summaries_read_diag=d["summaries_read_diag"],
+                    proc_checked=proc_checked,
+                    proc_in_use=proc_in_use,
+                    proc_error=proc_err,
+                ),
             )
             reports.append(rep)
             agy_maybe_running: Optional[bool] = None
@@ -4666,7 +4882,7 @@ def build_plan(
                         too_recent = (now - latest_mtime) < min_age_secs
 
                     eligible = (
-                        cat == "DELETED"
+                        (cat == "DELETED" and include_deleted)
                         or (cat == "SUPERSEDED" and include_superseded)
                         or (cat == "UNKNOWN" and include_unknown)
                     )
@@ -4677,6 +4893,10 @@ def build_plan(
                         if agy_maybe_running is None:
                             agy_maybe_running = any(_index_usage(rep))
                         agy_blocked = agy_maybe_running
+                    hard_block = (
+                        "unknown_unverified" if unknown_blocked
+                        else ("agy_active_24h" if agy_blocked else None)
+                    )
                     skip_reason = (
                         "@note_locked" if (eligible and locked)
                         else ("@note_idx_read_err" if (eligible and unknown_blocked)
@@ -4686,9 +4906,10 @@ def build_plan(
                     selected = eligible and skip_reason is None
 
                     sessions.append(SessionRecord(
-                        profile_name, acp_dir, uid, cat, detail, pick_best_title(t3_title, agy_title),
+                        "antigravity", profile_name, acp_dir, uid, uid, cat, detail,
+                        pick_best_title(t3_title, agy_title),
                         sorted(paths), size_bytes, latest_mtime, locked, too_recent, selected, skip_reason,
-                        unknown_blocked=unknown_blocked, agy_blocked=agy_blocked,
+                        hard_block_reason=hard_block,
                     ))
 
                 order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
@@ -4718,38 +4939,40 @@ def reverify_before_execute(
 ) -> Tuple[List[SessionRecord], List[Tuple[SessionRecord, str]]]:
     if not chosen:
         return [], []
-    chosen_by_acp: Dict[Path, Set[str]] = {}
+    chosen_by_root: Dict[Path, Set[str]] = {}
     for s in chosen:
-        chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
+        chosen_by_root.setdefault(s.root, set()).add(s.uuid)
     _, fresh_reports = build_plan(
         t3_home, include_superseded=True, include_unknown=True, min_age_hours=min_age_hours,
-        skip_lsof=skip_lsof, focus=set(chosen_by_acp), mode="reverify", target_uuids=chosen_by_acp,
+        skip_lsof=skip_lsof, focus=set(chosen_by_root), mode="reverify", target_uuids=chosen_by_root,
     )
     for rep in fresh_reports:
         if rep.owner_mismatch_error:
             raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(rep.owner_mismatch_error)))
-    fresh_by_key = {(rep.acp_dir, s.uuid): s for rep in fresh_reports for s in rep.sessions}
-    lsof_errors = {rep.acp_dir: rep.lsof_error for rep in fresh_reports}
-    summaries_read_errors = {rep.acp_dir: rep.summaries_read_error for rep in fresh_reports}
+    fresh_by_key = {(rep.root, s.uuid): s for rep in fresh_reports for s in rep.sessions}
+    lsof_errors = {rep.root: rep.lsof_error for rep in fresh_reports}
+    summaries_read_errors = {
+        rep.root: (rep.index.summaries_read_error if rep.index is not None else None) for rep in fresh_reports
+    }
 
     approved: List[SessionRecord] = []
     blocked: List[Tuple[SessionRecord, str]] = []
     for s in chosen:
-        err = lsof_errors.get(s.acp_dir)
+        err = lsof_errors.get(s.root)
         if err and not skip_lsof:
             blocked.append((s, tr("rev_open_check", err=sanitize_display_text(err))))
             if diag_out is not None and not diag_out:
                 diag_out.append(format_diag(code="probe"))
             continue
-        cur = fresh_by_key.get((s.acp_dir, s.uuid))
+        cur = fresh_by_key.get((s.root, s.uuid))
         if cur is None:
             blocked.append((s, tr("rev_removed")))
         elif cur.category == "ACTIVE":
             blocked.append((s, tr("rev_active")))
         elif cur.category != s.category:
             blocked.append((s, tr("rev_cat_changed", old=s.category, new=cur.category)))
-        elif cur.unknown_blocked:
-            blocked.append((s, tr("rev_idx_read_err", err=sanitize_display_text(summaries_read_errors.get(s.acp_dir) or ""))))
+        elif cur.hard_block_reason == "unknown_unverified":
+            blocked.append((s, tr("rev_idx_read_err", err=sanitize_display_text(summaries_read_errors.get(s.root) or ""))))
         elif cur.locked:
             blocked.append((s, tr("rev_locked")))
         elif cur.latest_mtime > s.latest_mtime or bool(set(cur.paths) - set(s.paths)):
@@ -4761,15 +4984,15 @@ def reverify_before_execute(
             approved.append(s)
 
     now = time.time()
-    guarded = {s.acp_dir for s in approved if _needs_agy_guard(s.category, s.latest_mtime, now)}
+    guarded = {s.root for s in approved if _needs_agy_guard(s.category, s.latest_mtime, now)}
     if guarded:
         _, idx_reports = build_plan(
             t3_home, include_superseded=True, include_unknown=True, min_age_hours=min_age_hours,
             skip_lsof=False, focus=guarded, mode="index",
         )
-        idle = {rep.acp_dir for rep in idx_reports if not any(_index_usage(rep))}
+        idle = {rep.root for rep in idx_reports if not any(_index_usage(rep))}
         for s in approved:
-            if s.acp_dir not in idle and _needs_agy_guard(s.category, s.latest_mtime, now):
+            if s.root not in idle and _needs_agy_guard(s.category, s.latest_mtime, now):
                 blocked.append((s, tr("rev_agy")))
         held = {id(s) for s, _ in blocked}
         approved = [s for s in approved if id(s) not in held]
@@ -5399,25 +5622,25 @@ def build_claude_plan(
         if strict_circuit_breaker:
             raise ContractError(f"Claude storage check failed: {scan_err}")
         return ProfileReport(
-            CLAUDE_PROFILE_LABEL, raw_home, kind="claude",
-            claude_scan_error=scan_err, claude_scan_diag=format_diag(code="claude_scan"),
-            claude_info_warnings=info_warnings,
+            "claude", CLAUDE_PROFILE_LABEL, raw_home,
+            scan_error=scan_err, scan_diag=format_diag(code="claude_scan"),
+            info_warnings=info_warnings,
         ), {}
     if resolved_home is None or root_dev is None:
         if info_warnings:
             return ProfileReport(
-                CLAUDE_PROFILE_LABEL, raw_home, kind="claude", claude_info_warnings=info_warnings,
+                "claude", CLAUDE_PROFILE_LABEL, raw_home, info_warnings=info_warnings,
             ), {}
         return None, {}
 
-    owner_mismatch_err = inspect_owner_mismatch(state_db, resolved_home, kind="claude")
-    staging_leftovers, staging_err = scan_staging_leftovers(resolved_home, kind="claude")
+    owner_mismatch_err = inspect_owner_mismatch(state_db, resolved_home, provider="claude")
+    staging_leftovers, staging_err = scan_staging_leftovers(resolved_home, provider="claude")
     if not disk_map:
         if staging_leftovers or staging_err or info_warnings or owner_mismatch_err:
             return ProfileReport(
-                CLAUDE_PROFILE_LABEL, resolved_home, kind="claude",
+                "claude", CLAUDE_PROFILE_LABEL, resolved_home,
                 staging_leftovers=staging_leftovers, owner_mismatch_error=owner_mismatch_err,
-                staging_error=staging_err, claude_info_warnings=info_warnings,
+                staging_error=staging_err, info_warnings=info_warnings,
             ), {}
         return None, {}
 
@@ -5436,9 +5659,9 @@ def build_claude_plan(
         if strict_circuit_breaker:
             raise ContractError(msg)
         return ProfileReport(
-            CLAUDE_PROFILE_LABEL, resolved_home, kind="claude",
-            claude_scan_error=msg, claude_scan_diag=format_diag(code="claude_breaker"),
-            claude_info_warnings=info_warnings,
+            "claude", CLAUDE_PROFILE_LABEL, resolved_home,
+            scan_error=msg, scan_diag=format_diag(code="claude_breaker"),
+            info_warnings=info_warnings,
         ), {}
 
     live_sessions, probe_err = _detect_live_claude_sessions(resolved_home)
@@ -5554,8 +5777,8 @@ def build_claude_plan(
             title = _claude_display_title(info["cwd"], t3_title, info["title"])
             active_ids.add(uid)
             sessions.append(SessionRecord(
-                CLAUDE_PROFILE_LABEL, resolved_home, uid, "ACTIVE", detail, title,
-                [fp], info["size"], info["mtime"], locked=is_live_running, kind="claude",
+                "claude", CLAUDE_PROFILE_LABEL, resolved_home, uid, uid, "ACTIVE", detail, title,
+                [fp], info["size"], info["mtime"], locked=is_live_running,
             ))
             continue
 
@@ -5583,11 +5806,12 @@ def build_claude_plan(
             selected = eligible and skip_reason is None
             title = _claude_display_title(info["cwd"], t3_title, info["title"])
             sessions.append(SessionRecord(
-                CLAUDE_PROFILE_LABEL, resolved_home, uid, "DELETED",
+                "claude", CLAUDE_PROFILE_LABEL, resolved_home, uid, uid, "DELETED",
                 "@note_claude_buf" if is_buf else detail, title,
                 sorted(paths), size_bytes, latest_mtime, locked=is_live_running,
                 too_recent=too_recent or cooldown_block, selected=selected, skip_reason=skip_reason,
-                kind="claude", rollback_buffer=is_buf, claude_cooldown_blocked=cooldown_block,
+                hard_block_reason="claude_cooldown" if cooldown_block else None,
+                rollback_buffer=is_buf,
                 preview_jsonl_stat=(info["dev"], info["ino"], info["size"], info["mtime_ns"]),
             ))
             continue
@@ -5615,11 +5839,12 @@ def build_claude_plan(
             title = _claude_display_title(info["cwd"], matched_title, info["title"])
             # SUPERSEDED ancestors only move .jsonl; companion dirs stay because active heads cite ancestor tool-results.
             sessions.append(SessionRecord(
-                CLAUDE_PROFILE_LABEL, resolved_home, uid, "SUPERSEDED",
+                "claude", CLAUDE_PROFILE_LABEL, resolved_home, uid, uid, "SUPERSEDED",
                 "@note_claude_buf" if is_buf else "@note_super", title,
                 [fp], info["size"], info["mtime"], locked=is_live_running,
                 too_recent=too_recent or cooldown_24h, selected=selected, skip_reason=skip_reason,
-                kind="claude", rollback_buffer=is_buf, claude_cooldown_blocked=cooldown_24h,
+                hard_block_reason="claude_cooldown" if cooldown_24h else None,
+                rollback_buffer=is_buf,
                 preview_jsonl_stat=(info["dev"], info["ino"], info["size"], info["mtime_ns"]),
             ))
 
@@ -5629,11 +5854,10 @@ def build_claude_plan(
     order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
     sessions.sort(key=lambda s: (order[s.category], 1 if s.rollback_buffer else 0, -s.size_bytes))
     rep = ProfileReport(
-        CLAUDE_PROFILE_LABEL, resolved_home, sessions,
+        "claude", CLAUDE_PROFILE_LABEL, resolved_home, sessions,
         staging_leftovers=staging_leftovers, owner_mismatch_error=owner_mismatch_err,
-        active_ids=active_ids, disk_ids={s.uuid for s in sessions},
-        staging_error=staging_err, kind="claude", claude_probe_failed=(probe_err is not None),
-        claude_info_warnings=info_warnings,
+        staging_error=staging_err, probe_failed=(probe_err is not None),
+        info_warnings=info_warnings,
     )
     return rep, parents_by_uid
 
@@ -5659,7 +5883,7 @@ def reverify_claude_before_execute(
     if fresh_rep.owner_mismatch_error:
         raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(fresh_rep.owner_mismatch_error)))
 
-    root_resolved = fresh_rep.acp_dir.resolve()
+    root_resolved = fresh_rep.root.resolve()
     root_dev = root_resolved.lstat().st_dev
     fresh_by_uid = {s.uuid: s for s in fresh_rep.sessions}
     preliminary: List[Tuple[SessionRecord, SessionRecord, Path]] = []
@@ -5682,7 +5906,7 @@ def reverify_claude_before_execute(
         if cur.rollback_buffer and not s.rollback_buffer:
             blocked.append((s, tr("rev_claude_buf")))
             continue
-        if cur.claude_cooldown_blocked:
+        if cur.hard_block_reason == "claude_cooldown":
             blocked.append((s, tr("rev_claude_24h")))
             continue
         if not s.too_recent and cur.too_recent:
@@ -5839,13 +6063,332 @@ def reverify_claude_before_execute(
     for s, cur, _jsonl_path in verified:
         paths = [p for p in cur.paths if p.suffix == ".jsonl"] if s.uuid in ref_uids else list(cur.paths)
         size_bytes, latest_mtime = measure_paths(paths)
-        s.acp_dir = fresh_rep.acp_dir
+        s.root = fresh_rep.root
         s.paths = paths
         s.size_bytes = size_bytes
         s.latest_mtime = latest_mtime
         approved.append(s)
 
     return approved, blocked, expected_stats
+
+
+# ------------------------- Provider Registry -------------------------
+
+
+def _antigravity_layout(root: Path) -> StorageLayout:
+    return StorageLayout(
+        root=root,
+        staging_parent=root.parent,
+        managed_dirs=MANAGED_SESSION_DIRS,
+        same_device=False,
+    )
+
+
+def _antigravity_extra_conflict_paths(root_resolved: Path, uid: str, known: Set[Path]) -> List[Path]:
+    return [
+        cand for suf in SQLITE_SIDECAR_SUFFIXES
+        if (cand := root_resolved / "conversations" / f"{uid}{suf}") not in known
+    ]
+
+
+def _antigravity_owner_extra_paths(root: Path) -> Tuple[Tuple[Path, ...], Tuple[Path, ...]]:
+    return (), (
+        *(root / f"conversation_summaries{suf}" for suf in SQLITE_SIDECAR_SUFFIXES),
+        root / JETBOX_SUMMARIES_FILENAME,
+    )
+
+
+def _antigravity_bundle_suffix(root: Path, multi_profile: bool) -> str:
+    return f"-{root.parent.name[:8]}" if multi_profile else ""
+
+
+def _antigravity_scan(
+    t3_home: Path,
+    state: T3State,
+    state_db: Path,
+    access: ProviderAccess,
+    *,
+    min_age_hours: float,
+    skip_lsof: bool,
+    probe_index: bool,
+    tr: Optional[Translator],
+) -> List[ProfileReport]:
+    _, reps = build_plan(
+        t3_home,
+        include_deleted=("deleted" in access.scopes),
+        include_superseded=("superseded" in access.scopes),
+        include_unknown=("unknown" in access.scopes),
+        min_age_hours=min_age_hours,
+        skip_lsof=skip_lsof,
+        probe_index=probe_index,
+        state=state,
+        state_db=state_db,
+    )
+    return reps
+
+
+def _antigravity_reverify(
+    t3_home: Path,
+    tr: Translator,
+    chosen: List[SessionRecord],
+    *,
+    skip_lsof: bool,
+    min_age_hours: float,
+    home_override: Optional[Path] = None,
+    diag_out: Optional[List[str]] = None,
+) -> ReverifyResult:
+    approved, blocked = reverify_before_execute(
+        t3_home, tr, chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours, diag_out=diag_out,
+    )
+    return ReverifyResult(approved=approved, blocked=blocked)
+
+
+def _claude_layout(root: Path) -> StorageLayout:
+    return StorageLayout(
+        root=root,
+        staging_parent=root,
+        managed_dirs=CLAUDE_MANAGED_DIRS,
+        same_device=True,
+    )
+
+
+def _claude_scopes_to_str(scopes: FrozenSet[str]) -> str:
+    has_del = "deleted" in scopes
+    has_sup = "superseded" in scopes
+    if has_del and has_sup:
+        return "all"
+    if has_del:
+        return "deleted"
+    if has_sup:
+        return "forks"
+    return "off"
+
+
+def _claude_str_to_scopes(scope_str: str) -> FrozenSet[str]:
+    if scope_str == "all":
+        return frozenset({"deleted", "superseded"})
+    if scope_str == "deleted":
+        return frozenset({"deleted"})
+    if scope_str == "forks":
+        return frozenset({"superseded"})
+    return frozenset()
+
+
+def _claude_scan(
+    t3_home: Path,
+    state: T3State,
+    state_db: Path,
+    access: ProviderAccess,
+    *,
+    min_age_hours: float,
+    skip_lsof: bool,
+    probe_index: bool,
+    tr: Optional[Translator],
+) -> List[ProfileReport]:
+    scope_str = _claude_scopes_to_str(access.scopes)
+    try:
+        rep, _ = build_claude_plan(
+            t3_home,
+            state=state,
+            state_db=state_db,
+            claude_home=access.home_override,
+            claude_scope=scope_str,
+            min_age_hours=min_age_hours,
+            strict_circuit_breaker=access.apply,
+            tr=tr,
+        )
+    except Exception as exc:
+        if access.apply:
+            raise
+        rep = ProfileReport(
+            "claude", CLAUDE_PROFILE_LABEL, _safe_claude_fallback_root(access.home_override),
+            scan_error=str(exc), scan_diag=format_diag(exc),
+        )
+    return [rep] if rep is not None else []
+
+
+def _claude_reverify(
+    t3_home: Path,
+    tr: Translator,
+    chosen: List[SessionRecord],
+    *,
+    skip_lsof: bool,
+    min_age_hours: float,
+    home_override: Optional[Path] = None,
+    diag_out: Optional[List[str]] = None,
+) -> ReverifyResult:
+    approved, blocked, expected_stats = reverify_claude_before_execute(
+        t3_home, tr, chosen, claude_home=home_override, min_age_hours=min_age_hours,
+    )
+    return ReverifyResult(approved=approved, blocked=blocked, expected_stats=expected_stats)
+
+
+def _antigravity_prune_index(
+    t3_home: Path,
+    cleaned_by_root: Dict[Path, Set[str]],
+    *,
+    index_prune_mode: str,
+    min_age_hours: float,
+    st: Style,
+    tr: Translator,
+    out: CleanupOutcome,
+    notify: Callable[[str], None],
+    add_ok: Callable[..., None],
+    add_warn: Callable[..., str],
+    add_err: Callable[..., None],
+    record_diag: Callable[..., str],
+) -> bool:
+    """Prune Antigravity summary indexes after all Antigravity file bundles succeed; returns interrupted flag."""
+    only_cleaned = index_prune_mode == "only_cleaned"
+    min_rows = AUTO_INDEX_MIN_ROWS if index_prune_mode == "auto_min_rows" else 0
+    if only_cleaned and not any(cleaned_by_root.values()):
+        return False
+    interrupted = False
+    try:
+        notify("stage_index_prune")
+        for rep, safe_ids, multi_profile in _index_jobs(
+            t3_home, cleaned_by_root, tr, only_cleaned=only_cleaned,
+            min_age_hours=min_age_hours, min_rows=min_rows,
+        ):
+            idx_state = rep.index
+            if not safe_ids and not (idx_state and idx_state.summaries_read_error):
+                add_warn(tr("skip_idx_scope", p=sanitize_display_text(rep.profile_name)[:12]))
+                continue
+            reason = _index_skip_reason(rep, tr)
+            if reason:
+                add_warn(reason)
+                if idx_state and idx_state.summaries_read_diag:
+                    record_diag(line=idx_state.summaries_read_diag)
+                    if " | idx_schema" in idx_state.summaries_read_diag and not out.contract_diag:
+                        out.contract_diag = idx_state.summaries_read_diag
+                continue
+            try:
+                removed_rows, removed_proto, backup_name = prune_summaries_db(
+                    rep.root, safe_ids, cleaned_ids=cleaned_by_root.get(rep.root),
+                    multi_profile=multi_profile, tr=tr,
+                )
+                out.pruned_rows += removed_rows
+                if removed_proto > 0:
+                    add_ok(tr("pruned_rows_with_proto", n=removed_rows, p=removed_proto))
+                else:
+                    add_ok(tr("pruned_rows", n=removed_rows))
+                if backup_name:
+                    clean_bak = escape_display_path(backup_name)
+                    out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}")
+                    out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
+            except OwnerMismatchError as exc:
+                add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+                break
+            except ContractError as exc:
+                out.contract_diag = add_warn(str(exc), full_yellow=True)
+            except SummariesPruneError as exc:
+                out.pruned_rows += exc.committed_rows
+                code = 130 if exc.interrupted else (2 if exc.fail_closed else 1)
+                add_err(f"conversation_summaries.db: {exc.reason}", code=code)
+                if exc.backup_name:
+                    clean_bak = escape_display_path(exc.backup_name)
+                    bak_styled = f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}"
+                    if exc.interrupted or exc.fail_closed:
+                        out.stderr_lines.append(bak_styled)
+                    else:
+                        out.stdout_lines.append(bak_styled)
+                    out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
+                if exc.interrupted:
+                    interrupted = True
+                    break
+                if exc.fail_closed:
+                    break
+            except Exception as exc:
+                add_err(f"conversation_summaries.db: {exc}")
+    except KeyboardInterrupt:
+        add_err(tr("err_interrupted"), code=130)
+        interrupted = True
+    except ContractError as exc:
+        add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+    except Exception as exc:
+        add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
+    return interrupted
+
+
+ANTIGRAVITY_SPEC = ProviderSpec(
+    key="antigravity",
+    display_name="Antigravity",
+    drivers=("antigravity",),
+    scope_defs=(
+        ScopeDef("deleted", "m_del_old", "act_std_desc", default_on=True),
+        ScopeDef("superseded", "m_super", "auto_super_desc", default_on=False),
+        ScopeDef("unknown", "m_unknown", "auto_unknown_desc", default_on=False),
+        ScopeDef("index", "m_index", "auto_index_desc", default_on=True),
+    ),
+    default_cli_enabled=True,
+    default_enable_scopes=frozenset({"deleted"}),
+    scan=_antigravity_scan,
+    reverify=_antigravity_reverify,
+    layout=_antigravity_layout,
+    validate_managed_path=lambda _root, _rel: None,
+    extra_conflict_paths=_antigravity_extra_conflict_paths,
+    owner_extra_paths=_antigravity_owner_extra_paths,
+    bundle_suffix=_antigravity_bundle_suffix,
+    restore_header="# Generated by t3-session-cleaner: restores bundled Antigravity session files.",
+    prune_index=_antigravity_prune_index,
+)
+
+CLAUDE_SPEC = ProviderSpec(
+    key="claude",
+    display_name=CLAUDE_PROFILE_LABEL,
+    drivers=("claudeagent", "claude"),
+    scope_defs=(
+        ScopeDef("deleted", "m_del_old", "auto_claude_desc_deleted", default_on=False),
+        ScopeDef("superseded", "m_super", "auto_claude_desc_forks", default_on=True),
+    ),
+    default_cli_enabled=False,
+    default_enable_scopes=frozenset({"superseded"}),
+    scan=_claude_scan,
+    reverify=_claude_reverify,
+    layout=_claude_layout,
+    validate_managed_path=lambda _root, _rel: None,
+    extra_conflict_paths=lambda _root, _uid, _known: [],
+    owner_extra_paths=lambda _root: ((), ()),
+    bundle_suffix=lambda _root, _multi: "-claude",
+    restore_header="# Generated by t3-session-cleaner: restores bundled Claude Code session files.",
+    restore_notes=("# Note: Claude Code may expire old sessions after its cleanupPeriodDays (default 30d).",),
+)
+
+PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (ANTIGRAVITY_SPEC, CLAUDE_SPEC)
+PROVIDER_BY_KEY: Dict[str, ProviderSpec] = {s.key: s for s in PROVIDER_SPECS}
+
+
+def get_provider_spec(key: str) -> ProviderSpec:
+    spec = PROVIDER_BY_KEY.get(key)
+    if spec is None:
+        raise ContractError(f"Unknown provider: {key!r}")
+    return spec
+
+
+def scan_providers(
+    t3_home: Path,
+    access_map: Dict[str, ProviderAccess],
+    *,
+    min_age_hours: float,
+    skip_lsof: bool,
+    probe_index: bool,
+    tr: Optional[Translator] = None,
+) -> Tuple[T3State, List[ProfileReport]]:
+    """Open one verified T3 state snapshot and dispatch scans in registry order for enabled providers."""
+    state_db, state = _open_verified_t3_state(t3_home / "userdata")
+    reports: List[ProfileReport] = []
+    for spec in PROVIDER_SPECS:
+        access = access_map.get(spec.key)
+        if access is None or not access.scan:
+            continue
+        reports.extend(
+            spec.scan(
+                t3_home, state, state_db, access,
+                min_age_hours=min_age_hours, skip_lsof=skip_lsof,
+                probe_index=probe_index, tr=tr,
+            )
+        )
+    return state, reports
 
 
 # ------------------------- Shared Table Helpers -------------------------
@@ -5865,17 +6408,23 @@ def session_badge(s: SessionRecord, tr: Translator) -> Tuple[str, str]:
     return tr("b_unknown"), "cyan"
 
 
+_LOCKED_NOTE_BY_PROVIDER: Dict[str, str] = {
+    "claude": "note_claude_live",
+}
+_HARD_BLOCK_NOTE_KEYS: Dict[str, str] = {
+    "unknown_unverified": "note_idx_read_err",
+    "claude_cooldown": "note_claude_24h",
+    "agy_active_24h": "note_agy",
+}
+
+
 def session_note(s: SessionRecord, tr: Translator) -> str:
     if s.locked:
-        return tr("note_claude_live" if s.kind == "claude" else "note_locked")
+        return tr(_LOCKED_NOTE_BY_PROVIDER.get(s.provider, "note_locked"))
     if s.skip_reason:
         return resolve_note(s.skip_reason, tr)
-    if s.unknown_blocked:
-        return tr("note_idx_read_err")
-    if s.claude_cooldown_blocked:
-        return tr("note_claude_24h")
-    if s.agy_blocked:
-        return tr("note_agy")
+    if s.hard_block_reason and s.hard_block_reason in _HARD_BLOCK_NOTE_KEYS:
+        return tr(_HARD_BLOCK_NOTE_KEYS[s.hard_block_reason])
     if s.rollback_buffer:
         return tr("note_claude_buf")
     if s.too_recent and s.category != "ACTIVE":
@@ -5982,17 +6531,18 @@ def print_report(
         active = [s for s in all_s if s.is_protected]
         sel_bytes = sum(s.size_bytes for s in to_clean)
 
-        if rep.kind == "claude":
-            c_scope_lbl = tr(CLAUDE_SCOPE_KEYS[getattr(args, "claude", None) or "off"][0])
+        if rep.provider == "claude":
+            c_scope_val = _resolved_claude_arg(args) or "off"
+            c_scope_lbl = tr(CLAUDE_SCOPE_KEYS[c_scope_val][0])
             hdr = f"{st.hi(CLAUDE_PROFILE_LABEL)} {st.accent('· ' + c_scope_lbl)}"
         else:
             hdr = f"{st.hi('Profile')} {st.accent(sanitize_display_text(rep.profile_name)[:12])}"
         print(f"\n  {hdr}  " + st.subtle(f"({tr('sessions_cnt', n=len(all_s))} · {format_bytes(total_bytes)})"))
-        if rep.claude_scan_error:
-            print(f"  {st.yellow('⚠ ' + tr('claude_scan_warn', err=sanitize_message_text(rep.claude_scan_error)))}")
-            if rep.claude_scan_diag:
-                print(f"    {st.dim(tr('diag_copy', line=rep.claude_scan_diag))}")
-        for warn in rep.claude_info_warnings:
+        if rep.scan_error:
+            print(f"  {st.yellow('⚠ ' + tr('claude_scan_warn', err=sanitize_message_text(rep.scan_error)))}")
+            if rep.scan_diag:
+                print(f"    {st.dim(tr('diag_copy', line=rep.scan_diag))}")
+        for warn in rep.info_warnings:
             print(f"  {st.yellow('⚠ ' + sanitize_message_text(warn))}")
         if rep.owner_mismatch_error:
             print(f"  {st.yellow('⚠ ' + tr('owner_mismatch_warn', err=sanitize_display_text(rep.owner_mismatch_error)))}")
@@ -6031,11 +6581,16 @@ def print_report(
 
         free_txt = st.green(f"({tr('cli_free_est', sz=format_bytes(sel_bytes))})") if sel_bytes > 0 else st.dim(f"({tr('cli_no_free')})")
         print(f"\n  {st.subtle(tr('cli_space') + tr('colon'))}{format_bytes(total_bytes)}  →  {st.hi(format_bytes(total_bytes - sel_bytes))}  {free_txt}")
-        if rep.kind == "claude" and getattr(args, "claude", None) is None and not any(r.owner_mismatch_error for r in reports):
+        if (
+            rep.provider == "claude"
+            and _resolved_claude_arg(args) is None
+            and "claude" not in (getattr(args, "enable", None) or ())
+            and not any(r.owner_mismatch_error for r in reports)
+        ):
             cleanable_c = [
                 s for s in all_s
                 if s.category in ("DELETED", "SUPERSEDED")
-                and not s.locked and not s.too_recent and not s.rollback_buffer and not s.claude_cooldown_blocked
+                and not s.locked and not s.too_recent and not s.rollback_buffer and s.hard_block_reason is None
             ]
             if cleanable_c:
                 has_del = any(s.category == "DELETED" for s in cleanable_c)
@@ -6047,13 +6602,13 @@ def print_report(
                 print(
                     f"  {st.subtle(tr('cli_claude_hint', n=len(cleanable_c), sz=format_bytes(sum(s.size_bytes for s in cleanable_c)), flags=' '.join(flag_parts)))}"
                 )
-        if rep.summaries_db_exists:
-            if rep.summaries_read_error:
-                print(f"  {st.yellow('⚠ ' + tr('cli_idx_read_err', err=sanitize_display_text(rep.summaries_read_error)))}")
-                if rep.summaries_read_diag:
-                    print(f"    {st.dim(tr('diag_copy', line=rep.summaries_read_diag))}")
+        if rep.index is not None and rep.index.summaries_db_exists:
+            if rep.index.summaries_read_error:
+                print(f"  {st.yellow('⚠ ' + tr('cli_idx_read_err', err=sanitize_display_text(rep.index.summaries_read_error)))}")
+                if rep.index.summaries_read_diag:
+                    print(f"    {st.dim(tr('diag_copy', line=rep.index.summaries_read_diag))}")
             else:
-                n_idx = len(rep.orphan_summary_ids)
+                n_idx = len(rep.index.orphan_summary_ids)
                 print(f"  {st.subtle(tr('cli_idx_left', n=n_idx) if n_idx > 0 else tr('cli_idx_clean'))}")
 
 
@@ -6263,17 +6818,18 @@ def tui_per_session_selector(
     buffers = [s for s in all_sessions if s.rollback_buffer]
     actives = [s for s in all_sessions if s.category == "ACTIVE"]
     # Never pre-select Claude SUPERSEDED forks or rollback buffers; only pre-select eligible DELETED.
-    initial_checked: Set[Tuple[Path, str]] = {
-        (s.acp_dir, s.uuid) for s in regular
-        if s.selected and not (s.kind == "claude" and s.category != "DELETED")
+    initial_checked: Set[Tuple[str, Path, str]] = {
+        s.composite_key for s in regular
+        if s.selected and not (s.provider == "claude" and s.category != "DELETED")
     }
     can_prune_any = any(
-        r.acp_dir in snap.ready_acps and r.summaries_db_exists and not r.staging_blocked and not r.summaries_read_error
+        r.index is not None and r.root in snap.ready_acps
+        and r.index.summaries_db_exists and not r.staging_blocked and not r.index.summaries_read_error
         for r in reports
     )
-    has_staging_leftover = any(r.summaries_db_exists and r.staging_leftovers for r in reports)
-    has_staging_err = any(r.summaries_db_exists and r.staging_error for r in reports)
-    checked: Set[Tuple[Path, str]] = state.setdefault("checked", set(initial_checked))
+    has_staging_leftover = any(r.index is not None and r.index.summaries_db_exists and r.staging_leftovers for r in reports)
+    has_staging_err = any(r.index is not None and r.index.summaries_db_exists and r.staging_error for r in reports)
+    checked: Set[Tuple[str, Path, str]] = state.setdefault("checked", set(initial_checked))
     prune_summaries = state.get("prune", can_prune_any)
     show_active = state.get("show_active", args.verbose)
     show_buffers = state.get("show_buffers", False) and bool(buffers)
@@ -6284,7 +6840,7 @@ def tui_per_session_selector(
 
     while True:
         if not show_buffers and buffers:
-            checked.difference_update((s.acp_dir, s.uuid) for s in buffers)
+            checked.difference_update(s.composite_key for s in buffers)
         visible_selectable = regular + (buffers if show_buffers else [])
         rows = visible_selectable + (actives if show_active else [])
         if keep is not None:
@@ -6305,7 +6861,7 @@ def tui_per_session_selector(
         footer_pairs.extend([("l", tr("k_lang")), ("Enter", tr("k_next")), ("Esc", tr("k_back"))])
         # 12 = header 6, range 1, spacers 2, details 3
         footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 12, len(rows))
-        chosen_objs = [s for s in visible_selectable if s.selectable_in_tui and (s.acp_dir, s.uuid) in checked]
+        chosen_objs = [s for s in visible_selectable if s.selectable_in_tui and s.composite_key in checked]
         est_idx = estimate_pruned_summaries(reports, chosen_objs, only_cleaned=True, allowed_acps=snap.ready_acps)
 
         start = max(0, min(cursor - max_list_lines // 2, len(rows) - max_list_lines)) if len(rows) > max_list_lines else 0
@@ -6361,7 +6917,7 @@ def tui_per_session_selector(
             for idx in range(start, end):
                 s, t = rows[idx], tuples[idx]
                 is_cur = idx == cursor
-                is_checked = (s.acp_dir, s.uuid) in checked
+                is_checked = s.composite_key in checked
                 dot = st.dim("·") if not s.selectable_in_tui else (
                     st.accent_bold("◉") if is_checked else st.dim("○")
                 )
@@ -6415,11 +6971,10 @@ def tui_per_session_selector(
         elif k == "pgdn" and rows:
             cursor = min(len(rows) - 1, cursor + max_list_lines)
         elif k == "space" and rows and rows[cursor].selectable_in_tui:
-            key_id = (rows[cursor].acp_dir, rows[cursor].uuid)
-            checked.symmetric_difference_update({key_id})
+            checked.symmetric_difference_update({rows[cursor].composite_key})
         elif k == "a":
             checked.update(
-                (s.acp_dir, s.uuid) for s in regular
+                s.composite_key for s in regular
                 if s.category == "DELETED" and s.selectable_in_tui
             )
         elif k == "n":
@@ -6545,14 +7100,14 @@ def tui_confirm_cleanup(
             head.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
             if recent_cnt > 0:
                 head.append(box_row(st, st.yellow("⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)), inner_w))
-            buf_cnt = sum(1 for s in chosen if s.kind == "claude" and s.rollback_buffer)
-            if any(s.kind == "claude" and s.category == "DELETED" for s in chosen):
+            buf_cnt = sum(1 for s in chosen if s.provider == "claude" and s.rollback_buffer)
+            if any(s.provider == "claude" and s.category == "DELETED" for s in chosen):
                 for wl in wrap_display_lines("⚠ " + tr("confirm_claude_del"), body_w):
                     head.append(box_row(st, st.yellow(wl), inner_w))
             if buf_cnt > 0:
                 for wl in wrap_display_lines("⚠ " + tr("confirm_claude_buf", n=str(buf_cnt)), body_w):
                     head.append(box_row(st, st.yellow(wl), inner_w))
-            elif any(s.kind == "claude" and s.category == "SUPERSEDED" for s in chosen):
+            elif any(s.provider == "claude" and s.category == "SUPERSEDED" for s in chosen):
                 for wl in wrap_display_lines("⚠ " + tr("confirm_claude_super"), body_w):
                     head.append(box_row(st, st.yellow(wl), inner_w))
             head.append(blank)
@@ -6777,25 +7332,25 @@ class MenuSnapshot:
         return not self.ready_acps and (self.profiles_in_use or bool(self.profiles_unverified_reason))
 
     def in_scope(self, s: SessionRecord) -> bool:
-        return s.kind != "claude" or (
+        return s.provider != "claude" or (
             not self.claude_owner_mismatch_error
             and s.category in CLAUDE_SCOPES[self.claude_scope]
         )
 
     @property
     def std_targets(self) -> List[SessionRecord]:
-        return [s for s in self.del_old if not s.rollback_buffer and self.in_scope(s)]
+        return [s for s in self.del_old if not s.rollback_buffer and s.hard_block_reason is None and self.in_scope(s)]
 
     @property
     def deep_targets(self) -> List[SessionRecord]:
         return (
             [
                 s for s in (self.del_old + self.del_recent)
-                if not s.rollback_buffer and not s.claude_cooldown_blocked and self.in_scope(s)
+                if not s.rollback_buffer and s.hard_block_reason is None and self.in_scope(s)
             ]
             + [
                 s for s in self.superseded
-                if not s.agy_blocked and not s.claude_cooldown_blocked and not s.rollback_buffer and self.in_scope(s)
+                if s.hard_block_reason is None and not s.rollback_buffer and self.in_scope(s)
             ]
         )
 
@@ -6803,27 +7358,30 @@ class MenuSnapshot:
 def _index_usage(
     rep: ProfileReport, *, proc_override: Optional[Tuple[bool, Optional[str]]] = None
 ) -> Tuple[bool, Optional[str]]:
-    if rep.summaries_open:
-        return True, rep.index_visibility_error or rep.lsof_error
+    idx = rep.index
+    if idx is None:
+        return False, None
+    if idx.summaries_open:
+        return True, idx.index_visibility_error or rep.lsof_error
     if proc_override is not None:
         proc_open, proc_err = proc_override
-    elif rep.proc_checked:
-        proc_open, proc_err = rep.proc_in_use, rep.proc_error
+    elif idx.proc_checked:
+        proc_open, proc_err = idx.proc_in_use, idx.proc_error
     else:
-        proc_open, proc_err = is_profile_in_use_by_process(rep.acp_dir.parent)
+        proc_open, proc_err = is_profile_in_use_by_process(rep.root.parent)
     if proc_open and not proc_err:
         return True, None
-    return False, rep.index_visibility_error or rep.lsof_error or proc_err
+    return False, idx.index_visibility_error or rep.lsof_error or proc_err
 
 
 def build_menu_snapshot(
     reports: Sequence[ProfileReport], *, claude_scope: str = "off", has_claude_hint: bool = False
 ) -> MenuSnapshot:
-    agy_reports = [rep for rep in reports if rep.kind != "claude"]
-    has_claude_report = any(rep.kind == "claude" for rep in reports)
+    idx_reports = [rep for rep in reports if rep.index is not None]
+    has_claude_report = any(rep.provider == "claude" for rep in reports)
     unchecked_pdirs = [
-        rep.acp_dir.parent for rep in agy_reports
-        if not (rep.summaries_open or rep.proc_checked)
+        rep.root.parent for rep in idx_reports
+        if rep.index is not None and not (rep.index.summaries_open or rep.index.proc_checked)
     ]
     batched_procs = inspect_profiles_in_use_by_process(unchecked_pdirs) if unchecked_pdirs else {}
     in_use = False
@@ -6839,40 +7397,42 @@ def build_menu_snapshot(
     claude_warnings: List[str] = []
     claude_owner_mismatch_error: Optional[str] = None
     for rep in reports:
-        if rep.kind == "claude":
+        if rep.provider == "claude":
             if claude_scope != "off":
                 if rep.owner_mismatch_error and claude_owner_mismatch_error is None:
                     claude_owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
-                if rep.claude_scan_error:
-                    claude_scan_errors.append(sanitize_message_text(rep.claude_scan_error))
-                claude_warnings.extend(sanitize_message_text(w) for w in rep.claude_info_warnings)
+                if rep.scan_error:
+                    claude_scan_errors.append(sanitize_message_text(rep.scan_error))
+                claude_warnings.extend(sanitize_message_text(w) for w in rep.info_warnings)
             continue
         if owner_mismatch_error is None and rep.owner_mismatch_error:
             owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
-        busy, raw_reason = _index_usage(rep, proc_override=batched_procs.get(rep.acp_dir.parent))
+        if rep.index is None:
+            continue
+        busy, raw_reason = _index_usage(rep, proc_override=batched_procs.get(rep.root.parent))
         if busy:
             in_use = True
-            busy_acps.add(rep.acp_dir)
+            busy_acps.add(rep.root)
             if not rep.staging_blocked:
-                busy_orphan_cnt += len(rep.orphan_summary_ids)
+                busy_orphan_cnt += len(rep.index.orphan_summary_ids)
         elif raw_reason:
-            unverified_acps.add(rep.acp_dir)
+            unverified_acps.add(rep.root)
             if unverified_reason is None:
                 unverified_reason = sanitize_display_text(raw_reason) or "process/open-file check failed"
             if not rep.staging_blocked:
-                unverified_orphan_cnt += len(rep.orphan_summary_ids)
+                unverified_orphan_cnt += len(rep.index.orphan_summary_ids)
         else:
-            ready_acps.add(rep.acp_dir)
+            ready_acps.add(rep.root)
             if not rep.staging_blocked:
-                prunable_orphan_cnt += len(rep.orphan_summary_ids)
+                prunable_orphan_cnt += len(rep.index.orphan_summary_ids)
     allowed_claude_cats = CLAUDE_SCOPES[claude_scope]
     all_s: List[SessionRecord] = []
     for rep in reports:
-        if rep.kind != "claude":
+        if rep.provider != "claude":
             all_s.extend(rep.sessions)
         elif claude_scope != "off" and not claude_owner_mismatch_error:
             all_s.extend(s for s in rep.sessions if s.category == "ACTIVE" or s.category in allowed_claude_cats)
-    scoped_reports = [r for r in reports if r.kind != "claude" or claude_scope != "off"]
+    scoped_reports = [r for r in reports if r.provider != "claude" or claude_scope != "off"]
     return MenuSnapshot(
         all_sessions=all_s,
         total_bytes=sum(s.size_bytes for s in all_s),
@@ -6882,15 +7442,18 @@ def build_menu_snapshot(
         del_locked=[s for s in all_s if not s.is_protected and s.locked],
         superseded=[s for s in all_s if not s.is_protected and s.category == "SUPERSEDED" and not s.locked],
         unknown=[s for s in all_s if not s.is_protected and s.category == "UNKNOWN" and not s.locked],
-        orphan_summary_cnt=sum(len(r.orphan_summary_ids) for r in agy_reports),
+        orphan_summary_cnt=sum(len(r.index.orphan_summary_ids) for r in idx_reports if r.index is not None),
         prunable_orphan_cnt=prunable_orphan_cnt,
-        any_summaries_db=any(r.summaries_db_exists for r in agy_reports),
+        any_summaries_db=any(r.index is not None and r.index.summaries_db_exists for r in idx_reports),
         staging_leftovers=[p for r in scoped_reports for p in r.staging_leftovers],
         profiles_in_use=in_use,
         profiles_unverified_reason=unverified_reason,
         owner_mismatch_error=owner_mismatch_error,
         staging_errors=[sanitize_message_text(r.staging_error) for r in scoped_reports if r.staging_error],
-        summaries_read_errors=[sanitize_display_text(r.summaries_read_error) for r in agy_reports if r.summaries_read_error],
+        summaries_read_errors=[
+            sanitize_display_text(r.index.summaries_read_error)
+            for r in idx_reports if r.index is not None and r.index.summaries_read_error
+        ],
         busy_orphan_cnt=busy_orphan_cnt,
         unverified_orphan_cnt=unverified_orphan_cnt,
         ready_acps=ready_acps,
@@ -7037,13 +7600,16 @@ def can_prune_summaries_now(
     unv_cnt = estimate_pruned_summaries(reports, chosen, only_cleaned=only_cleaned, allowed_acps=snap.unverified_acps)
     if unv_cnt > 0:
         return False, unv_cnt, "unverified"
-    chosen_by_acp: Dict[Path, Set[str]] = {}
+    chosen_by_root: Dict[Path, Set[str]] = {}
     for s in chosen:
-        chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
+        if s.provider == "antigravity":
+            chosen_by_root.setdefault(s.root, set()).add(s.uuid)
     def _has_blocked_idx(rep: ProfileReport) -> bool:
+        if rep.index is None:
+            return False
         return (
-            (not only_cleaned and bool(rep.orphan_summary_ids))
-            or any(uid in rep.summary_ids for uid in chosen_by_acp.get(rep.acp_dir, ()))
+            (not only_cleaned and bool(rep.index.orphan_summary_ids))
+            or any(uid in rep.index.summary_ids for uid in chosen_by_root.get(rep.root, ()))
         )
 
     if any(rep.staging_leftovers and _has_blocked_idx(rep) for rep in reports):
@@ -7109,15 +7675,16 @@ def run_interactive_menu(
         return 1
 
     h_str = f"{args.min_age:g}"
-    has_agy = any(r.kind != "claude" for r in reports)
-    has_claude = any(r.kind == "claude" for r in reports)
+    has_agy = any(r.provider == "antigravity" for r in reports)
+    has_claude = any(r.provider == "claude" for r in reports)
     if claude_loaded is None:
         claude_loaded = has_claude
     # Initial TUI scope priority: explicit --claude arg > saved config.json (local, only when Claude exists) > forks (pure Claude) > off.
+    cli_claude = _resolved_claude_arg(args)
     if init_claude_scope is not None:
         claude_scope = init_claude_scope
-    elif getattr(args, "claude", None) is not None:
-        claude_scope = str(args.claude)
+    elif cli_claude is not None:
+        claude_scope = cli_claude
     elif has_claude or claude_hint_available:
         saved_scope = load_saved_tui_claude_scope()
         if saved_scope is not None:
@@ -7167,7 +7734,7 @@ def run_interactive_menu(
         auto_items = [] if is_remote_ssh_session() else [("auto", tr("act_auto"), tr("act_auto_desc"), ("", auto_stat), True)]
         idx_items = (
             [("summaries", tr("act_idx"), tr("act_idx_desc"), idx_stat, can_act and n_ready > 0)]
-            if snap.any_summaries_db or any(r.kind != "claude" for r in reports)
+            if snap.any_summaries_db or any(r.index is not None for r in reports)
             else []
         )
         return [
@@ -7217,10 +7784,10 @@ def run_interactive_menu(
 
     def note_report_diags(reps: Sequence[ProfileReport]) -> None:
         for rep in reps:
-            if rep.summaries_read_diag:
-                add_diag(rep.summaries_read_diag)
-            if rep.claude_scan_diag:
-                add_diag(rep.claude_scan_diag)
+            if rep.index is not None and rep.index.summaries_read_diag:
+                add_diag(rep.index.summaries_read_diag)
+            if rep.scan_diag:
+                add_diag(rep.scan_diag)
 
     note_report_diags(reports)
 
@@ -7246,8 +7813,8 @@ def run_interactive_menu(
             diag = format_diag(exc)
             add_diag(diag)
             return ProfileReport(
-                CLAUDE_PROFILE_LABEL, c_root, kind="claude",
-                claude_scan_error=str(exc), claude_scan_diag=diag,
+                "claude", CLAUDE_PROFILE_LABEL, c_root,
+                scan_error=str(exc), scan_diag=diag,
             )
 
     def reload_plan() -> None:
@@ -7271,8 +7838,9 @@ def run_interactive_menu(
         chosen: List[SessionRecord], do_prune: bool, only_cleaned: bool
     ) -> Tuple[Optional[CleanupOutcome], Optional[int]]:
         nonlocal cursor, status_notice, executed_any, last_rc
+        idx_mode = "none" if not do_prune else ("only_cleaned" if only_cleaned else "include_orphans")
         outcome = _run_cleanup(
-            t3_home, chosen, prune_summaries=do_prune, prune_only_cleaned=only_cleaned,
+            t3_home, chosen, index_prune_mode=idx_mode,
             skip_lsof=args.skip_lsof, min_age_hours=args.min_age,
             claude_home=getattr(args, "claude_home", None), st=st, tr=tr,
             on_progress=paint_stage,
@@ -7374,7 +7942,7 @@ def run_interactive_menu(
                         try:
                             paint_stage(tr("stage_claude_scan"))
                             c_rep = load_claude_report()
-                            reports = [r for r in reports if r.kind != "claude"] + ([c_rep] if c_rep is not None else [])
+                            reports = [r for r in reports if r.provider != "claude"] + ([c_rep] if c_rep is not None else [])
                             note_report_diags(reports)
                             claude_loaded = True
                         except KeyboardInterrupt:
@@ -7383,7 +7951,7 @@ def run_interactive_menu(
                             break
                         finally:
                             _flush_tty_input()
-                    if getattr(args, "claude", None) is None:
+                    if _resolved_claude_arg(args) is None:
                         save_tui_claude_scope(claude_scope)
                     snap = build_menu_snapshot(reports, claude_scope=claude_scope, has_claude_hint=claude_hint_available)
                     refreshed = build_menu_items()
@@ -7516,7 +8084,7 @@ def run_interactive_menu(
                     t3_home=t3_home,
                     min_age_hours=args.min_age,
                     from_custom=action_key == "custom",
-                    show_profile=sum(1 for r in reports if r.kind != "claude" or claude_scope != "off") > 1,
+                    show_profile=sum(1 for r in reports if r.provider != "claude" or claude_scope != "off") > 1,
                     st=st,
                     tr=tr,
                 )
@@ -7577,9 +8145,9 @@ def confirm_execution(
     if chosen:
         total_bytes = sum(s.size_bytes for s in chosen)
         print("  " + tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))))
-        if any(s.kind == "claude" and s.category == "DELETED" for s in chosen):
+        if any(s.provider == "claude" and s.category == "DELETED" for s in chosen):
             print(f"  {st.yellow('⚠ ' + tr('confirm_claude_del'))}")
-        if any(s.kind == "claude" and s.category == "SUPERSEDED" for s in chosen):
+        if any(s.provider == "claude" and s.category == "SUPERSEDED" for s in chosen):
             print(f"  {st.yellow('⚠ ' + tr('confirm_claude_super'))}")
         for s in chosen:
             print(f"    • {st.dim(s.uuid[:8])}  {pad_left(format_bytes(s.size_bytes), 9)}  {truncate_width(session_title(s, tr), 42)}  {st.dim('[' + s.category + ']')}")
@@ -7599,11 +8167,14 @@ def confirm_execution(
 
 
 def _index_candidates(rep: ProfileReport, cleaned: Set[str], only_cleaned: bool) -> Set[str]:
-    ids = cleaned & rep.summary_ids
+    idx = rep.index
+    if idx is None:
+        return set()
+    ids = cleaned & idx.summary_ids
     if not only_cleaned:
-        ids.update(rep.orphan_summary_ids)
-    disk_ids = rep.disk_ids if (rep.disk_ids or not rep.sessions) else {s.uuid for s in rep.sessions}
-    return ids - rep.active_ids - disk_ids
+        ids.update(idx.orphan_summary_ids)
+    disk_ids = idx.disk_ids if (idx.disk_ids or not rep.sessions) else {s.uuid for s in rep.sessions}
+    return ids - idx.active_ids - disk_ids
 
 
 def _index_jobs(
@@ -7618,16 +8189,17 @@ def _index_jobs(
         for rep in reports:
             if rep.owner_mismatch_error:
                 raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(rep.owner_mismatch_error)))
-        return {rep.acp_dir: rep for rep in reports}
+        return {rep.root: rep for rep in reports}
 
     initial = scan()
     rescan = False
     for path, rep in initial.items():
         here = cleaned.get(path, set())
-        if not rep.summaries_db_exists or (only_cleaned and not here):
+        idx = rep.index
+        if idx is None or not idx.summaries_db_exists or (only_cleaned and not here):
             continue
         ids = _index_candidates(rep, here, only_cleaned)
-        if not ids and not rep.summaries_read_error:
+        if not ids and not idx.summaries_read_error:
             continue
         if not here and len(ids) < min_rows:  # each prune leaves a full database backup in the Trash
             continue
@@ -7640,7 +8212,8 @@ def _index_jobs(
                 ids.clear()
             else:
                 rep = current
-                if not ids and not rep.summaries_read_error:
+                idx = rep.index
+                if not ids and not (idx and idx.summaries_read_error):
                     continue
                 ids.intersection_update(_index_candidates(rep, here, only_cleaned))
         yield rep, sorted(ids), len(initial) > 1
@@ -7649,12 +8222,13 @@ def _index_jobs(
 
 def _index_skip_reason(rep: ProfileReport, tr: Translator) -> Optional[str]:
     profile = sanitize_display_text(rep.profile_name)[:12]
-    if rep.summaries_read_error:
-        return tr("skip_idx_read_err", p=profile, err=sanitize_display_text(rep.summaries_read_error))
+    idx = rep.index
+    if idx is not None and idx.summaries_read_error:
+        return tr("skip_idx_read_err", p=profile, err=sanitize_display_text(idx.summaries_read_error))
     if rep.staging_error:
         return tr("skip_idx_staging_err", p=profile, err=sanitize_message_text(rep.staging_error))
     if rep.staging_leftovers:
-        return tr("skip_idx_staging", p=profile, path=escape_display_path(str(rep.acp_dir.parent / ".t3-clean-staging")))
+        return tr("skip_idx_staging", p=profile, path=escape_display_path(str(rep.root.parent / ".t3-clean-staging")))
     busy, err = _index_usage(rep)
     if busy:
         return tr("skip_idx_busy", p=profile)
@@ -7692,14 +8266,39 @@ def _run_cleanup(
             os.close(lock_fd)
 
 
+def _resolve_index_prune_mode(
+    index_prune_mode: Optional[str],
+    prune_summaries: bool,
+    prune_only_cleaned: bool,
+    prune_min_rows: int,
+) -> str:
+    if index_prune_mode is not None:
+        if index_prune_mode not in INDEX_PRUNE_MODES:
+            raise ValueError(f"invalid index_prune_mode: {index_prune_mode!r}")
+        return index_prune_mode
+    if not prune_summaries:
+        return "none"
+    if prune_only_cleaned:
+        return "only_cleaned"
+    if prune_min_rows > 0:
+        return "auto_min_rows"
+    return "include_orphans"
+
+
 def _run_cleanup_locked(
     t3_home: Path, chosen: List[SessionRecord], *,
-    prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
+    prune_summaries: bool = False, skip_lsof: bool, st: Style, tr: Translator,
     min_age_hours: float = 24.0, prune_only_cleaned: bool = False, prune_min_rows: int = 0,
+    index_prune_mode: Optional[str] = None,
     claude_home: Optional[Path] = None,
+    home_overrides: Optional[Dict[str, Path]] = None,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> CleanupOutcome:
     out = CleanupOutcome()
+    idx_mode = _resolve_index_prune_mode(index_prune_mode, prune_summaries, prune_only_cleaned, prune_min_rows)
+    homes: Dict[str, Optional[Path]] = dict(home_overrides or {})
+    if claude_home is not None and "claude" not in homes:
+        homes["claude"] = claude_home
 
     def notify(stage_key: str) -> None:
         if on_progress is not None:
@@ -7740,38 +8339,11 @@ def _run_cleanup_locked(
         elif isinstance(exc, OwnerMismatchError) and not out.error_diag:
             out.error_diag = format_diag(code="owner")
 
-    agy_chosen = [s for s in chosen if s.kind != "claude"]
-    claude_chosen = [s for s in chosen if s.kind == "claude"]
+    for s in chosen:
+        get_provider_spec(s.provider)
 
-    probe_diags: List[str] = []
-    approved: List[SessionRecord] = []
-    blocked: List[Tuple[SessionRecord, str]] = []
-    if agy_chosen or not claude_chosen:
-        try:
-            if agy_chosen:
-                notify("stage_trash")
-            approved, blocked = reverify_before_execute(
-                t3_home, tr, agy_chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours, diag_out=probe_diags
-            )
-        except KeyboardInterrupt:
-            add_err(tr("err_interrupted"), code=130)
-            return out
-        except ContractError as exc:
-            add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-            return out
-        except Exception as exc:
-            add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
-            return out
-    if probe_diags:
-        out.probe_diag = record_diag(line=probe_diags[0])
-
-    for s, reason in blocked:
-        add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
-
-    any_agy_file_error = False
-    any_claude_file_error = False
+    any_file_error = False
     interrupted = False
-    cleaned_uuids_by_acp: Dict[Path, Set[str]] = {}
     ts = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
 
     def _trash_one_group(
@@ -7779,23 +8351,29 @@ def _run_cleanup_locked(
         group_sessions: List[SessionRecord],
         *,
         multi_profile: bool,
-        kind: str,
+        provider: str,
         prof_tag: str,
-        expected_stats: Optional[Dict[Path, Tuple[int, int, int, int]]] = None,
+        rev: ReverifyResult,
+        cleaned_by_root: Dict[Path, Set[str]],
     ) -> bool:
         nonlocal interrupted
+        pt_warnings: List[str] = []
         try:
             bname = trash_profile_bundle(
                 root_dir, group_sessions, tr, ts=ts, multi_profile=multi_profile,
-                kind=kind, state_db=t3_home / "userdata" / "statev2.sqlite",
-                expected_stats=expected_stats,
+                provider=provider, state_db=t3_home / "userdata" / "statev2.sqlite",
+                expected_stats=rev.expected_stats or None,
+                move_plans=rev.move_plans or None,
+                blob_file_fingerprints=rev.blob_file_fingerprints or None,
+                post_trash_warnings=pt_warnings,
             )
             clean_bname = escape_display_path(bname)
             out.cleaned_count += len(group_sessions)
             out.cleaned_bytes += sum(s.size_bytes for s in group_sessions)
-            if kind != "claude":
-                cleaned_uuids_by_acp.setdefault(root_dir, set()).update(s.uuid for s in group_sessions)
+            cleaned_by_root.setdefault(root_dir, set()).update(s.uuid for s in group_sessions)
             add_ok(tr("trashed_bundle", name=clean_bname), tr("trashed_bundle", name=st.hi(clean_bname)))
+            for w in pt_warnings:
+                add_warn(w)
             return False
         except UncertainTrashError as exc:
             code = 130 if exc.interrupted else 1
@@ -7836,140 +8414,109 @@ def _run_cleanup_locked(
             add_err(tr("trash_profile_failed", p=prof_tag, err=str(exc)))
             return True
 
-    if approved:
-        by_profile: Dict[Path, List[SessionRecord]] = {}
-        for s in approved:
-            by_profile.setdefault(s.acp_dir, []).append(s)
-        multi_profile = len(by_profile) > 1
-        for prof_idx, (acp_dir, prof_sessions) in enumerate(by_profile.items()):
-            prof_tag = sanitize_display_text(acp_dir.parent.name)[:12]
-            if prof_idx > 0:
-                # Re-verify subsequent profiles right before touching disk to close cross-profile TOCTOU gaps.
-                try:
-                    prof_sessions, prof_blocked = reverify_before_execute(
-                        t3_home, tr, prof_sessions, skip_lsof=skip_lsof, min_age_hours=min_age_hours, diag_out=probe_diags
-                    )
-                    if probe_diags and not out.probe_diag:
-                        out.probe_diag = record_diag(line=probe_diags[0])
-                except KeyboardInterrupt:
-                    add_err(tr("err_interrupted"), code=130)
-                    any_agy_file_error = True
-                    interrupted = True
-                    break
-                except ContractError as exc:
-                    add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-                    any_agy_file_error = True
-                    break
-                except Exception as exc:
-                    add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
-                    any_agy_file_error = True
-                    break
-                for s, reason in prof_blocked:
-                    add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
-                if not prof_sessions:
-                    continue
-            if _trash_one_group(acp_dir, prof_sessions, multi_profile=multi_profile, kind="antigravity", prof_tag=prof_tag):
-                any_agy_file_error = True
-                if interrupted or out.exit_code == 2:
-                    break
+    for spec in PROVIDER_SPECS:
+        if interrupted or out.exit_code == 2:
+            break
+        prov_chosen = [s for s in chosen if s.provider == spec.key]
+        want_index = spec.prune_index is not None and idx_mode != "none"
+        if not prov_chosen and not (want_index and idx_mode != "only_cleaned"):
+            continue
 
-    # Finish Antigravity index pruning BEFORE Claude cleanup so Claude errors never block Antigravity indexes.
-    if not interrupted and prune_summaries and (not prune_only_cleaned or any(cleaned_uuids_by_acp.values())):
-        if any_agy_file_error:
-            add_warn(tr("skip_idx_after_err"))
-        else:
+        prov_file_error = False
+        cleaned_by_root: Dict[Path, Set[str]] = {}
+        if prov_chosen:
+            probe_diags: List[str] = []
             try:
-                notify("stage_index_prune")
-                for rep, safe_ids, multi_profile in _index_jobs(
-                    t3_home, cleaned_uuids_by_acp, tr, only_cleaned=prune_only_cleaned,
-                    min_age_hours=min_age_hours, min_rows=prune_min_rows,
-                ):
-                    if not safe_ids and not rep.summaries_read_error:
-                        add_warn(tr("skip_idx_scope", p=sanitize_display_text(rep.profile_name)[:12]))
-                        continue
-                    reason = _index_skip_reason(rep, tr)
-                    if reason:
-                        add_warn(reason)
-                        if rep.summaries_read_diag:
-                            record_diag(line=rep.summaries_read_diag)
-                            if " | idx_schema" in rep.summaries_read_diag and not out.contract_diag:
-                                out.contract_diag = rep.summaries_read_diag
-                        continue
-                    try:
-                        removed_rows, removed_proto, backup_name = prune_summaries_db(
-                            rep.acp_dir, safe_ids, cleaned_ids=cleaned_uuids_by_acp.get(rep.acp_dir),
-                            multi_profile=multi_profile, tr=tr,
-                        )
-                        out.pruned_rows += removed_rows
-                        if removed_proto > 0:
-                            add_ok(tr("pruned_rows_with_proto", n=removed_rows, p=removed_proto))
-                        else:
-                            add_ok(tr("pruned_rows", n=removed_rows))
-                        if backup_name:
-                            clean_bak = escape_display_path(backup_name)
-                            out.stdout_lines.append(f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}")
-                            out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
-                    except OwnerMismatchError as exc:
-                        add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-                        break
-                    except ContractError as exc:
-                        out.contract_diag = add_warn(str(exc), full_yellow=True)
-                    except SummariesPruneError as exc:
-                        out.pruned_rows += exc.committed_rows
-                        code = 130 if exc.interrupted else (2 if exc.fail_closed else 1)
-                        add_err(f"conversation_summaries.db: {exc.reason}", code=code)
-                        if exc.backup_name:
-                            clean_bak = escape_display_path(exc.backup_name)
-                            bak_styled = f"    {st.subtle(tr('backup_saved', name=st.hi(clean_bak)))}"
-                            if exc.interrupted or exc.fail_closed:
-                                out.stderr_lines.append(bak_styled)
-                            else:
-                                out.stdout_lines.append(bak_styled)
-                            out.display_items.append(("info", tr("backup_saved", name=clean_bak)))
-                        if exc.interrupted:
-                            interrupted = True
-                            break
-                        if exc.fail_closed:
-                            break
-                    except Exception as exc:
-                        add_err(f"conversation_summaries.db: {exc}")
+                notify("stage_trash")
+                rev = spec.reverify(
+                    t3_home, tr, prov_chosen, skip_lsof=skip_lsof, min_age_hours=min_age_hours,
+                    home_override=homes.get(spec.key), diag_out=probe_diags,
+                )
             except KeyboardInterrupt:
                 add_err(tr("err_interrupted"), code=130)
-                interrupted = True
+                return out
             except ContractError as exc:
                 add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+                return out
             except Exception as exc:
                 add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
-
-    if not interrupted and out.exit_code != 2 and claude_chosen:
-        try:
-            notify("stage_trash")
-            claude_approved, claude_blocked, expected_stats = reverify_claude_before_execute(
-                t3_home, tr, claude_chosen, claude_home=claude_home, min_age_hours=min_age_hours
-            )
-            for s, reason in claude_blocked:
+                prov_file_error = True
+                any_file_error = True
+                rev = ReverifyResult(approved=[], blocked=[])
+            if probe_diags and not out.probe_diag:
+                out.probe_diag = record_diag(line=probe_diags[0])
+            for s, reason in rev.blocked:
                 add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
-            if claude_approved:
-                c_root = claude_approved[0].acp_dir
-                if _trash_one_group(
-                    c_root, claude_approved, multi_profile=False, kind="claude", prof_tag="claude",
-                    expected_stats=expected_stats,
-                ):
-                    any_claude_file_error = True
-        except KeyboardInterrupt:
-            add_err(tr("err_interrupted"), code=130)
-            any_claude_file_error = True
-            interrupted = True
-        except ContractError as exc:
-            add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
-            any_claude_file_error = True
-        except Exception as exc:
-            add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
-            any_claude_file_error = True
 
-    any_file_error = any_agy_file_error or any_claude_file_error
+            if rev.approved:
+                by_root: Dict[Path, List[SessionRecord]] = {}
+                for s in rev.approved:
+                    by_root.setdefault(s.root, []).append(s)
+                multi_profile = len(by_root) > 1
+                for root_idx, (root_dir, root_sessions) in enumerate(by_root.items()):
+                    prof_tag = (
+                        sanitize_display_text(root_dir.parent.name)[:12]
+                        if spec.key == "antigravity" else spec.key
+                    )
+                    cur_rev = rev
+                    if root_idx > 0:
+                        # Re-verify subsequent roots right before touching disk to close cross-profile TOCTOU gaps.
+                        try:
+                            cur_rev = spec.reverify(
+                                t3_home, tr, root_sessions, skip_lsof=skip_lsof, min_age_hours=min_age_hours,
+                                home_override=homes.get(spec.key), diag_out=probe_diags,
+                            )
+                            if probe_diags and not out.probe_diag:
+                                out.probe_diag = record_diag(line=probe_diags[0])
+                        except KeyboardInterrupt:
+                            add_err(tr("err_interrupted"), code=130)
+                            prov_file_error = True
+                            any_file_error = True
+                            interrupted = True
+                            break
+                        except ContractError as exc:
+                            add_err(str(exc), code=2, prefix=st.bold_red("ERROR (fail-closed): "))
+                            prov_file_error = True
+                            any_file_error = True
+                            break
+                        except Exception as exc:
+                            add_err(str(exc), code=1, prefix=st.bold_red("ERROR: "))
+                            prov_file_error = True
+                            any_file_error = True
+                            break
+                        for s, reason in cur_rev.blocked:
+                            add_warn(tr("reverify_blocked", uid=s.uuid[:8], title=session_title(s, tr), reason=reason))
+                        root_sessions = cur_rev.approved
+                        if not root_sessions:
+                            continue
+                    if _trash_one_group(
+                        root_dir, root_sessions, multi_profile=multi_profile,
+                        provider=spec.key, prof_tag=prof_tag, rev=cur_rev,
+                        cleaned_by_root=cleaned_by_root,
+                    ):
+                        prov_file_error = True
+                        any_file_error = True
+                        if interrupted or out.exit_code == 2:
+                            break
+
+        # Complete this provider's index phase only after all its file bundles succeed, before moving to next provider.
+        if (
+            not interrupted and out.exit_code != 2 and want_index
+            and (idx_mode != "only_cleaned" or any(cleaned_by_root.values()))
+        ):
+            if prov_file_error:
+                add_warn(tr("skip_idx_after_err"))
+            elif spec.prune_index is not None:
+                if spec.prune_index(
+                    t3_home, cleaned_by_root, index_prune_mode=idx_mode,
+                    min_age_hours=min_age_hours, st=st, tr=tr, out=out,
+                    notify=notify, add_ok=add_ok, add_warn=add_warn,
+                    add_err=add_err, record_diag=record_diag,
+                ):
+                    interrupted = True
+
     out.failed_stage = "trash" if any_file_error else "index" if out.has_errors else ""
-    if (chosen or not prune_summaries) and not interrupted:
+    if (chosen or idx_mode == "none") and not interrupted:
         out.stdout_lines.append("\n" + tr("done_trash", n=st.hi(str(out.cleaned_count)), sz=st.green(format_bytes(out.cleaned_bytes))))
         out.display_items.append(("ok" if not out.has_errors else "info", tr("done_trash", n=str(out.cleaned_count), sz=format_bytes(out.cleaned_bytes))))
     return out
@@ -7977,12 +8524,15 @@ def _run_cleanup_locked(
 
 def execute_cleanup(
     t3_home: Path, chosen: List[SessionRecord], *,
-    prune_summaries: bool, skip_lsof: bool, st: Style, tr: Translator,
+    prune_summaries: bool = False, skip_lsof: bool, st: Style, tr: Translator,
     min_age_hours: float = 24.0, claude_home: Optional[Path] = None,
+    index_prune_mode: Optional[str] = None,
+    home_overrides: Optional[Dict[str, Path]] = None,
 ) -> int:
     outcome = _run_cleanup(
-        t3_home, chosen, prune_summaries=prune_summaries,
-        skip_lsof=skip_lsof, st=st, tr=tr, min_age_hours=min_age_hours, claude_home=claude_home,
+        t3_home, chosen, prune_summaries=prune_summaries, index_prune_mode=index_prune_mode,
+        skip_lsof=skip_lsof, st=st, tr=tr, min_age_hours=min_age_hours,
+        claude_home=claude_home, home_overrides=home_overrides,
     )
     for line in outcome.stdout_lines:
         print(line)
@@ -8016,12 +8566,79 @@ class AutoSettings:
     unknown: bool = False
     index: bool = True
     claude: str = "off"  # off | forks | deleted | all
+    antigravity_enabled: bool = True
+    antigravity_deleted: bool = True
+    pi_enabled: bool = False
+    pi_deleted: bool = True
 
     def run_times(self) -> List[Tuple[int, int]]:
         # Fixed clock times in both modes: launchd drops elapsed-time intervals that pass during sleep.
         if self.mode == "daily":
             return [(int(self.time[:2]), int(self.time[3:]))]
         return [(h, 0) for h in range(0, 24, self.every)]
+
+    def has_any_active_scope(self) -> bool:
+        agy_on = self.antigravity_enabled and (self.antigravity_deleted or self.superseded or self.unknown or self.index)
+        claude_on = self.claude != "off"
+        pi_on = self.pi_enabled and self.pi_deleted
+        return agy_on or claude_on or pi_on
+
+    def to_v1_dict(self) -> Dict[str, object]:
+        return {
+            "mode": self.mode,
+            "time": self.time,
+            "every": self.every,
+            "ignore_cooldown": self.ignore_cooldown,
+            "superseded": self.superseded,
+            "unknown": self.unknown,
+            "index": self.index,
+            "claude": self.claude,
+        }
+
+    def to_v2_dict(self) -> Dict[str, object]:
+        return {
+            "version": 2,
+            "mode": self.mode,
+            "time": self.time,
+            "every": self.every,
+            "ignore_cooldown": self.ignore_cooldown,
+            "providers": {
+                "antigravity": {
+                    "enabled": self.antigravity_enabled,
+                    "deleted": self.antigravity_deleted,
+                    "superseded": self.superseded,
+                    "unknown": self.unknown,
+                    "index": self.index,
+                },
+                "claude": {
+                    "enabled": self.claude != "off",
+                    "deleted": self.claude in ("deleted", "all"),
+                    "superseded": self.claude in ("forks", "all"),
+                },
+                "pi": {
+                    "enabled": self.pi_enabled,
+                    "deleted": self.pi_deleted,
+                },
+            },
+        }
+
+
+_AUTO_V1_FIELD_TYPES: Dict[str, type] = {
+    "mode": str,
+    "time": str,
+    "every": int,
+    "ignore_cooldown": bool,
+    "superseded": bool,
+    "unknown": bool,
+    "index": bool,
+    "claude": str,
+}
+_AUTO_V2_TOP_KEYS: Set[str] = {"version", "mode", "time", "every", "ignore_cooldown", "providers"}
+_AUTO_V2_PROVIDER_KEYS: Dict[str, Set[str]] = {
+    "antigravity": {"enabled", "deleted", "superseded", "unknown", "index"},
+    "claude": {"enabled", "deleted", "superseded"},
+    "pi": {"enabled", "deleted"},
+}
 
 
 def _auto_config_dir() -> Path:
@@ -8054,20 +8671,77 @@ def _write_auto_json(name: str, data: dict) -> None:
 
 
 def load_auto_settings(config_dir: Path) -> AutoSettings:
-    """Load the saved settings; tolerates missing optional claude field (default 'off') while rejecting unknown ones."""
+    """Decode v1 (7/8 fields) or strict v2 schedule.json; fail-closed on unknown/corrupt fields or zero active scope."""
     try:
         raw = json.loads((config_dir / "schedule.json").read_text(encoding="utf-8"))
     except RecursionError as exc:
         raise ValueError("deeply nested json") from exc
-    default = AutoSettings()
     if not isinstance(raw, dict):
         raise ValueError("unexpected fields")
+
+    if "version" in raw:
+        if type(raw.get("version")) is not int or raw["version"] != 2:
+            raise ValueError("unsupported schedule version")
+        if set(raw) != _AUTO_V2_TOP_KEYS:
+            raise ValueError("unexpected fields")
+        if (
+            type(raw["mode"]) is not str
+            or type(raw["time"]) is not str
+            or type(raw["every"]) is not int
+            or type(raw["ignore_cooldown"]) is not bool
+            or not isinstance(raw["providers"], dict)
+        ):
+            raise ValueError("unexpected value type")
+        if (
+            raw["mode"] not in ("daily", "interval")
+            or raw["every"] not in AUTO_INTERVALS
+            or not AUTO_TIME_RE.fullmatch(raw["time"])
+        ):
+            raise ValueError("unexpected value")
+        provs = raw["providers"]
+        if set(provs) != set(_AUTO_V2_PROVIDER_KEYS):
+            raise ValueError("unexpected provider keys")
+        for pkey, req_keys in _AUTO_V2_PROVIDER_KEYS.items():
+            pcfg = provs[pkey]
+            if not isinstance(pcfg, dict) or set(pcfg) != req_keys:
+                raise ValueError(f"unexpected {pkey} fields")
+            if any(type(v) is not bool for v in pcfg.values()):
+                raise ValueError(f"unexpected {pkey} value type")
+        agy = provs["antigravity"]
+        cld = provs["claude"]
+        pi_c = provs["pi"]
+        if pi_c["enabled"] and "pi" not in PROVIDER_BY_KEY:
+            raise ValueError("pi provider is not supported in this version")
+        if cld["enabled"] and not (cld["deleted"] or cld["superseded"]):
+            raise ValueError("claude enabled with empty scope")
+        if cld["enabled"]:
+            c_scope = "all" if (cld["deleted"] and cld["superseded"]) else ("deleted" if cld["deleted"] else "forks")
+        else:
+            c_scope = "off"
+        cfg = AutoSettings(
+            mode=raw["mode"],
+            time=raw["time"],
+            every=raw["every"],
+            ignore_cooldown=raw["ignore_cooldown"],
+            superseded=agy["superseded"],
+            unknown=agy["unknown"],
+            index=agy["index"],
+            claude=c_scope,
+            antigravity_enabled=agy["enabled"],
+            antigravity_deleted=agy["deleted"],
+            pi_enabled=pi_c["enabled"],
+            pi_deleted=pi_c["deleted"],
+        )
+        if not cfg.has_any_active_scope():
+            raise ValueError("no active scope enabled")
+        return cfg
+
     normalized = dict(raw)
     if "claude" not in normalized:
         normalized["claude"] = "off"
-    if set(normalized) != set(vars(default)):
+    if set(normalized) != set(_AUTO_V1_FIELD_TYPES):
         raise ValueError("unexpected fields")
-    if any(type(normalized[k]) is not type(v) for k, v in vars(default).items()):
+    if any(type(normalized[k]) is not t for k, t in _AUTO_V1_FIELD_TYPES.items()):
         raise ValueError("unexpected value type")
     if (
         normalized["mode"] not in ("daily", "interval")
@@ -8245,6 +8919,8 @@ def enable_auto_clean(
     """Save the settings and (re)register the job; a failure restores the previous job and settings."""
     if (Path(__file__).resolve().parent / ".git").exists():
         raise RuntimeError(tr("auto_err_git"))
+    if not settings.has_any_active_scope():
+        raise ValueError("at least one provider scope must be enabled")
     verify_t3_contract(t3_home / "userdata")
     pinned_claude: Optional[Path] = None
     if settings.claude != "off" or claude_home is not None:
@@ -8264,7 +8940,7 @@ def enable_auto_clean(
         for path, data in zip(files, _auto_job_contents(settings, command)):
             path.parent.mkdir(parents=True, exist_ok=True)
             _replace_file(path, data)
-        _write_auto_json("schedule.json", vars(settings))
+        _write_auto_json("schedule.json", settings.to_v1_dict())
         _start_auto_job()
     except BaseException as exc:
         lost = ""
@@ -8352,16 +9028,21 @@ def run_auto_clean(
             last["state"], code, new_diag = "settings", 2, format_diag(code="settings")
             return code
         min_age = 0.0 if cfg.ignore_cooldown else 24.0
-        state, reports = build_plan(
-            t3_home, include_superseded=cfg.superseded, include_unknown=cfg.unknown,
-            min_age_hours=min_age, skip_lsof=False,
-        )
-        agy_reports = list(reports)
+        state_db, state = _open_verified_t3_state(t3_home / "userdata")
+        reports: List[ProfileReport] = []
+        agy_reports: List[ProfileReport] = []
+        if cfg.antigravity_enabled:
+            _, agy_reports = build_plan(
+                t3_home, include_deleted=cfg.antigravity_deleted,
+                include_superseded=cfg.superseded, include_unknown=cfg.unknown,
+                min_age_hours=min_age, skip_lsof=False, state=state, state_db=state_db,
+            )
+            reports.extend(agy_reports)
         claude_issue_diag = ""
         if cfg.claude != "off":
             try:
                 c_rep, _ = build_claude_plan(
-                    t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
+                    t3_home, state=state, state_db=state_db,
                     claude_home=claude_home, claude_scope=cfg.claude,
                     min_age_hours=min_age, strict_circuit_breaker=True, tr=tr,
                 )
@@ -8372,7 +9053,7 @@ def run_auto_clean(
                             last["state"], code, new_diag = "refused", 2, claude_issue_diag
                             return code
                     else:
-                        if c_rep.claude_probe_failed:
+                        if c_rep.probe_failed:
                             claude_issue_diag = format_diag(code="claude_probe")
                         reports.append(c_rep)
             except Exception as exc:
@@ -8385,22 +9066,28 @@ def run_auto_clean(
             last["state"], code = "refused", 2
             new_diag = format_diag(code="owner" if any(rep.owner_mismatch_error for rep in agy_reports) else "probe")
             return code
+        idx_mode = "auto_min_rows" if (cfg.antigravity_enabled and cfg.index) else "none"
         out = _run_cleanup(
             t3_home, [s for rep in reports for s in rep.sessions if s.selected],
-            prune_summaries=cfg.index, prune_min_rows=AUTO_INDEX_MIN_ROWS, skip_lsof=False,
+            index_prune_mode=idx_mode, skip_lsof=False,
             min_age_hours=min_age, claude_home=claude_home, st=st, tr=tr,
         )
         code = out.exit_code
         last.update(sessions=out.cleaned_count, bytes=out.cleaned_bytes, rows=out.pruned_rows)
-        schema_diag = next((r.summaries_read_diag for r in reports if r.summaries_read_diag and " | idx_schema" in r.summaries_read_diag), "")
+        schema_diag = next(
+            (r.index.summaries_read_diag for r in reports if r.index is not None and r.index.summaries_read_diag and " | idx_schema" in r.index.summaries_read_diag),
+            "",
+        )
         if out.lock_busy:
             last["state"], new_diag = "busy", claude_issue_diag
         elif code == 0 and (out.contract_diag or schema_diag):
             last["state"], new_diag = "contract", out.contract_diag or schema_diag
-        elif code == 0 and (claude_issue_diag or any(rep.staging_blocked or rep.summaries_read_error for rep in reports)):
+        elif code == 0 and (claude_issue_diag or any(rep.staging_blocked or (rep.index is not None and rep.index.summaries_read_error) for rep in reports)):
             last["state"] = "attention"  # blocks index pruning or Claude until the user inspects it
-            new_diag = claude_issue_diag or next((r.summaries_read_diag for r in reports if r.summaries_read_diag), "") or format_diag(
-                code="staging" if any(r.staging_blocked for r in reports) else "idx_read"
+            new_diag = (
+                claude_issue_diag
+                or next((r.index.summaries_read_diag for r in reports if r.index is not None and r.index.summaries_read_diag), "")
+                or format_diag(code="staging" if any(r.staging_blocked for r in reports) else "idx_read")
             )
         elif code == 0:
             last["state"] = "partial" if out.has_warnings else "done"
@@ -8514,10 +9201,30 @@ def run_schedule_command(
 ) -> int:
     if action == "run":
         return run_auto_clean(t3_home, st, tr, claude_home=claude_home)
-    settings = _auto_settings_or_none(read_auto_job().config_dir)
+    job_cfg_dir = read_auto_job().config_dir
+    target_cfg_dir = _auto_config_dir()
+    settings = _auto_settings_or_none(job_cfg_dir)
     try:
         if action == "on":
-            settings = settings or AutoSettings()
+            # Never overwrite an existing corrupt schedule.json in either the registered job dir or target dir.
+            checked_dirs: List[Path] = []
+            for cdir in (job_cfg_dir, target_cfg_dir):
+                if cdir not in checked_dirs:
+                    checked_dirs.append(cdir)
+            loaded_existing: Optional[AutoSettings] = None
+            for cdir in checked_dirs:
+                sched_file = cdir / "schedule.json"
+                if sched_file.exists() or sched_file.is_symlink():
+                    try:
+                        parsed = load_auto_settings(cdir)
+                    except (OSError, ValueError) as exc:
+                        raise ContractError(
+                            f"Refusing to overwrite invalid schedule settings at {escape_display_path(str(sched_file))}: {exc}",
+                            diag=format_diag(code="settings"),
+                        ) from exc
+                    if loaded_existing is None:
+                        loaded_existing = parsed
+            settings = loaded_existing or AutoSettings()
             enable_auto_clean(settings, t3_home, tr, claude_home=claude_home)
             print(f"{st.green('✓')} {tr('auto_saved', when=_auto_when(settings, tr))}")
             for key in ("auto_note_trash", "auto_note_usage"):
@@ -8526,7 +9233,7 @@ def run_schedule_command(
             disable_auto_clean()
             print(f"{st.green('✓')} {tr('auto_stopped')}")
             return 0
-    except (ContractError, OSError, RuntimeError, sqlite3.Error) as exc:
+    except (ContractError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         return _print_cli_err(exc, st, tr, msg="" if isinstance(exc, ContractError) else tr("auto_err", err=str(exc)))
     job = read_auto_job()
     if action == "status":
@@ -10205,8 +10912,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--apply", action="store_true", help="Execute cleanup directly from the CLI (prompts unless -y is set).")
     parser.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt in --apply CLI mode.")
     parser.add_argument(
-        "--claude", choices=("forks", "deleted", "all"), default=None,
-        help="Also include T3-created Claude Code sessions in addition to Antigravity (forks: old compaction chains only; deleted: deleted threads only; all: both).",
+        "--enable", action="append", choices=tuple(s.key for s in PROVIDER_SPECS), default=None,
+        help="Explicitly enable a provider for this run (repeatable; e.g. --enable claude).",
+    )
+    parser.add_argument(
+        "--disable", action="append", choices=tuple(s.key for s in PROVIDER_SPECS), default=None,
+        help="Explicitly disable a provider for this run without scanning it (repeatable; e.g. --disable antigravity).",
+    )
+    parser.add_argument(
+        "--claude", action="append", choices=("off", "forks", "deleted", "all"), default=None,
+        help="Include or disable T3-created Claude Code sessions (forks: old compaction chains; deleted: deleted threads; all: both; off: disable).",
     )
     parser.add_argument("--include-superseded", action="store_true", help="In CLI mode, also include superseded Antigravity segments of live threads.")
     parser.add_argument("--include-unknown", action="store_true", help="In CLI mode, also include unreferenced UNKNOWN Antigravity sessions (use with caution).")
@@ -10220,6 +10935,96 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all active protected sessions.")
     return parser
+
+
+def _resolved_claude_arg(args: argparse.Namespace) -> Optional[str]:
+    raw = getattr(args, "claude", None)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return raw
+    vals = list(raw)
+    return vals[-1] if vals else None
+
+
+def resolve_cli_provider_access(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    *,
+    is_tui: bool,
+    claude_home: Optional[Path] = None,
+) -> Dict[str, ProviderAccess]:
+    """Validate CLI provider flags/conflicts (exits 2 on conflict) and produce per-provider ProviderAccess."""
+    enabled_set = set(getattr(args, "enable", None) or ())
+    disabled_set = set(getattr(args, "disable", None) or ())
+    both = sorted(enabled_set & disabled_set)
+    if both:
+        parser.error(f"Cannot combine --enable and --disable for the same provider(s): {', '.join(both)}.")
+
+    raw_claude = getattr(args, "claude", None)
+    claude_vals = ([raw_claude] if isinstance(raw_claude, str) else list(raw_claude or ()))
+    unique_claude = set(claude_vals)
+    if len(unique_claude) > 1:
+        parser.error(f"Conflicting --claude values: {', '.join(claude_vals)}.")
+    claude_val = next(iter(unique_claude)) if unique_claude else None
+
+    if claude_val == "off" and "claude" in enabled_set:
+        parser.error("--enable claude cannot be combined with --claude off.")
+    if "claude" in disabled_set and claude_val in ("forks", "deleted", "all"):
+        parser.error(f"--disable claude cannot be combined with --claude {claude_val}.")
+    if "antigravity" in disabled_set and (args.include_superseded or args.include_unknown or args.prune_summaries):
+        parser.error("--disable antigravity cannot be combined with --include-superseded, --include-unknown, or --prune-summaries.")
+
+    agy_explicit_disable = "antigravity" in disabled_set
+    agy_apply = not agy_explicit_disable
+    agy_scopes_set: Set[str] = set()
+    if agy_apply:
+        agy_scopes_set.add("deleted")
+        if args.include_superseded:
+            agy_scopes_set.add("superseded")
+        if args.include_unknown:
+            agy_scopes_set.add("unknown")
+        if args.prune_summaries:
+            agy_scopes_set.add("index")
+
+    claude_explicit_disable = ("claude" in disabled_set) or (claude_val == "off")
+    if claude_explicit_disable:
+        claude_apply = False
+        claude_scopes: FrozenSet[str] = frozenset()
+    elif claude_val is not None:
+        claude_apply = True
+        claude_scopes = _claude_str_to_scopes(claude_val)
+    elif "claude" in enabled_set:
+        claude_apply = True
+        claude_scopes = CLAUDE_SPEC.default_enable_scopes
+    else:
+        claude_apply = False
+        claude_scopes = frozenset()
+
+    if args.apply and not agy_apply and not claude_apply:
+        parser.error("--apply requires at least one enabled provider.")
+
+    agy_scan = not agy_explicit_disable
+    if is_tui:
+        claude_scan = claude_apply
+    else:
+        claude_scan = (not claude_explicit_disable) and (args.dry_run or (not args.apply) or claude_apply)
+
+    return {
+        "antigravity": ProviderAccess(
+            scan=agy_scan,
+            apply=agy_apply,
+            explicit_disable=agy_explicit_disable,
+            scopes=frozenset(agy_scopes_set),
+        ),
+        "claude": ProviderAccess(
+            scan=claude_scan,
+            apply=claude_apply,
+            explicit_disable=claude_explicit_disable,
+            scopes=claude_scopes,
+            home_override=claude_home,
+        ),
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -10239,6 +11044,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--update cannot be combined with -n/--dry-run, --apply, or -i/--interactive.")
     if args.schedule is not None and (
         args.update or args.ssh is not None or args.dry_run or args.apply or args.interactive or args.yes
+        or args.enable is not None or args.disable is not None
         or args.claude is not None or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
     ):
         parser.error("--schedule can only be combined with --t3-home, --claude-home, --lang and --no-color.")
@@ -10248,6 +11054,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--remote-python can only be used with --ssh.")
     if args.dry_run and (args.apply or args.interactive):
         parser.error("--dry-run (-n) cannot be combined with --apply or --interactive (-i).")
+
+    is_tui = args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty())
+    claude_home = args.claude_home.expanduser() if args.claude_home is not None else None
+    if args.schedule is None and not args.update:
+        access_map = resolve_cli_provider_access(args, parser, is_tui=is_tui, claude_home=claude_home)
+    else:
+        access_map = {}
 
     if args.ssh is not None:
         target, remote_python, forward_argv = _strip_ssh_argv(raw_argv, parser)
@@ -10261,57 +11074,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.update:
         return run_self_update(st, tr)
     t3_home = (args.t3_home if args.t3_home is not None else default_t3_home()).expanduser()
-    claude_home = args.claude_home.expanduser() if args.claude_home is not None else None
 
     if args.schedule is not None:
         return run_schedule_command(args.schedule, t3_home, st, tr, claude_home=claude_home)
 
-    is_tui = args.interactive or (not args.apply and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty())
     probe_index = is_tui or args.prune_summaries or (not args.skip_lsof) or args.include_superseded or args.include_unknown
 
     try:
-        state, reports = build_plan(
-            t3_home, include_superseded=args.include_superseded,
-            include_unknown=args.include_unknown, min_age_hours=args.min_age,
-            skip_lsof=args.skip_lsof, probe_index=probe_index,
-        )
-        has_claude_hint = _state_has_claude(state) or (claude_home is not None)
-        claude_scope_cli = args.claude or "off"
-        init_tui_scope = "off"
         if is_tui:
-            if args.claude is not None:
-                init_tui_scope = args.claude
+            state_db, state = _open_verified_t3_state(t3_home / "userdata")
+            agy_reports: List[ProfileReport] = []
+            if access_map["antigravity"].scan:
+                agy_reports = ANTIGRAVITY_SPEC.scan(
+                    t3_home, state, state_db, access_map["antigravity"],
+                    min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
+                    probe_index=probe_index, tr=tr,
+                )
+            has_claude_hint = _state_has_claude(state) or (claude_home is not None)
+            claude_access = access_map["claude"]
+            if claude_access.explicit_disable:
+                init_tui_scope = "off"
+            elif claude_access.apply:
+                init_tui_scope = _claude_scopes_to_str(claude_access.scopes)
             elif has_claude_hint:
                 saved_scope = load_saved_tui_claude_scope()
                 if saved_scope is not None:
                     init_tui_scope = saved_scope
-                elif not reports:
+                elif not agy_reports:
                     init_tui_scope = "forks"
                 else:
                     init_tui_scope = "off"
             else:
                 init_tui_scope = "off"
-        scan_claude = (init_tui_scope != "off") if is_tui else (args.dry_run or (not args.apply) or (claude_scope_cli != "off"))
-        if scan_claude:
-            try:
-                c_rep, _ = build_claude_plan(
-                    t3_home, state=state, state_db=t3_home / "userdata" / "statev2.sqlite",
-                    claude_home=claude_home,
-                    claude_scope=("all" if is_tui else claude_scope_cli),
-                    min_age_hours=args.min_age,
-                    strict_circuit_breaker=(args.apply and claude_scope_cli != "off"),
-                    tr=tr,
+            scan_claude = init_tui_scope != "off"
+            reports = list(agy_reports)
+            if scan_claude:
+                tui_claude_access = ProviderAccess(
+                    scan=True, apply=False, explicit_disable=False,
+                    scopes=frozenset({"deleted", "superseded"}), home_override=claude_home,
                 )
-            except Exception as exc:
-                if args.apply and claude_scope_cli != "off":
-                    raise
-                c_root = _safe_claude_fallback_root(claude_home)
-                c_rep = ProfileReport(
-                    CLAUDE_PROFILE_LABEL, c_root, kind="claude",
-                    claude_scan_error=str(exc), claude_scan_diag=format_diag(exc),
+                reports.extend(
+                    CLAUDE_SPEC.scan(
+                        t3_home, state, state_db, tui_claude_access,
+                        min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
+                        probe_index=probe_index, tr=tr,
+                    )
                 )
-            if c_rep is not None:
-                reports.append(c_rep)
+        else:
+            state, reports = scan_providers(
+                t3_home, access_map,
+                min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
+                probe_index=probe_index, tr=tr,
+            )
+            has_claude_hint = _state_has_claude(state) or (claude_home is not None)
+            init_tui_scope = "off"
+            scan_claude = access_map["claude"].scan
     except Exception as exc:
         return _print_cli_err(exc, st, tr)
 
@@ -10328,13 +11145,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     for rep in reports:
+        if not access_map.get(rep.provider, ProviderAccess(False, False, True, frozenset())).apply:
+            continue
         if rep.owner_mismatch_error:
             print(
                 f"\n{st.bold_red('ERROR (fail-closed): ')}{tr('err_owner_mismatch_apply', err=sanitize_display_text(rep.owner_mismatch_error))}",
                 file=sys.stderr,
             )
             return 2
+        if rep.scan_error:
+            print(
+                f"\n{st.bold_red('ERROR (fail-closed): ')}{sanitize_message_text(rep.scan_error)}",
+                file=sys.stderr,
+            )
+            return 2
     for rep in reports:
+        if not access_map.get(rep.provider, ProviderAccess(False, False, True, frozenset())).apply:
+            continue
         if rep.lsof_error and not args.skip_lsof:
             print(
                 f"\n{st.bold_red('ERROR: ')}{tr('err_open_check_apply', err=sanitize_display_text(rep.lsof_error))}",
@@ -10343,21 +11170,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  {st.dim(tr('diag_copy', line=format_diag(code='probe')))}", file=sys.stderr)
             return 2
 
-    chosen = [s for rep in reports for s in rep.sessions if s.selected]
+    chosen = [
+        s for rep in reports
+        if access_map.get(rep.provider, ProviderAccess(False, False, True, frozenset())).apply
+        for s in rep.sessions if s.selected
+    ]
     est_orphans = 0
     cli_idx_skips: List[str] = []
     if args.prune_summaries:
         snap_cli = build_menu_snapshot(reports)
         est_orphans = estimate_pruned_summaries(reports, chosen, allowed_acps=snap_cli.ready_acps)
-        chosen_by_acp: Dict[Path, Set[str]] = {}
+        chosen_by_root: Dict[Path, Set[str]] = {}
         for s in chosen:
-            if s.kind != "claude":
-                chosen_by_acp.setdefault(s.acp_dir, set()).add(s.uuid)
+            if s.provider == "antigravity":
+                chosen_by_root.setdefault(s.root, set()).add(s.uuid)
         for rep in reports:
-            if rep.kind == "claude":
+            if rep.index is None:
                 continue
-            has_chosen_row = any(uid in rep.summary_ids for uid in chosen_by_acp.get(rep.acp_dir, ()))
-            if not rep.orphan_summary_ids and not rep.summaries_read_error and not has_chosen_row:
+            has_chosen_row = any(uid in rep.index.summary_ids for uid in chosen_by_root.get(rep.root, ()))
+            if not rep.index.orphan_summary_ids and not rep.index.summaries_read_error and not has_chosen_row:
                 continue
             reason = _index_skip_reason(rep, tr)
             if reason:
@@ -10380,8 +11211,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(tr("cancelled"))
         return 0
 
+    idx_mode = "include_orphans" if args.prune_summaries else "none"
     return execute_cleanup(
-        t3_home, chosen, prune_summaries=args.prune_summaries,
+        t3_home, chosen, index_prune_mode=idx_mode,
         skip_lsof=args.skip_lsof, min_age_hours=args.min_age, claude_home=claude_home, st=st, tr=tr,
     )
 

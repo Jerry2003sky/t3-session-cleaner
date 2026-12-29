@@ -488,7 +488,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
         by_id = {s.uuid: s for s in reps[0].sessions}
         self.assertEqual(by_id["11111111-1111-1111-1111-222222222222"].category, "ACTIVE")
-        self.assertEqual(len(reps[0].orphan_summary_ids), 2)
+        self.assertEqual(len(reps[0].index.orphan_summary_ids), 2)
         chosen = [s for s in reps[0].sessions if s.selected]
         self.assertEqual(len(chosen), 2)
         self.assertEqual(mod.estimate_pruned_summaries(reps, []), 2)
@@ -1534,7 +1534,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         sconn2.close()
 
         _, reps = mod.build_plan(t, include_superseded=False, include_unknown=True, min_age_hours=24, skip_lsof=True)
-        self.assertEqual(set(reps[0].orphan_summary_ids), {u_del, u_del_sub, u_sup, u_shell})
+        self.assertEqual(set(reps[0].index.orphan_summary_ids), {u_del, u_del_sub, u_sup, u_shell})
         chosen = [s for s in reps[0].sessions if s.selected]
         self.assertEqual([s.uuid for s in chosen], [u_unk_disk])
         self.assertEqual(mod.estimate_pruned_summaries(reps, chosen), 5)
@@ -1567,7 +1567,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         c_nc.commit()
         c_nc.close()
         _, reps_nc = mod.build_plan(t_nocol, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
-        self.assertEqual(reps_nc[0].orphan_summary_ids, [])
+        self.assertEqual(reps_nc[0].index.orphan_summary_ids, [])
 
     def test_r19_rollback_skips_conflicting_uuid_group_preserving_wal(self):
         t = self.root / "t_r19"
@@ -1808,15 +1808,22 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         # (6) build_menu_snapshot treats index_visibility_error as busy/unverified
         rep_lsof_err = mod.ProfileReport(
-            profile_name="aaaa", acp_dir=acps7[0], index_visibility_error="lsof failed", proc_checked=True
+            provider="antigravity", profile_name="aaaa", root=acps7[0],
+            index=mod.AntigravityIndexState(index_visibility_error="lsof failed", proc_checked=True),
         )
         self.assertTrue(mod.build_menu_snapshot([rep_lsof_err]).profiles_busy)
 
         # (7) General Exception during reverify returns 1 without traceback
         out11, err11 = io.StringIO(), io.StringIO()
+        dummy_s = mod.SessionRecord(
+            provider="antigravity", profile_name="aaaa", root=acps7[0],
+            native_id="22222222-2222-2222-2222-222222222222",
+            uuid="22222222-2222-2222-2222-222222222222", category="DELETED",
+            detail="demo", display_title="demo", paths=[], size_bytes=1024, latest_mtime=0.0,
+        )
         with mock.patch.object(mod, "reverify_before_execute", side_effect=RuntimeError("boom")):
             with redirect_stdout(out11), redirect_stderr(err11):
-                rc11 = mod.execute_cleanup(t_r07, [], prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
+                rc11 = mod.execute_cleanup(t_r07, [dummy_s], prune_summaries=False, skip_lsof=True, st=mod.Style(False), tr=mod.Translator("en"))
         self.assertEqual(rc11, 1)
         self.assertNotIn("Traceback", err11.getvalue())
         self.assertIn("boom", err11.getvalue())
@@ -2772,7 +2779,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             _, reps_locked = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
             locked_ids = {s.uuid for s in reps_locked[0].sessions if s.locked}
             self.assertEqual(locked_ids, {u_open, u_cwd})
-            self.assertTrue(reps_locked[0].summaries_open)
+            self.assertTrue(reps_locked[0].index.summaries_open)
             self.assertEqual([s for s in reps_locked[0].sessions if s.selected], [])
 
         # Removing other PIDs clears busy state while self PID still exists; session becomes selectable again.
@@ -3153,7 +3160,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 os.environ, {"T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False
             ):
                 _, reps = mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
-                self.assertIn("invisible process", reps[0].index_visibility_error or "")
+                self.assertIn("invisible process", reps[0].index.index_visibility_error or "")
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = mod.execute_cleanup(
@@ -3208,7 +3215,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             clear=False,
         ):
             _, reps_nl = mod.build_plan(t_nolock, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
-            self.assertIsNotNone(reps_nl[0].index_visibility_error)
+            self.assertIsNotNone(reps_nl[0].index.index_visibility_error)
             self.assertIsNone(reps_nl[0].lsof_error)
             chosen_nl = [s for s in reps_nl[0].sessions if s.selected]
             self.assertEqual(len(chosen_nl), 1)
@@ -3443,7 +3450,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             os.environ, {"T3_CLEAN_PROC_ROOT": str(missing_proc)}, clear=False
         ):
             _, reps_p = mod.build_plan(t_proc, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
-            self.assertFalse(reps_p[0].summaries_open)
+            self.assertFalse(reps_p[0].index.summaries_open)
             self.assertIsNotNone(reps_p[0].lsof_error)
             snap_p = mod.build_menu_snapshot(reps_p)
             self.assertFalse(snap_p.profiles_in_use)
@@ -3461,7 +3468,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 _, reps_unv_lock = mod.build_plan(t_proc, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
                 snap_unv_lock = mod.build_menu_snapshot(reps_unv_lock)
                 self.assertFalse(snap_unv_lock.profiles_in_use)
-                self.assertIsNotNone(reps_unv_lock[0].index_visibility_error)
+                self.assertIsNotNone(reps_unv_lock[0].index.index_visibility_error)
                 self.assertEqual(mod.can_prune_summaries_now(reps_unv_lock, snap_unv_lock, [], only_cleaned=False), (False, 1, "unverified"))
             finally:
                 self._stop_holder(holder)
@@ -4047,8 +4054,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                 t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False
             )
             self.assertIn("lsof not found", reps_missing[0].lsof_error or "")
-            self.assertTrue(reps_missing[0].proc_checked)
-            self.assertIn("ps not found", reps_missing[0].proc_error or "")
+            self.assertTrue(reps_missing[0].index.proc_checked)
+            self.assertIn("ps not found", reps_missing[0].index.proc_error or "")
             self.assertTrue(mod.build_menu_snapshot(reps_missing).profiles_busy)
 
         with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
@@ -4369,7 +4376,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(by_uid_s[u_shared_act].category, "ACTIVE")
         self.assertEqual(by_uid_s[u_shared_del].category, "DELETED")
         self.assertEqual(by_uid_s[u_unknown].category, "UNKNOWN")
-        self.assertIn(u_sup_orphan_idx, reps_s[0].orphan_summary_ids)
+        self.assertIn(u_sup_orphan_idx, reps_s[0].index.orphan_summary_ids)
 
         # Recent superseded subagent respects cooldown on --include-superseded unless --min-age 0 is passed.
         now_ts = time.time()
@@ -6219,7 +6226,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                 os.dup2(s_cf, 0)
                 os.dup2(s_cf, 1)
                 fake_sess = mod.SessionRecord(
-                    profile_name="p0", acp_dir=t,
+                    provider="antigravity", profile_name="p0", root=t,
+                    native_id="22222222-2222-2222-2222-222222222222",
                     uuid="22222222-2222-2222-2222-222222222222", category="DELETED",
                     detail="demo", display_title="demo", paths=[], size_bytes=1024, latest_mtime=0.0,
                 )
@@ -7524,8 +7532,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertNotIn("Stale index: clean", p0_section)
 
         _, reps_bad = mod.build_plan(t, include_superseded=False, include_unknown=True, min_age_hours=24, skip_lsof=True)
-        self.assertIsNotNone(reps_bad[0].summaries_read_error)
-        self.assertIsNone(reps_bad[1].summaries_read_error)
+        self.assertIsNotNone(reps_bad[0].index.summaries_read_error)
+        self.assertIsNone(reps_bad[1].index.summaries_read_error)
         bad_p0 = {s.uuid: s for s in reps_bad[0].sessions}
         bad_p1 = {s.uuid: s for s in reps_bad[1].sessions}
         self.assertEqual(bad_p0[u_sub_only_idx].category, "UNKNOWN")
@@ -7766,7 +7774,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(mod.reverify_before_execute(t, tr, chosen, skip_lsof=True)[0], chosen)
-        with mock.patch.object(mod, "inspect_owner_mismatch", side_effect=lambda db, path: "wrong uid" if path == second else None):
+        with mock.patch.object(mod, "inspect_owner_mismatch", side_effect=lambda db, path, **_kw: "wrong uid" if path == second else None):
             with self.assertRaises(mod.OwnerMismatchError):
                 mod.reverify_before_execute(t, tr, chosen, skip_lsof=True)
         (second / "conversations" / f"{child}.db").unlink()
@@ -8635,7 +8643,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertIn(protected_u, state.active_uuids)
             self.assertNotIn(protected_u, state.deleted_uuids)
             self.assertNotIn(protected_u, state.superseded_uuids)
-            self.assertNotIn(protected_u, reps[0].orphan_summary_ids)
+            self.assertNotIn(protected_u, reps[0].index.orphan_summary_ids)
 
         old_ts = time.time() - 72 * 3600
         for uid in (u_ambig_live_att, u_ambig_del_att, u_conflict_del, u_substr_del, u_settings_mapped, u_settings_conflict):
@@ -9044,7 +9052,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         # (1) _index_usage short-circuits ps when summaries_open is True while preserving lsof error.
         t = self.root / "t_linux_batch"
         acps, del_ids = make_fixture(t, del_sizes=(512,), multi_profile=True)
-        rep_busy = mod.ProfileReport("p0", acps[0], summaries_open=True, lsof_error="kept lsof err")
+        rep_busy = mod.ProfileReport(
+            "antigravity", "p0", acps[0], lsof_error="kept lsof err",
+            index=mod.AntigravityIndexState(summaries_open=True),
+        )
         with mock.patch.object(mod, "is_profile_in_use_by_process", side_effect=AssertionError("ps must short-circuit")):
             self.assertEqual(mod._index_usage(rep_busy), (True, "kept lsof err"))
 
@@ -9264,7 +9275,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         holder_vis = self._spawn_owner_lock_holder(owner_v)
         try:
             _, reps_v = mod.build_plan(t_vis, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=False)
-            self.assertIsNone(reps_v[0].index_visibility_error)
+            self.assertIsNone(reps_v[0].index.index_visibility_error)
             snap_v = mod.build_menu_snapshot(reps_v)
             self.assertFalse(snap_v.profiles_busy)
             self.assertEqual(snap_v.prunable_orphan_cnt, 1)
@@ -9296,9 +9307,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                 os.environ, {"T3_CLEAN_PROC_ROOT": str(fake_proc)}, clear=False
             ):
                 _, reps_c = mod.build_plan(t_cmd, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)
-                self.assertIsNone(reps_c[0].index_visibility_error)
-                self.assertFalse(reps_c[0].summaries_open)
-                self.assertTrue(reps_c[0].proc_in_use)
+                self.assertIsNone(reps_c[0].index.index_visibility_error)
+                self.assertFalse(reps_c[0].index.summaries_open)
+                self.assertTrue(reps_c[0].index.proc_in_use)
                 snap_c = mod.build_menu_snapshot(reps_c)
                 self.assertEqual((snap_c.prunable_orphan_cnt, snap_c.busy_orphan_cnt), (0, 1))
                 # Even with --skip-lsof, index safety probes still run and refuse to mutate the DB!
@@ -10122,6 +10133,166 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("隐藏活跃", "\n".join(self._frame(caps[6])))
         self.assertIn("44444444", pointed(caps[7])[0])  # hidden active row clamps to the nearest remaining one
         self.assertIn("显示活跃", "\n".join(self._frame(caps[7])))
+
+    def test_phase1_provider_registry_cli_conflicts_composite_key_and_rollback_hooks(self):
+        # (1) Unknown provider fails closed via ContractError.
+        with self.assertRaises(mod.ContractError):
+            mod.get_provider_spec("unknown_provider")
+        with self.assertRaises(mod.ContractError):
+            mod._staging_parent_for(self.root, "unknown_provider")
+
+        # (2) CLI --enable / --disable / --claude complete conflict matrix.
+        conflict_cases = (
+            ["--enable", "claude", "--disable", "claude"],
+            ["--enable", "antigravity", "--disable", "antigravity"],
+            ["--enable", "claude", "--claude", "off"],
+            ["--claude", "off", "--claude", "deleted"],
+            ["--claude", "deleted", "--claude", "off"],
+            ["--claude", "forks", "--claude", "all"],
+            ["--disable", "claude", "--claude", "deleted"],
+            ["--disable", "claude", "--claude", "forks"],
+            ["--disable", "antigravity", "--include-superseded"],
+            ["--disable", "antigravity", "--include-unknown"],
+            ["--disable", "antigravity", "--prune-summaries"],
+            ["--disable", "antigravity", "--apply"],
+            ["--disable", "antigravity", "--disable", "claude", "--apply"],
+            ["--schedule", "on", "--enable", "claude"],
+            ["--schedule", "status", "--disable", "antigravity"],
+        )
+        t = self.root / "t_cli_matrix"
+        acps, _ = make_fixture(t, del_sizes=(1024,))
+        claude_dir = self.root / "claude_matrix"
+        claude_dir.mkdir()
+        for argv in conflict_cases:
+            with self.subTest(argv=argv):
+                res = subprocess.run(
+                    [str(SCRIPT), "--t3-home", str(t), "--claude-home", str(claude_dir), "--no-color", *argv],
+                    env=self.env, capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 2, f"expected exit 2 for {argv}, got {res.returncode}: {res.stderr}")
+
+        # (3) --disable antigravity --disable claude -n exits 0 with zero provider disk scans;
+        #     --disable claude --claude off is idempotent and skips Claude scan.
+        with mock.patch.object(mod, "build_plan", side_effect=AssertionError("antigravity must not be scanned")), \
+                mock.patch.object(mod, "build_claude_plan", side_effect=AssertionError("claude must not be scanned")), \
+                redirect_stdout(io.StringIO()):
+            rc_all_off = mod.main([
+                "--t3-home", str(t), "--claude-home", str(claude_dir),
+                "-n", "--no-color", "--disable", "antigravity", "--disable", "claude",
+            ])
+        self.assertEqual(rc_all_off, 0)
+
+        with mock.patch.object(mod, "build_claude_plan", side_effect=AssertionError("claude must not be scanned")), \
+                redirect_stdout(io.StringIO()):
+            rc_c_off = mod.main([
+                "--t3-home", str(t), "--claude-home", str(claude_dir),
+                "-n", "--no-color", "--disable", "claude", "--claude", "off", "--skip-lsof",
+            ])
+        self.assertEqual(rc_c_off, 0)
+
+        # (4) --disable antigravity --enable claude skips Antigravity even if Antigravity breaker would trip.
+        t_no_agy = self.root / "t_disable_agy"
+        acps_na, _ = make_fixture(t_no_agy, del_sizes=(1024,))
+        c_na = sqlite3.connect(t_no_agy / "userdata" / "statev2.sqlite")
+        # Break Antigravity active whitelist so Antigravity scan would raise ContractError if called.
+        c_na.execute("UPDATE orchestration_v2_projection_provider_threads SET payload_json='{\"driver\":\"antigravity\"}' WHERE thread_id='t-act'")
+        c_na.commit()
+        c_na.close()
+        with mock.patch.object(mod, "build_plan", side_effect=AssertionError("antigravity must not run")), \
+                redirect_stdout(io.StringIO()):
+            rc_only_c = mod.main([
+                "--t3-home", str(t_no_agy), "--claude-home", str(claude_dir),
+                "-n", "--no-color", "--disable", "antigravity", "--enable", "claude",
+            ])
+        self.assertEqual(rc_only_c, 0)
+
+        # (5) Cross-provider same UUID composite key isolation in TUI custom selector & index estimation.
+        shared_uid = "99999999-1111-4111-8111-000000000001"
+        s_agy = mod.SessionRecord(
+            "antigravity", "p0", acps[0], shared_uid, shared_uid, "DELETED",
+            "@note_deleted_on:12-20", "Agy Shared", [acps[0] / "conversations" / f"{shared_uid}.db"],
+            2048, 0.0, selected=True,
+        )
+        s_cld = mod.SessionRecord(
+            "claude", mod.CLAUDE_PROFILE_LABEL, claude_dir, shared_uid, shared_uid, "DELETED",
+            "@note_deleted_on:12-20", "Claude Shared", [claude_dir / "projects" / "p" / f"{shared_uid}.jsonl"],
+            1024, 0.0, selected=True,
+        )
+        self.assertNotEqual(s_agy.composite_key, s_cld.composite_key)
+        rep_a = mod.ProfileReport(
+            "antigravity", "p0", acps[0], [s_agy],
+            index=mod.AntigravityIndexState(summary_ids={shared_uid}, summaries_db_exists=True, proc_checked=True),
+        )
+        rep_c = mod.ProfileReport("claude", mod.CLAUDE_PROFILE_LABEL, claude_dir, [s_cld])
+        # Only Antigravity session contributes to Antigravity summary index estimate (never Claude with same UUID).
+        self.assertEqual(mod.estimate_pruned_summaries([rep_a, rep_c], [s_cld], only_cleaned=True), 0)
+        self.assertEqual(mod.estimate_pruned_summaries([rep_a, rep_c], [s_agy], only_cleaned=True), 1)
+        # Unchecking s_agy in custom selector leaves s_cld checked because keys are composite (provider, root, native_id).
+        snap_both = mod.build_menu_snapshot([rep_a, rep_c], claude_scope="all", has_claude_hint=True)
+        keys_iter = iter(["space", "enter"])
+        with mock.patch.object(mod, "_term_size", return_value=(92, 26)), \
+                mock.patch.object(mod, "paint_screen"), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_iter)):
+            sel_res = mod.tui_per_session_selector(
+                [rep_a, rep_c], snap_both, mod.build_arg_parser().parse_args(["--lang", "en"]),
+                mod.Style(False), mod.Translator("en"), {},
+            )
+        assert sel_res is not None
+        self.assertEqual([s.provider for s in sel_res[0]], ["claude"])
+
+        # (6) Shared rollback/restore hooks: atomic_no_overwrite_rollback, reverse_restore_in_group, cross_device_safe_restore.
+        fake_root = self.root / "fake_pi_hooks"
+        slug = fake_root / "sessions" / "--tmp-demo--"
+        slug.mkdir(parents=True)
+        uid_h = "88888888-1111-4111-8111-000000000001"
+        jf = slug / f"2026-12-20T00-00-00-000Z_{uid_h}.jsonl"
+        bd = slug / f"{uid_h}-blobs"
+        bd.mkdir()
+        (bd / "a.txt").write_text("blob", encoding="utf-8")
+        jf.write_text('{"type":"session","version":3}\n', encoding="utf-8")
+        hook_layout = mod.StorageLayout(
+            root=fake_root, staging_parent=fake_root, managed_dirs=("sessions",),
+            same_device=True, atomic_no_overwrite_rollback=True,
+            reverse_restore_in_group=True, cross_device_safe_restore=True,
+        )
+        hook_spec = mod.ProviderSpec(
+            key="fake_hook", display_name="Fake", drivers=("fake",), scope_defs=(),
+            default_cli_enabled=False, default_enable_scopes=frozenset(),
+            scan=lambda *a, **kw: [], reverify=lambda *a, **kw: mod.ReverifyResult([], []),
+            layout=lambda _r: hook_layout, validate_managed_path=lambda _r, _rel: None,
+            extra_conflict_paths=lambda _r, _u, _k: [], owner_extra_paths=lambda _r: ((), ()),
+            bundle_suffix=lambda _r, _m: "-fake", restore_header="# fake",
+        )
+        # Verify restore.sh places blobs before jsonl and includes safe helper.
+        with mock.patch.dict(mod.PROVIDER_BY_KEY, {"fake_hook": hook_spec}):
+            entries = [
+                {"uuid": uid_h, "bundle_relpath": f"sessions/--tmp-demo--/{jf.name}", "original_path": str(jf.resolve())},
+                {"uuid": uid_h, "bundle_relpath": f"sessions/--tmp-demo--/{bd.name}", "original_path": str(bd.resolve())},
+            ]
+            rsh = mod.build_restore_script(entries, fake_root.resolve(), provider="fake_hook")
+        self.assertIn("restore_file_safe", rsh)
+        self.assertLess(rsh.rindex(bd.name), rsh.rindex(jf.name))
+
+        # Verify atomic_no_overwrite_rollback refuses to overwrite a reappeared file on trash failure.
+        s_hook = mod.SessionRecord(
+            "fake_hook", "Fake", fake_root, str(jf.resolve()), uid_h, "DELETED",
+            "@note_deleted_on:12-20", "HookTest", [jf.resolve(), bd.resolve()], 64, 0.0,
+        )
+        def _fail_after_recreate(bundle_dir, *_a, **_kw):
+            jf.write_text('{"type":"message","late":true}\n', encoding="utf-8")
+            raise RuntimeError("injected trash fail")
+        with mock.patch.dict(mod.PROVIDER_BY_KEY, {"fake_hook": hook_spec}), \
+                mock.patch.object(mod, "send_bundle_to_trash", side_effect=_fail_after_recreate):
+            with self.assertRaises(mod.PartialRollbackError):
+                mod.trash_profile_bundle(
+                    fake_root, [s_hook], mod.Translator("en"),
+                    ts="2026-12-29_000000", multi_profile=False, provider="fake_hook",
+                    state_db=t / "userdata" / "statev2.sqlite",
+                    move_plans={s_hook.composite_key: [jf.resolve(), bd.resolve()]},
+                )
+        # Late fragment untouched AND staged copy preserved in .t3-clean-staging!
+        self.assertIn('"late":true', jf.read_text(encoding="utf-8"))
+        self.assertTrue(any((fake_root / ".t3-clean-staging").iterdir()))
 
 
 if __name__ == "__main__":

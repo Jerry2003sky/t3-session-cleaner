@@ -79,7 +79,7 @@ class TestAgyGuard(AutoCleanCase):
             rows = self._by_id(self._plan(t))
             for uid in (UNKNOWN_ID, SUPER_ID):
                 self.assertFalse(rows[uid].locked, "agy must not hold the file, or this proves nothing")
-                self.assertTrue(rows[uid].agy_blocked)
+                self.assertEqual(rows[uid].hard_block_reason, "agy_active_24h")
                 self.assertFalse(rows[uid].selected)
                 self.assertFalse(rows[uid].selectable_in_tui)
                 self.assertEqual(rows[uid].skip_reason, "@note_agy")
@@ -88,7 +88,7 @@ class TestAgyGuard(AutoCleanCase):
             self.assertEqual({s.uuid for s in snap.deep_targets}, set(deleted))
             self.assertEqual([s.uuid for s in snap.superseded], [SUPER_ID])  # still counted on the home card
         rows = self._by_id(self._plan(t))
-        self.assertTrue(all(s.selected and not s.agy_blocked for s in rows.values()))
+        self.assertTrue(all(s.selected and s.hard_block_reason is None for s in rows.values()))
 
     def test_guard_window_is_a_fixed_24_hours(self):
         for hours, min_age, held in ((23.9, 0.0, True), (23.9, 1.0, True), (24.1, 0.0, False), (24.1, 48.0, False)):
@@ -96,7 +96,7 @@ class TestAgyGuard(AutoCleanCase):
                 t, acps, _ = self._fixture(f"t_win_{hours}_{min_age}", age_hours=hours)
                 with self._agy(acps[0]):
                     rows = self._by_id(self._plan(t, min_age=min_age))
-                self.assertEqual({rows[u].agy_blocked for u in (UNKNOWN_ID, SUPER_ID)}, {held})
+                self.assertEqual({rows[u].hard_block_reason == "agy_active_24h" for u in (UNKNOWN_ID, SUPER_ID)}, {held})
 
     def test_agy_started_after_the_scan_is_caught_before_writing(self):
         t, acps, deleted = self._fixture("t_late")
@@ -132,7 +132,7 @@ class TestAgyGuard(AutoCleanCase):
         fail = {acps[0].parent: (False, "ps failed")}
         with mock.patch.object(mod, "inspect_plan_probes", return_value=(True, None, {acps[0]: (set(), False, None)}, fail)):
             rows = self._by_id(self._plan(t))
-            self.assertTrue(rows[UNKNOWN_ID].agy_blocked and rows[SUPER_ID].agy_blocked)
+            self.assertEqual((rows[UNKNOWN_ID].hard_block_reason, rows[SUPER_ID].hard_block_reason), ("agy_active_24h", "agy_active_24h"))
             approved, _ = mod.reverify_before_execute(t, mod.Translator("en"), chosen, skip_lsof=False, min_age_hours=0.0)
         self.assertEqual({s.uuid for s in approved}, set(deleted))
 
@@ -169,7 +169,7 @@ class TestAgyGuard(AutoCleanCase):
         (acps[1] / "conversations" / f"{other}.db").write_bytes(b"U")
         with self._agy(acps[0]):
             rows = self._by_id(self._plan(t))
-            self.assertTrue(rows[UNKNOWN_ID].agy_blocked)
+            self.assertEqual(rows[UNKNOWN_ID].hard_block_reason, "agy_active_24h")
             self.assertTrue(rows[other].selected)
 
     def test_second_cleanup_is_refused_while_one_is_running(self):
@@ -234,7 +234,7 @@ class TestSchedule(AutoCleanCase):
 
     def _settings(self, **changes) -> None:
         self.cfg.mkdir(parents=True, exist_ok=True)
-        data = {**vars(mod.AutoSettings()), **changes}
+        data = {**mod.AutoSettings().to_v1_dict(), **changes}
         (self.cfg / "schedule.json").write_text(json.dumps(data), encoding="utf-8")
 
     def _last(self) -> dict:
@@ -322,7 +322,7 @@ class TestSchedule(AutoCleanCase):
     def test_missing_or_invalid_settings_refuse_to_run(self):
         t = self.root / "t_invalid"
         _, deleted = base.make_fixture(t)
-        good = vars(mod.AutoSettings())
+        good = mod.AutoSettings().to_v1_dict()
         bad = [None, "{", "[]", {"mode": "daily"}, {**good, "extra": 1}, {**good, "mode": "hourly"}, {**good, "every": 5},
                {**good, "time": "24:00"}, {**good, "index": 1}, {**good, "every": True}, {**good, "time": "12:00\n"}]
         for raw in bad:
@@ -674,7 +674,7 @@ class TestSchedule(AutoCleanCase):
         self.assertNotIn("another data root", res.stdout)
         # An older version rewriting config.json on a language switch must not touch the schedule.
         mod.save_lang("zh")
-        self.assertEqual(vars(mod.load_auto_settings(self.cfg)), vars(mod.AutoSettings()))
+        self.assertEqual(mod.load_auto_settings(self.cfg), mod.AutoSettings())
         (self.cfg / "schedule.json").write_text("{", encoding="utf-8")
         self.assertIn("settings missing or invalid", self._cli("--schedule", "status", "--lang", "en").stdout)
         self.assertEqual(self._cli("--schedule", "off").returncode, 0)  # works without readable settings
@@ -1095,6 +1095,79 @@ class TestSchedule(AutoCleanCase):
                 fake_in.isatty.return_value = fake_out.isatty.return_value = True
                 mod.run_interactive_menu(t, reports, args, mod.Style(False), self.tr)
         self.assertEqual([any("Auto clean" in ln for ln in f) for f in frames], [True, False])
+
+    def test_schedule_v2_decoder_and_corrupt_on_refusal(self):
+        t = self.root / "t_v2_sched"
+        base.make_fixture(t)
+        self.cfg.mkdir(parents=True, exist_ok=True)
+
+        # (1) Valid v2 schedule.json decodes into AutoSettings accurately (including Antigravity disabled + Claude enabled).
+        v2_valid = mod.AutoSettings(
+            mode="interval", time="09:30", every=3, ignore_cooldown=True,
+            superseded=False, unknown=False, index=False, claude="forks",
+            antigravity_enabled=False, antigravity_deleted=True, pi_enabled=False, pi_deleted=True,
+        ).to_v2_dict()
+        (self.cfg / "schedule.json").write_text(json.dumps(v2_valid), encoding="utf-8")
+        decoded = mod.load_auto_settings(self.cfg)
+        self.assertFalse(decoded.antigravity_enabled)
+        self.assertEqual(decoded.claude, "forks")
+        self.assertFalse(decoded.pi_enabled)
+        self.assertEqual((decoded.mode, decoded.every, decoded.ignore_cooldown), ("interval", 3, True))
+
+        # (2) Strict v2 rejection cases: bad version, bool-as-int, extra key, missing provider, pi enabled (Phase 1),
+        #     all providers disabled, or enabled provider with zero active scopes.
+        bad_v2 = [
+            {**v2_valid, "version": 3},
+            {**v2_valid, "version": True},
+            {**v2_valid, "extra": 1},
+            {**v2_valid, "every": True},
+            {**v2_valid, "providers": {**v2_valid["providers"], "extra": {}}},
+            {
+                **v2_valid,
+                "providers": {
+                    **v2_valid["providers"],
+                    "pi": {"enabled": True, "deleted": True},
+                },
+            },
+            {
+                **v2_valid,
+                "providers": {
+                    "antigravity": {"enabled": False, "deleted": True, "superseded": False, "unknown": False, "index": True},
+                    "claude": {"enabled": False, "deleted": False, "superseded": True},
+                    "pi": {"enabled": False, "deleted": True},
+                },
+            },
+            {
+                **v2_valid,
+                "providers": {
+                    "antigravity": {"enabled": True, "deleted": False, "superseded": False, "unknown": False, "index": False},
+                    "claude": {"enabled": False, "deleted": False, "superseded": True},
+                    "pi": {"enabled": False, "deleted": True},
+                },
+            },
+            {
+                **v2_valid,
+                "providers": {
+                    "antigravity": {"enabled": False, "deleted": True, "superseded": False, "unknown": False, "index": False},
+                    "claude": {"enabled": True, "deleted": False, "superseded": False},
+                    "pi": {"enabled": False, "deleted": True},
+                },
+            },
+        ]
+        for raw in bad_v2:
+            with self.subTest(raw=raw):
+                (self.cfg / "schedule.json").write_text(json.dumps(raw), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    mod.load_auto_settings(self.cfg)
+
+        # (3) --schedule on MUST refuse (exit 2) and NEVER overwrite an existing corrupt schedule.json!
+        corrupt_text = '{"version": 2, "corrupt": true}'
+        (self.cfg / "schedule.json").write_text(corrupt_text, encoding="utf-8")
+        r_on = self._cli("--schedule", "on", "--t3-home", str(t), "--lang", "en")
+        self.assertEqual(r_on.returncode, 2, r_on.stdout + r_on.stderr)
+        self.assertEqual((self.cfg / "schedule.json").read_text(encoding="utf-8"), corrupt_text)
+        # --schedule off still works even when schedule.json is corrupt.
+        self.assertEqual(self._cli("--schedule", "off", "--lang", "en").returncode, 0)
 
 
 if __name__ == "__main__":

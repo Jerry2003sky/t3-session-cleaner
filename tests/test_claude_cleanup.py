@@ -377,7 +377,7 @@ class TestClaudeCleanup(unittest.TestCase):
         )
         assert rep is not None
         by_uid = {s.uuid: s for s in rep.sessions}
-        self.assertTrue(by_uid[s1].claude_cooldown_blocked)
+        self.assertEqual(by_uid[s1].hard_block_reason, "claude_cooldown")
         self.assertFalse(by_uid[s1].selected)
         self.assertFalse(by_uid[s1].selectable_in_tui)
         self.assertNotIn(s1, {s.uuid for s in mod.build_menu_snapshot([rep], claude_scope="all").deep_targets})
@@ -404,7 +404,7 @@ class TestClaudeCleanup(unittest.TestCase):
             strict_circuit_breaker=False,
         )
         assert warn_rep is not None
-        self.assertIsNotNone(warn_rep.claude_scan_error)
+        self.assertIsNotNone(warn_rep.scan_error)
 
     def test_claude_companions_trash_bundle_symlink_and_restore(self) -> None:
         db = _make_empty_t3_db(self.t3_home)
@@ -779,9 +779,9 @@ class TestClaudeCleanup(unittest.TestCase):
             )
         assert rep is not None
         rec = next(s for s in rep.sessions if s.uuid == d_recent)
-        self.assertTrue(rec.claude_cooldown_blocked)
+        self.assertEqual(rec.hard_block_reason, "claude_cooldown")
         self.assertFalse(rec.selected)
-        self.assertTrue(any("probe failed" in w for w in rep.claude_info_warnings))
+        self.assertTrue(any("probe failed" in w for w in rep.info_warnings))
 
         # (3) Claude exception during scheduled run does NOT break Antigravity cleanup (reports attention)
         sched_dir = self.cfg_home / "t3-session-cleaner"
@@ -820,8 +820,8 @@ class TestClaudeCleanup(unittest.TestCase):
             fh.write(json.dumps({"type": "user", "entrypoint": "cli"}) + "\n")
         with self.assertRaises(RuntimeError) as ctx:
             mod.trash_profile_bundle(
-                approved[0].acp_dir, approved, mod.Translator("en"),
-                ts="2026-12-26_000000", multi_profile=False, kind="claude",
+                approved[0].root, approved, mod.Translator("en"),
+                ts="2026-12-26_000000", multi_profile=False, provider="claude",
                 state_db=db, expected_stats=exp_stats,
             )
         self.assertIn("changed right before move", str(ctx.exception))
@@ -912,7 +912,7 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(by_uid[dup_uid].category, "ACTIVE")
         self.assertFalse(by_uid[dup_uid].selected)
         self.assertEqual(by_uid[shared_u].category, "SUPERSEDED")
-        self.assertTrue(by_uid[shared_u].claude_cooldown_blocked)
+        self.assertEqual(by_uid[shared_u].hard_block_reason, "claude_cooldown")
         self.assertEqual(by_uid[shared_u].paths, [proj_a / f"{shared_u}.jsonl"])
         appr_chk, blk_chk, _ = mod.reverify_claude_before_execute(
             self.t3_home, mod.Translator("en"), [by_uid[del_chunk]],
@@ -1200,7 +1200,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 )
                 assert rep_n4 is not None
                 by_n4 = {s.uuid: s for s in rep_n4.sessions}
-                self.assertTrue(by_n4[d_just_del].claude_cooldown_blocked)
+                self.assertEqual(by_n4[d_just_del].hard_block_reason, "claude_cooldown")
                 self.assertFalse(by_n4[d_just_del].selected)
                 self.assertNotIn(d_just_del, {s.uuid for s in mod.build_menu_snapshot([rep_n4], claude_scope="all").deep_targets})
             bf.unlink()
@@ -1211,9 +1211,9 @@ class TestClaudeCleanup(unittest.TestCase):
         snap_mixed = mod.build_menu_snapshot(agy_reps + [rep_n4], claude_scope="all")
         self.assertIsNone(snap_mixed.owner_mismatch_error)
         self.assertEqual(snap_mixed.claude_owner_mismatch_error, "owned by root")
-        self.assertTrue(any(s.kind != "claude" for s in snap_mixed.std_targets))
-        self.assertFalse(any(s.kind == "claude" for s in snap_mixed.std_targets))
-        self.assertFalse(any(s.kind == "claude" for s in snap_mixed.deep_targets))
+        self.assertTrue(any(s.provider != "claude" for s in snap_mixed.std_targets))
+        self.assertFalse(any(s.provider == "claude" for s in snap_mixed.std_targets))
+        self.assertFalse(any(s.provider == "claude" for s in snap_mixed.deep_targets))
 
         # (6) Flash #6: Empty default Claude home with multi-home config still surfaces multi-home warning!
         empty_claude = self.tmp / "empty_claude"
@@ -1233,7 +1233,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 strict_circuit_breaker=False, tr=mod.Translator("en"),
             )
         self.assertIsNotNone(rep_empty)
-        self.assertTrue(any("Multiple Claude" in w for w in rep_empty.claude_info_warnings))
+        self.assertTrue(any("Multiple Claude" in w for w in rep_empty.info_warnings))
 
     def test_claude_four_state_decoupling_matrix_cli_auto_ssh_and_tui(self) -> None:
         from unittest import mock
@@ -1338,9 +1338,8 @@ class TestClaudeCleanup(unittest.TestCase):
         args_n = parser.parse_args(["-n", "--no-color", "--lang", "en"])
         for subset_kind, exp_flag in (("SUPERSEDED", "--claude forks"), ("DELETED", "--claude deleted")):
             sub_rep = mod.ProfileReport(
-                c_rep_h.profile_name, c_rep_h.acp_dir,
+                "claude", c_rep_h.profile_name, c_rep_h.root,
                 [s for s in c_rep_h.sessions if s.category in ("ACTIVE", subset_kind)],
-                kind="claude",
             )
             buf_h = io.StringIO()
             with contextlib.redirect_stdout(buf_h):
@@ -1455,9 +1454,10 @@ class TestClaudeCleanup(unittest.TestCase):
         long_root.mkdir(parents=True, exist_ok=True)
         fake_chosen = [
             mod.SessionRecord(
-                mod.CLAUDE_PROFILE_LABEL, self.claude_home, f"cccccccc-0000-4000-8000-{i:012d}",
+                "claude", mod.CLAUDE_PROFILE_LABEL, self.claude_home,
+                f"cccccccc-0000-4000-8000-{i:012d}", f"cccccccc-0000-4000-8000-{i:012d}",
                 "DELETED" if i == 0 else "SUPERSEDED", "@note_super", f"Item {i}",
-                [proj / f"{c_del}.jsonl"], 1024, recent, too_recent=(i == 0), kind="claude",
+                [proj / f"{c_del}.jsonl"], 1024, recent, too_recent=(i == 0),
             )
             for i in range(3)
         ]
@@ -1703,12 +1703,11 @@ class TestClaudeCleanup(unittest.TestCase):
         agy_bytes = sum(s.size_bytes for r in agy_reps for s in r.sessions)
         agy_cnt = sum(len(r.sessions) for r in agy_reps)
         rep_noisy = mod.ProfileReport(
-            rep_all.profile_name, rep_all.acp_dir, list(rep_all.sessions),
+            "claude", rep_all.profile_name, rep_all.root, list(rep_all.sessions),
             staging_leftovers=[self.claude_home / ".t3-clean-staging" / "x"],
             staging_error="staging err",
-            kind="claude",
-            claude_scan_error="scan err",
-            claude_info_warnings=["multi home warn"],
+            scan_error="scan err",
+            info_warnings=["multi home warn"],
         )
         snap_off = mod.build_menu_snapshot(agy_reps + [rep_noisy], claude_scope="off", has_claude_hint=True)
         snap_forks = mod.build_menu_snapshot(agy_reps + [rep_all], claude_scope="forks", has_claude_hint=True)
@@ -1720,7 +1719,7 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(snap_off.staging_errors, [])
         self.assertEqual(snap_off.claude_scan_errors, [])
         self.assertEqual(snap_off.claude_warnings, [])
-        self.assertFalse(any(s.kind == "claude" for s in snap_off.all_sessions))
+        self.assertFalse(any(s.provider == "claude" for s in snap_off.all_sessions))
         self.assertTrue(any(s.uuid == f_old for s in snap_forks.all_sessions))
         self.assertFalse(any(s.uuid == d_cited for s in snap_forks.all_sessions))
         self.assertTrue(any(s.uuid == d_cited for s in snap_del.all_sessions))
@@ -1730,8 +1729,8 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertGreater(snap_forks.total_bytes, snap_off.total_bytes)
         # Owner mismatch excludes Claude sessions even when scope="forks", while showing warning
         rep_own = mod.ProfileReport(
-            rep_all.profile_name, rep_all.acp_dir, list(rep_all.sessions),
-            owner_mismatch_error="owned by root", kind="claude",
+            "claude", rep_all.profile_name, rep_all.root, list(rep_all.sessions),
+            owner_mismatch_error="owned by root",
         )
         snap_own = mod.build_menu_snapshot(agy_reps + [rep_own], claude_scope="forks", has_claude_hint=True)
         self.assertEqual(snap_own.total_bytes, agy_bytes)
@@ -1978,7 +1977,7 @@ class TestClaudeCleanup(unittest.TestCase):
         by_u = {s.uuid: s for s in rep.sessions}
         self.assertTrue(by_u[s2].rollback_buffer and by_u[s2].is_protected)
         self.assertTrue(by_u[d1].rollback_buffer and by_u[d1].is_protected)
-        self.assertTrue(by_u[y1].rollback_buffer and by_u[y1].claude_cooldown_blocked)
+        self.assertTrue(by_u[y1].rollback_buffer and by_u[y1].hard_block_reason == "claude_cooldown")
         # Badge is Buffer/orange even if locked
         self.assertEqual(mod.session_badge(by_u[s2], mod.Translator("en")), ("Buffer", "orange"))
         self.assertEqual(mod.session_badge(by_u[d1], mod.Translator("zh")), ("缓冲", "orange"))
@@ -2156,7 +2155,7 @@ class TestClaudeCleanup(unittest.TestCase):
         #     - Cancelling confirm & re-entering with sel_state preserves show_buffers=True and checked buffer!
         #     - Pure-regular snapshot with 0 buffers MUST NOT show 'b' in footer!
         rep_no_buf = mod.ProfileReport(
-            rep_ok.profile_name, rep_ok.acp_dir, [s for s in rep_ok.sessions if not s.rollback_buffer], kind="claude",
+            "claude", rep_ok.profile_name, rep_ok.root, [s for s in rep_ok.sessions if not s.rollback_buffer],
         )
         snap_nb = mod.build_menu_snapshot([rep_no_buf], claude_scope="all", has_claude_hint=True)
         nb_frames: List[str] = []
@@ -2365,8 +2364,8 @@ class TestClaudeCleanup(unittest.TestCase):
         (proj / f"{d_van}.jsonl").unlink()
         with self.assertRaises(RuntimeError) as van_ctx:
             mod.trash_profile_bundle(
-                appr_t[0].acp_dir, appr_t, mod.Translator("en"), ts="2026-12-27_000000",
-                multi_profile=False, kind="claude", state_db=db, expected_stats=exp_t,
+                appr_t[0].root, appr_t, mod.Translator("en"), ts="2026-12-27_000000",
+                multi_profile=False, provider="claude", state_db=db, expected_stats=exp_t,
             )
         self.assertIn("vanished", str(van_ctx.exception))
         self.assertTrue((proj / d_van / "tool-results" / "out.txt").exists())

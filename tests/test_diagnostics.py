@@ -281,7 +281,12 @@ class TestDiagnostics(unittest.TestCase):
         t5 = self.root / "t_lsof"
         base.make_fixture(t5)
         err5 = io.StringIO()
-        rep_lsof = mod.ProfileReport("p0", t5 / "userdata" / "providers" / "antigravity" / "p0" / "antigravity-acp", lsof_error="lsof failed")
+        rep_lsof = mod.ProfileReport(
+            "antigravity", "p0",
+            t5 / "userdata" / "providers" / "antigravity" / "p0" / "antigravity-acp",
+            lsof_error="lsof failed",
+            index=mod.AntigravityIndexState(),
+        )
         with mock.patch.object(mod, "build_plan", return_value=(None, [rep_lsof])), \
                 mock.patch("sys.stdout", io.StringIO()), redirect_stderr(err5):
             rc5 = mod.main(["--apply", "-y", "--lang", "en", "--t3-home", str(t5)])
