@@ -9027,6 +9027,17 @@ class _LineSanitizer:
         s = BIDI_ZW_RE.sub("", s)
         return s
 
+    def _truncate_safe(self, text: str) -> str:
+        if len(text) <= self._max_line_chars:
+            return text
+        cut = self._max_line_chars
+        esc = text.rfind("\x1b", max(0, cut - 32), cut)
+        if esc != -1:
+            m = ANSI_ESC_RE.match(text, esc)
+            if m is None or m.end() > cut:
+                cut = esc
+        return text[:cut]
+
     def feed(self, data: bytes, *, final: bool = False) -> bytes:
         if self._emitted >= self._max_bytes:
             self._pending = ""
@@ -9035,13 +9046,9 @@ class _LineSanitizer:
         out_parts: List[str] = []
         while "\n" in text:
             line, text = text.split("\n", 1)
-            out_parts.append(self._clean_line(line[: self._max_line_chars]) + "\n")
+            out_parts.append(self._clean_line(self._truncate_safe(line)) + "\n")
         if len(text) > self._max_line_chars:
-            cut = self._max_line_chars
-            esc = text.rfind("\x1b", max(0, cut - 32), cut)
-            if esc != -1 and not ANSI_ESC_RE.match(text, esc):
-                cut = esc
-            out_parts.append(self._clean_line(text[:cut]) + "\n")
+            out_parts.append(self._clean_line(self._truncate_safe(text)) + "\n")
             text = ""
         if final and text:
             out_parts.append(self._clean_line(text))
@@ -9745,11 +9752,16 @@ def _run_ssh_transport(
                     break
                 _flush_stderr_step()
 
-        # Flush remaining buffered application output without a short timeout (unless interrupted/terminated).
+        # Flush remaining buffered application output: unbounded on normal completion (so | less never truncates),
+        # bounded on failure paths so a stalled consumer cannot delay terminal restoration or exit.
+        flush_deadline = (time.monotonic() + 0.25) if (local_timeout or handshake_failed or transport_failed) else None
         while to_local and not stdout_closed and not term_signal and not interrupted:
+            if flush_deadline is not None and time.monotonic() >= flush_deadline:
+                break
             r_fl = [wakeup_r] if wakeup_r is not None else []
+            wait_s = 0.1 if flush_deadline is None else max(0.0, min(0.1, flush_deadline - time.monotonic()))
             try:
-                _, w_fl, _ = select.select(r_fl, [stdout_fd], [], 0.1)
+                _, w_fl, _ = select.select(r_fl, [stdout_fd], [], wait_s)
             except InterruptedError:
                 continue
             except OSError:
@@ -9826,52 +9838,12 @@ def run_remote_ssh(
     idle_timeout: Optional[int] = None,
 ) -> int:
     """Execute this cleaner over a single SSH exec channel with streaming payload and staged exit mapping."""
-    ssh_bin = ssh_bin_path()
-    if not ssh_bin.is_file():
-        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_missing', bin=escape_display_path(str(ssh_bin)))}", file=sys.stderr)
-        return 1
-
-    stdin_is_tty = sys.stdin.isatty()
-    stdout_is_tty = sys.stdout.isatty()
-    use_pty = stdin_is_tty and stdout_is_tty
-    try:
-        launch = _build_remote_ssh_launch(
-            target,
-            remote_python,
-            forward_argv,
-            expect_pty=use_pty,
-            script_source=script_source,
-            idle_timeout=idle_timeout,
-        )
-    except ContractError as exc:
-        print(
-            f"{st.bold_red('ERROR (fail-closed): ')}"
-            f"{tr('ssh_err_cmd_too_large', size=sanitize_display_text(str(exc)), limit=str(SSH_BOOTSTRAP_CMD_MAX_BYTES))}",
-            file=sys.stderr,
-        )
-        return 2
-
-    cmd = [str(ssh_bin), "-t", "-e", "none"] if use_pty else [str(ssh_bin), "-T"]
-    if not stdin_is_tty:
-        cmd.extend(["-o", "BatchMode=yes"])
-    cmd.extend(["--", target, launch.command])
-
-    try:
-        res = _run_ssh_transport(cmd, launch, use_pty=use_pty)
-    except (OSError, termios.error) as exc:
-        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_exec', err=sanitize_display_text(str(exc)))}", file=sys.stderr)
-        return 1
-
     def _write_stderr_bounded(line: str, timeout: float = 0.25) -> None:
         try:
             fd = sys.stderr.fileno()
         except (AttributeError, OSError, ValueError):
             print(line, file=sys.stderr)
             return
-        try:
-            sys.stderr.flush()
-        except OSError:
-            pass
         data = (line + "\n").encode("utf-8", errors="replace")
         chunk_lim = max(1, int(getattr(select, "PIPE_BUF", 512)))
         off = 0
@@ -9897,6 +9869,41 @@ def run_remote_ssh(
             if w <= 0:
                 break
             off += w
+
+    ssh_bin = ssh_bin_path()
+    if not ssh_bin.is_file():
+        _write_stderr_bounded(f"{st.bold_red('ERROR: ')}{tr('ssh_err_missing', bin=escape_display_path(str(ssh_bin)))}")
+        return 1
+
+    stdin_is_tty = sys.stdin.isatty()
+    stdout_is_tty = sys.stdout.isatty()
+    use_pty = stdin_is_tty and stdout_is_tty
+    try:
+        launch = _build_remote_ssh_launch(
+            target,
+            remote_python,
+            forward_argv,
+            expect_pty=use_pty,
+            script_source=script_source,
+            idle_timeout=idle_timeout,
+        )
+    except ContractError as exc:
+        _write_stderr_bounded(
+            f"{st.bold_red('ERROR (fail-closed): ')}"
+            f"{tr('ssh_err_cmd_too_large', size=sanitize_display_text(str(exc)), limit=str(SSH_BOOTSTRAP_CMD_MAX_BYTES))}"
+        )
+        return 2
+
+    cmd = [str(ssh_bin), "-t", "-e", "none"] if use_pty else [str(ssh_bin), "-T"]
+    if not stdin_is_tty:
+        cmd.extend(["-o", "BatchMode=yes"])
+    cmd.extend(["--", target, launch.command])
+
+    try:
+        res = _run_ssh_transport(cmd, launch, use_pty=use_pty)
+    except (OSError, termios.error) as exc:
+        _write_stderr_bounded(f"{st.bold_red('ERROR: ')}{tr('ssh_err_exec', err=sanitize_display_text(str(exc)))}")
+        return 1
 
     def _emit_diag_tail() -> None:
         if not res.diag_tail:

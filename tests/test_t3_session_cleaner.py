@@ -5618,6 +5618,11 @@ class TestT3SessionCleaner(unittest.TestCase):
         san2 = mod._LineSanitizer()
         self.assertEqual(san2.feed(b"\x1b[31mAccount locked"), b"")
         self.assertEqual(san2.feed(b"", final=True), b"Account locked")
+        # Truncating across an ANSI sequence must not leave visible CSI parameter fragments on either path.
+        san3 = mod._LineSanitizer(max_bytes=16384, max_line_chars=16)
+        self.assertEqual(san3.feed(b"A" * 13 + b"\x1b[38;5;196mTAIL\n"), b"A" * 13 + b"\n")
+        san4 = mod._LineSanitizer(max_bytes=16384, max_line_chars=16)
+        self.assertEqual(san4.feed(b"B" * 13 + b"\x1b[38;5;196mTAIL"), b"B" * 13 + b"\n")
 
         # (3) All 4 zlib combinations (local/remote present or absent) succeed cleanly.
         marker_file = self.root / "zlib_matrix.txt"
@@ -5873,8 +5878,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(rc_ooo, 2)
         self.assertIn("handshake", err_ooo.getvalue().lower())
 
-        # (6b) Premature RUN right after LOADED in same turn must fail handshake BEFORE writing GO (<17 bytes received).
-        early_run_log = self.root / "early_run_go_bytes.txt"
+        # (6b) Premature RUN arriving in SEND_GO turn (split across two 36-byte reads) must fail handshake BEFORE writing GO (0 bytes sent).
         early_run_stub = self.root / "ssh_early_run"
         early_run_stub.write_text(
             f"#!{sys.executable}\n"
@@ -5892,28 +5896,32 @@ class TestT3SessionCleaner(unittest.TestCase):
             "    if not c: sys.exit(87)\n"
             "    got += len(c)\n"
             "os.write(1, tok('loaded') + tok('run'))\n"
-            "go_seen = bytearray()\n"
-            "dl = time.monotonic() + 0.25\n"
-            "while time.monotonic() < dl:\n"
-            "    r, _, _ = select.select([0], [], [], 0.05)\n"
-            "    if r:\n"
-            "        c = os.read(0, 64)\n"
-            "        if not c: break\n"
-            "        go_seen.extend(c)\n"
-            f"open({str(early_run_log)!r}, 'w').write(str(len(go_seen)))\n"
+            "time.sleep(0.3)\n"
             "sys.exit(80)\n",
             encoding="utf-8",
         )
         early_run_stub.chmod(0o755)
         err_er = io.StringIO()
+        real_rd_er = os.read
+        real_wr_er = os.write
+        go_bytes_written = [0]
+        def _split_token_read(fd, n):
+            if n == 16384:
+                return real_rd_er(fd, 36)
+            return real_rd_er(fd, n)
+        def _track_go_write(fd, data):
+            if fd > 2 and len(data) == 17 and bytes(data).startswith(b"G"):
+                go_bytes_written[0] += len(data)
+            return real_wr_er(fd, data)
         with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(early_run_stub)}), mock.patch.object(
             sys.stdin, "isatty", return_value=False
-        ), mock.patch.object(sys.stdout, "isatty", return_value=False), redirect_stderr(err_er):
+        ), mock.patch.object(sys.stdout, "isatty", return_value=False), mock.patch(
+            "os.read", side_effect=_split_token_read
+        ), mock.patch("os.write", side_effect=_track_go_write), redirect_stderr(err_er):
             rc_er = mod.run_remote_ssh("gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"), script_source=guard_src)
         self.assertEqual(rc_er, 2, err_er.getvalue())
+        self.assertEqual(go_bytes_written[0], 0)
         self.assertIn("handshake", err_er.getvalue().lower())
-        if early_run_log.exists():
-            self.assertLess(int(early_run_log.read_text(encoding="utf-8")), 17)
 
         # (7) Non-UTF-8 surrogateescape --t3-home round-trips through ensure_ascii JSON header, and >1024 remote-python is rejected.
         surrogate_home = "/tmp/dir_\udcff_end"
@@ -6660,11 +6668,12 @@ class TestT3SessionCleaner(unittest.TestCase):
                 os.close(s_hup)
             os.close(m_hup)
 
-        # SIGCONT during RUN re-syncs cleanly and exits 0.
+        # SIGCONT during RUN actively restores raw (non-ICANON, non-ISIG) mode after external cooked reset and exits 0.
         m_cnt, s_cnt = pty.openpty()
         p_cnt = None
         try:
             fcntl.ioctl(s_cnt, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+            orig_cnt = termios.tcgetattr(s_cnt)
             p_cnt = subprocess.Popen(
                 [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "--lang", "en", "-i"],
                 stdin=s_cnt, stdout=s_cnt, stderr=s_cnt,
@@ -6686,8 +6695,19 @@ class TestT3SessionCleaner(unittest.TestCase):
                         break
                     buf_c.extend(cc)
             self.assertIn(b"Quit", buf_c)
+            # Simulate shell restoring cooked mode during job suspend, then verify SIGCONT re-applies raw + no-ISIG.
+            termios.tcsetattr(m_cnt, termios.TCSANOW, orig_cnt)
+            self.assertTrue(bool(termios.tcgetattr(m_cnt)[3] & termios.ICANON))
             p_cnt.send_signal(signal.SIGCONT)
-            time.sleep(0.1)
+            resynced = False
+            dl_rs = time.monotonic() + 2.0
+            while time.monotonic() < dl_rs:
+                lf = termios.tcgetattr(m_cnt)[3]
+                if not (lf & termios.ICANON) and not (lf & termios.ISIG):
+                    resynced = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(resynced, "SIGCONT did not re-apply raw non-ISIG mode")
             os.write(m_cnt, b"q")
             dl_q = time.monotonic() + 5.0
             while time.monotonic() < dl_q and p_cnt.poll() is None:
