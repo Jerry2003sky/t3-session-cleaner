@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import datetime as dt
 import errno
 import fcntl
@@ -42,8 +43,10 @@ import math
 import os
 import platform
 import plistlib
+import pty
 import pwd
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -51,6 +54,7 @@ import signal
 import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -136,7 +140,8 @@ UPDATE_MAX_BYTES = 2 * 1024 * 1024
 RELEASE_TAG_URL_RE = re.compile(r"/releases/tag/v(\d+\.\d+\.\d+)$")
 SCRIPT_VERSION_RE = re.compile(r'^__version__\s*=\s*"(\d+\.\d+\.\d+)"\s*$', re.MULTILINE)
 SHA256_SUM_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](?:\./)?t3-session-cleaner$")
-SSH_REMOTE_CMD_MAX_BYTES = 122880  # Linux caps one exec argument at 128 KiB (MAX_ARG_STRLEN)
+SSH_BOOTSTRAP_CMD_MAX_BYTES = 8192
+SSH_REMOTE_PYTHON_MAX_LEN = 1024
 SSH_SIMPLE_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]+")
 SSH_REMOTE_PYTHON_RE = re.compile(r"[A-Za-z0-9_./@+-]+")
 SSH_EXIT_OK = 80
@@ -145,7 +150,9 @@ SSH_EXIT_FAIL_CLOSED = 82
 SSH_EXIT_INTERRUPTED = 83
 SSH_EXIT_PY_TOO_OLD = 84
 SSH_EXIT_NO_PTY = 85
-SSH_EXIT_NO_BZ2 = 86
+# 86 is retired (formerly bz2 missing) and must not be reused.
+SSH_EXIT_HANDSHAKE = 87
+SSH_STAGE1_IDLE_TIMEOUT = 60
 
 _REMOTE_SSH_TARGET: Optional[str] = globals().pop("_T3_REMOTE_SSH_TARGET", None)
 _REMOTE_SSH_ACTIVE: bool = bool(globals().pop("_T3_REMOTE_SSH_ACTIVE", False))
@@ -496,11 +503,15 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "ssh_err_nested": "已在远程 SSH 会话中，拒绝再次使用 --ssh 或 --remote-python 分流。",
         "ssh_err_remote_update": "远程 SSH 会话中不支持 --update，请在本机直接执行。",
         "ssh_err_py_too_old": "远端 Python 版本低于 3.8（解释器：{py}），尚未执行清理；请升级或用 --remote-python 指定 Python 3.8+ 路径。",
-        "ssh_err_no_bz2": "Python 缺少 bz2 支持（解释器：{py}），尚未执行清理；请换用完整 Python（远端可用 --remote-python 指定）。",
         "ssh_err_no_pty": "远端拒绝分配 PTY，已在扫描和写入前中止，未执行任何清理。",
-        "ssh_err_not_found": "远端解释器可能不可用（{py}，可用 --remote-python 指定）；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
-        "ssh_err_transport": "SSH 连接、认证、PTY 或服务端命令限制异常（可能包含服务端拒绝长命令）；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
+        "ssh_err_handshake": "远程握手或完整性校验失败，未执行任何清理。",
+        "ssh_err_not_found_not_run": "远端解释器不可用（{py}，可用 --remote-python 指定），未执行任何清理。",
+        "ssh_err_transport_not_run": "SSH 连接、认证或 PTY 分配失败，未执行任何清理。",
+        "ssh_err_transport": "SSH 连接在运行中途断开；未收到清理器完成状态，远端结果未知，请先用 -n 核对，不要直接重试。",
+        "ssh_err_unknown_not_run": "未完成远程握手即退出（退出码 {code}），未执行任何清理。",
         "ssh_err_unknown_status": "未收到清理器完成状态（退出码 {code}），远端结果未知，请先用 -n 核对，不要直接重试。",
+        "ssh_err_interrupted_not_run": "远程执行开始前已中断，未执行任何清理。",
+        "ssh_err_interrupted_unknown": "远程执行开始后被中断，远端结果未知，请先用 -n 核对。",
         "v_working_title": "正在处理",
         "stage_trash": "正在复检并移入废纸篓…",
         "stage_index_prune": "正在备份并同步索引…",
@@ -850,11 +861,15 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "ssh_err_nested": "Already inside a remote SSH session; refusing nested --ssh / --remote-python dispatch.",
         "ssh_err_remote_update": "--update is not allowed inside a remote SSH session; run it locally.",
         "ssh_err_py_too_old": "Remote Python is older than 3.8 ({py}); cleanup did not run. Upgrade Python or pass --remote-python.",
-        "ssh_err_no_bz2": "Python lacks bz2 support ({py}); cleanup did not run. Use a full Python build (or pass --remote-python for remote hosts).",
         "ssh_err_no_pty": "Remote host refused PTY allocation; aborted before scanning or modifying any files.",
-        "ssh_err_not_found": "Remote interpreter may be unavailable ({py}; use --remote-python to override); no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
-        "ssh_err_transport": "SSH transport, authentication, PTY, or server command limit failed (some servers reject long commands); no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
+        "ssh_err_handshake": "Remote handshake or integrity verification failed; no cleanup was executed.",
+        "ssh_err_not_found_not_run": "Remote interpreter is unavailable ({py}; use --remote-python to override); no cleanup was executed.",
+        "ssh_err_transport_not_run": "SSH connection, authentication, or PTY allocation failed; no cleanup was executed.",
+        "ssh_err_transport": "SSH connection dropped after execution started; no cleaner completion status received, remote outcome is unknown — verify with -n before retrying.",
+        "ssh_err_unknown_not_run": "Remote exited before completing handshake (exit code {code}); no cleanup was executed.",
         "ssh_err_unknown_status": "No cleaner completion status received (exit code {code}); remote outcome is unknown — verify with -n before retrying.",
+        "ssh_err_interrupted_not_run": "Interrupted before remote execution started; no cleanup was executed.",
+        "ssh_err_interrupted_unknown": "Interrupted after remote execution started; remote outcome is unknown — verify with -n before retrying.",
         "v_working_title": "Working",
         "stage_trash": "Verifying and moving to Trash…",
         "stage_index_prune": "Backing up and syncing index…",
@@ -1018,10 +1033,6 @@ def _print_cli_err(exc: Exception, st: Style, tr: Translator, *, msg: str = "") 
 
 class OwnerMismatchError(ContractError):
     """Raised when T3/Antigravity data ownership does not match the current effective UID."""
-
-
-class LocalBz2UnavailableError(RuntimeError):
-    """Raised when the local Python interpreter lacks stdlib bz2 support for SSH packaging."""
 
 
 class InterruptedRollback(KeyboardInterrupt):
@@ -7378,6 +7389,7 @@ def confirm_execution(
             print(f"  {st.yellow('⚠')} {sanitize_message_text(reason)}")
 
     prompt_key = "confirm_prune_prompt" if (not chosen and prune_summaries) else "confirm_trash_prompt"
+    _flush_tty_input()
     try:
         return "yes" if input(st.accent_bold(tr(prompt_key))).strip().lower() in ("y", "yes") else "no"
     except (EOFError, KeyboardInterrupt):
@@ -8594,35 +8606,6 @@ def run_self_update(st: Style, tr: Translator, *, target_path: Optional[Path] = 
 # ------------------------- Remote SSH Transport -------------------------
 
 
-_REMOTE_SSH_BOOTSTRAP_BODY = "\n".join((
-    "import signal, sys",
-    f"if _t3_boot_d.get('expect_pty') and not (sys.stdin.isatty() and sys.stdout.isatty()):",
-    f"    sys.exit({SSH_EXIT_NO_PTY})",
-    "if hasattr(signal, 'SIGHUP'):",
-    "    signal.signal(signal.SIGHUP, signal.SIG_IGN)",
-    "sys.argv = ['t3-session-cleaner'] + list(_t3_boot_d['argv'])",
-    "globals()['_T3_REMOTE_SSH_ACTIVE'] = True",
-    "globals()['_T3_REMOTE_SSH_TARGET'] = _t3_boot_d['remote_label']",
-    "_t3_boot_code = compile(_t3_boot_s, 't3-session-cleaner', 'exec')",
-    "del _t3_boot_d, _t3_boot_h, _t3_boot_s",
-    "try:",
-    "    exec(globals().pop('_t3_boot_code'), globals())",
-    "except KeyboardInterrupt:",
-    "    _t3_boot_rc = 130",
-    "except SystemExit as _t3_boot_exc:",
-    "    if _t3_boot_exc.code is None:",
-    "        _t3_boot_rc = 0",
-    "    elif isinstance(_t3_boot_exc.code, int):",
-    "        _t3_boot_rc = _t3_boot_exc.code",
-    "    else:",
-    "        sys.stderr.write(str(_t3_boot_exc.code) + '\\n')",
-    "        _t3_boot_rc = 1",
-    "else:",
-    "    _t3_boot_rc = 0",
-    f"sys.exit({{0: {SSH_EXIT_OK}, 1: {SSH_EXIT_ERR}, 2: {SSH_EXIT_FAIL_CLOSED}, 130: {SSH_EXIT_INTERRUPTED}}}.get(_t3_boot_rc, {SSH_EXIT_ERR}))",
-))
-
-
 def is_remote_ssh_session() -> bool:
     return _REMOTE_SSH_ACTIVE
 
@@ -8737,8 +8720,13 @@ def _validate_ssh_target(raw: str) -> str:
 
 
 def _validate_remote_python(raw: str) -> str:
-    """Validate --remote-python against a strict cross-shell character allowlist."""
-    if not raw or raw.startswith("-") or SSH_REMOTE_PYTHON_RE.fullmatch(raw) is None:
+    """Validate --remote-python against a strict cross-shell character allowlist and length cap."""
+    if (
+        not raw
+        or len(raw) > SSH_REMOTE_PYTHON_MAX_LEN
+        or raw.startswith("-")
+        or SSH_REMOTE_PYTHON_RE.fullmatch(raw) is None
+    ):
         raise ValueError(raw)
     return raw
 
@@ -8767,7 +8755,7 @@ def _strip_ssh_argv(
         except ValueError:
             full_parser.error(
                 f"Invalid --remote-python path {tp_args.remote_python!r}: "
-                "allowed characters are [A-Za-z0-9_./@+-] and it must not start with '-'."
+                f"allowed characters are [A-Za-z0-9_./@+-], max {SSH_REMOTE_PYTHON_MAX_LEN} chars, and no leading '-'."
             )
     out_argv = list(forward_argv)
     if fwd_args.lang is None:
@@ -8777,42 +8765,952 @@ def _strip_ssh_argv(
     return target, remote_python, out_argv
 
 
-def _build_remote_ssh_command(
+@dataclass
+class RemoteSSHLaunch:
+    command: str
+    nonce: str
+    expect_pty: bool
+    z_wire: Optional[bytes]
+    n_wire: bytes
+    ready_z_token: bytes
+    ready_n_token: bytes
+    loaded_token: bytes
+    run_token: bytes
+    go_frame: bytes
+    idle_timeout: int
+
+
+@dataclass
+class _SSHTransportResult:
+    rc: int
+    go_sent: bool
+    saw_run: bool
+    local_interrupted: bool = False
+    term_signal: int = 0
+    local_timeout: bool = False
+    handshake_failed: bool = False
+    diag_tail: bytes = b""
+
+
+def _ssh_token_digest(nonce: str, tag: str) -> str:
+    return hashlib.sha256((nonce + ":" + tag).encode("ascii")).hexdigest()[:32]
+
+
+def _ssh_token_bytes(nonce: str, tag: str) -> bytes:
+    return b"\x1eT3" + _ssh_token_digest(nonce, tag).encode("ascii") + b"\x1e"
+
+
+def _build_stage1_source(
+    nonce: str,
+    *,
+    expect_pty: bool,
+    z_len: int,
+    z_sha: str,
+    n_len: int,
+    n_sha: str,
+    idle_timeout: int,
+) -> str:
+    """Build compact Python 3.8+ stage1 remote loader with fixed-width metadata and zero leaked globals."""
+    p_lit = 1 if expect_pty else 0
+    zl_s = f"{z_len:010d}"
+    nl_s = f"{n_len:010d}"
+    to_s = f"{max(1, min(9999, int(idle_timeout))):04d}"
+    zs = z_sha if z_len > 0 else ("0" * 64)
+    return "\n".join((
+        "import base64 as _t3_s1_b64,errno as _t3_s1_er,hashlib as _t3_s1_hl,json as _t3_s1_js,os as _t3_s1_os,signal as _t3_s1_sg",
+        f"_t3_s1_n={nonce!r};_t3_s1_p={p_lit};_t3_s1_to=int({to_s!r})",
+        f"_t3_s1_zl=int({zl_s!r});_t3_s1_zs={zs!r};_t3_s1_nl=int({nl_s!r});_t3_s1_ns={n_sha!r}",
+        f"if _t3_s1_p and not(_t3_s1_os.isatty(0) and _t3_s1_os.isatty(1)):sys.exit({SSH_EXIT_NO_PTY})",
+        "try:\n import zlib as _t3_s1_z\nexcept Exception:\n _t3_s1_z=None",
+        "if _t3_s1_z is not None and _t3_s1_zl>0:\n _t3_s1_m, _t3_s1_el, _t3_s1_es, _t3_s1_rk='z',_t3_s1_zl,_t3_s1_zs,'ready_z'",
+        "else:\n _t3_s1_m, _t3_s1_el, _t3_s1_es, _t3_s1_rk='n',_t3_s1_nl,_t3_s1_ns,'ready_n'",
+        "def _t3_s1_tok(k):\n return b'\\x1eT3'+_t3_s1_hl.sha256((_t3_s1_n+':'+k).encode('ascii')).hexdigest()[:32].encode('ascii')+b'\\x1e'",
+        "def _t3_s1_wr(d):\n mv=memoryview(d);o=0\n while o<len(mv):\n  try:\n   w=_t3_s1_os.write(1,mv[o:])\n  except InterruptedError:\n   continue\n  if w<=0:raise OSError('short write')\n  o+=w",
+        "def _t3_s1_rd(n):\n b=bytearray()\n while len(b)<n:\n  if hasattr(_t3_s1_sg,'alarm'):_t3_s1_sg.alarm(_t3_s1_to)\n  try:\n   c=_t3_s1_os.read(0,min(16384,n-len(b)))\n  except InterruptedError:\n   continue\n  except OSError:\n   sys.exit(" + str(SSH_EXIT_HANDSHAKE) + ")\n  if not c:sys.exit(" + str(SSH_EXIT_HANDSHAKE) + ")\n  b.extend(c)\n if hasattr(_t3_s1_sg,'alarm'):_t3_s1_sg.alarm(0)\n return bytes(b)",
+        "_t3_s1_ot=None;_t3_s1_tm=None;_t3_s1_oa=None;_t3_s1_ok=False",
+        "if hasattr(_t3_s1_sg,'SIGALRM'):\n _t3_s1_oa=_t3_s1_sg.signal(_t3_s1_sg.SIGALRM,lambda *_a:sys.exit(" + str(SSH_EXIT_HANDSHAKE) + "))",
+        "try:",
+        " if _t3_s1_p:",
+        "  import termios as _t3_s1_tm,tty as _t3_s1_ty",
+        "  _t3_s1_ot=_t3_s1_tm.tcgetattr(0)",
+        "  _t3_s1_ty.setraw(0,_t3_s1_tm.TCSAFLUSH)",
+        "  _t3_s1_rt=_t3_s1_tm.tcgetattr(0)",
+        "  _t3_s1_rt[0]&=~(_t3_s1_tm.INLCR|_t3_s1_tm.IGNCR|_t3_s1_tm.ICRNL|_t3_s1_tm.IXON|_t3_s1_tm.IXOFF|_t3_s1_tm.ISTRIP)",
+        "  _t3_s1_rt[1]&=~_t3_s1_tm.OPOST",
+        "  _t3_s1_rt[3]&=~(_t3_s1_tm.ICANON|_t3_s1_tm.ECHO|_t3_s1_tm.ECHONL|_t3_s1_tm.ISIG|_t3_s1_tm.IEXTEN)",
+        "  _t3_s1_rt[6][_t3_s1_tm.VMIN]=1;_t3_s1_rt[6][_t3_s1_tm.VTIME]=0",
+        "  _t3_s1_tm.tcsetattr(0,_t3_s1_tm.TCSAFLUSH,_t3_s1_rt)",
+        " _t3_s1_wr(_t3_s1_tok(_t3_s1_rk))",
+        " _t3_s1_buf=_t3_s1_rd(_t3_s1_el)",
+        f" if _t3_s1_hl.sha256(_t3_s1_buf).hexdigest()!=_t3_s1_es:sys.exit({SSH_EXIT_HANDSHAKE})",
+        " _t3_s1_raw=_t3_s1_b64.b64decode(_t3_s1_buf,validate=True)",
+        " if _t3_s1_m=='z':_t3_s1_raw=_t3_s1_z.decompress(_t3_s1_raw)",
+        " _t3_s1_hb,_t3_s1_sp,_t3_s1_sb=_t3_s1_raw.partition(b'\\n')",
+        f" if not _t3_s1_sp:sys.exit({SSH_EXIT_HANDSHAKE})",
+        " _t3_s1_hd=_t3_s1_js.loads(_t3_s1_hb.decode('ascii'))",
+        " if not isinstance(_t3_s1_hd,dict) or not isinstance(_t3_s1_hd.get('argv'),list) or not all(isinstance(x,str) for x in _t3_s1_hd['argv']) or not isinstance(_t3_s1_hd.get('remote_label'),str):sys.exit(" + str(SSH_EXIT_HANDSHAKE) + ")",
+        " _t3_s1_code=compile(_t3_s1_sb.decode('utf-8'),'t3-session-cleaner','exec')",
+        " _t3_s1_wr(_t3_s1_tok('loaded'))",
+        " _t3_s1_go=_t3_s1_rd(17)",
+        f" if _t3_s1_go!=b'G'+_t3_s1_n[:16].encode('ascii'):sys.exit({SSH_EXIT_HANDSHAKE})",
+        " _t3_s1_ok=True",
+        "except SystemExit:\n raise",
+        f"except Exception:\n sys.exit({SSH_EXIT_HANDSHAKE})",
+        "finally:",
+        " if hasattr(_t3_s1_sg,'alarm'):_t3_s1_sg.alarm(0)",
+        " if _t3_s1_oa is not None:\n  try:\n   _t3_s1_sg.signal(_t3_s1_sg.SIGALRM,_t3_s1_oa)\n  except Exception:\n   pass",
+        " if _t3_s1_ot is not None and _t3_s1_tm is not None:",
+        "  try:\n   _t3_s1_tm.tcsetattr(0,_t3_s1_tm.TCSAFLUSH,_t3_s1_ot)\n  except (_t3_s1_tm.error,OSError):\n   pass",
+        "if hasattr(_t3_s1_sg,'SIGHUP'):_t3_s1_sg.signal(_t3_s1_sg.SIGHUP,_t3_s1_sg.SIG_IGN)",
+        "sys.argv=['t3-session-cleaner']+_t3_s1_hd['argv']",
+        "globals()['_T3_REMOTE_SSH_ACTIVE']=True",
+        "globals()['_T3_REMOTE_SSH_TARGET']=_t3_s1_hd['remote_label']",
+        "_t3_s1_rtok=_t3_s1_tok('run')",
+        "try:",
+        " _t3_s1_wr(_t3_s1_rtok)",
+        " for _t3_s1_k in [k for k in list(globals()) if k.startswith('_t3_s1_') and k!='_t3_s1_code']:\n  globals().pop(_t3_s1_k,None)",
+        " globals().pop('_t3_s1_k',None)",
+        " exec(globals().pop('_t3_s1_code'),globals())",
+        "except KeyboardInterrupt:\n _t3_rc=130",
+        "except SystemExit as _t3_e:",
+        " if _t3_e.code is None:_t3_rc=0",
+        " elif isinstance(_t3_e.code,int):_t3_rc=_t3_e.code",
+        " else:sys.stderr.write(str(_t3_e.code)+'\\n');_t3_rc=1",
+        "else:\n _t3_rc=0",
+        f"sys.exit({{0:{SSH_EXIT_OK},1:{SSH_EXIT_ERR},2:{SSH_EXIT_FAIL_CLOSED},130:{SSH_EXIT_INTERRUPTED}}}.get(_t3_rc,{SSH_EXIT_ERR}))",
+    ))
+
+
+def _build_remote_ssh_launch(
     target: str,
     remote_python: str,
     forward_argv: Sequence[str],
     *,
     expect_pty: bool,
     script_source: Optional[str] = None,
-) -> str:
-    """Pack script + argv into a single-line cross-shell command under the 120 KiB safety limit."""
-    try:
-        import bz2
-    except Exception as exc:
-        raise LocalBz2UnavailableError("local_no_bz2") from exc
+    nonce: Optional[str] = None,
+    idle_timeout: Optional[int] = None,
+) -> RemoteSSHLaunch:
+    """Build a fixed-size cross-shell bootstrap command plus streamed zlib/raw payload representations."""
     source = script_source if script_source is not None else Path(os.path.abspath(__file__)).read_text(encoding="utf-8")
-    payload = {
-        "boot": _REMOTE_SSH_BOOTSTRAP_BODY,
-        "argv": list(forward_argv),
-        "remote_label": target,
-        "expect_pty": bool(expect_pty),
-    }
-    raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n" + source).encode("utf-8")
-    b64 = base64.b64encode(bz2.compress(raw, compresslevel=9)).decode("ascii")
+    source_bytes = source.encode("utf-8")
+    header_obj = {"argv": list(forward_argv), "remote_label": target}
+    # ensure_ascii=True preserves surrogateescape filename bytes in forwarded CLI args.
+    raw = json.dumps(header_obj, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n" + source_bytes
+    n_wire = base64.b64encode(raw)
+    n_sha = hashlib.sha256(n_wire).hexdigest()
+
+    z_wire: Optional[bytes] = None
+    z_sha = ""
+    try:
+        import zlib
+        z_wire = base64.b64encode(zlib.compress(raw, 6))
+        z_sha = hashlib.sha256(z_wire).hexdigest()
+    except Exception:
+        z_wire = None
+        z_sha = ""
+
+    run_nonce = nonce if nonce is not None else secrets.token_hex(16)
+    to_val = SSH_STAGE1_IDLE_TIMEOUT if idle_timeout is None else max(1, int(idle_timeout))
+    stage1_src = _build_stage1_source(
+        run_nonce,
+        expect_pty=bool(expect_pty),
+        z_len=len(z_wire) if z_wire is not None else 0,
+        z_sha=z_sha,
+        n_len=len(n_wire),
+        n_sha=n_sha,
+        idle_timeout=to_val,
+    )
+    stage1_b64 = base64.b64encode(stage1_src.encode("ascii")).decode("ascii")
     # Single-line ASCII without single quotes, $, !, \, or backticks; Python <3.8 parses and exits 84.
     outer = (
-        "import base64,json,sys;"
+        "import sys;"
         f"sys.version_info<(3,8) and sys.exit({SSH_EXIT_PY_TOO_OLD});"
-        f'exec("try:"+chr(10)+" import bz2"+chr(10)+"except Exception:"+chr(10)+" sys.exit({SSH_EXIT_NO_BZ2})");'
-        f'_t3_boot_h,_,_t3_boot_s=bz2.decompress(base64.b64decode("{b64}")).decode("utf-8").partition(chr(10));'
-        '_t3_boot_d=json.loads(_t3_boot_h);'
-        'exec(_t3_boot_d["boot"],globals())'
+        "sys.path=[p for p in sys.path if p];"
+        "import base64;"
+        f'exec(base64.b64decode("{stage1_b64}"),globals())'
     )
-    remote_cmd = f"{remote_python} -c '{outer}'"
+    remote_cmd = f"{remote_python} -B -c '{outer}'"
     cmd_bytes = len(remote_cmd.encode("utf-8")) + 1
-    if cmd_bytes > SSH_REMOTE_CMD_MAX_BYTES:
+    if cmd_bytes > SSH_BOOTSTRAP_CMD_MAX_BYTES:
         raise ContractError(f"{cmd_bytes}")
-    return remote_cmd
+    return RemoteSSHLaunch(
+        command=remote_cmd,
+        nonce=run_nonce,
+        expect_pty=bool(expect_pty),
+        z_wire=z_wire,
+        n_wire=n_wire,
+        ready_z_token=_ssh_token_bytes(run_nonce, "ready_z"),
+        ready_n_token=_ssh_token_bytes(run_nonce, "ready_n"),
+        loaded_token=_ssh_token_bytes(run_nonce, "loaded"),
+        run_token=_ssh_token_bytes(run_nonce, "run"),
+        go_frame=(b"G" + run_nonce[:16].encode("ascii")),
+        idle_timeout=to_val,
+    )
+
+
+class _TokenScanner:
+    """Incremental byte-stream matcher that holds only genuine prefixes of target tokens."""
+
+    def __init__(self, targets: Sequence[bytes]) -> None:
+        self.targets: Tuple[bytes, ...] = tuple(targets)
+        self._max_hold = max((len(t) - 1 for t in self.targets), default=0)
+        self._buf = bytearray()
+
+    def set_targets(self, targets: Sequence[bytes]) -> None:
+        self.targets = tuple(targets)
+        self._max_hold = max((len(t) - 1 for t in self.targets), default=0)
+
+    def feed(self, data: bytes) -> Tuple[bytes, Optional[bytes], bytes]:
+        if data:
+            self._buf.extend(data)
+        if not self.targets:
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out, None, b""
+        buf_bytes = bytes(self._buf)
+        best_pos = -1
+        best_tok: Optional[bytes] = None
+        for tok in self.targets:
+            pos = buf_bytes.find(tok)
+            if pos != -1 and (best_pos == -1 or pos < best_pos):
+                best_pos = pos
+                best_tok = tok
+        if best_tok is not None:
+            before = buf_bytes[:best_pos]
+            after = buf_bytes[best_pos + len(best_tok) :]
+            self._buf.clear()
+            return before, best_tok, after
+
+        hold = 0
+        tail_start = max(0, len(buf_bytes) - self._max_hold)
+        tail = buf_bytes[tail_start:]
+        pos = tail.find(b"\x1e")
+        while pos != -1:
+            suffix = tail[pos:]
+            if any(t.startswith(suffix) for t in self.targets):
+                hold = len(suffix)
+                break
+            pos = tail.find(b"\x1e", pos + 1)
+        emit_end = len(buf_bytes) - hold
+        emit = buf_bytes[:emit_end]
+        self._buf = bytearray(buf_bytes[emit_end:])
+        return emit, None, b""
+
+    def flush(self) -> bytes:
+        out = bytes(self._buf)
+        self._buf.clear()
+        return out
+
+
+class _LineSanitizer:
+    """Chunk-safe UTF-8 line sanitizer that strips ANSI/control chars while preserving newlines."""
+
+    def __init__(self, max_bytes: int = 16384) -> None:
+        self._dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self._pending = ""
+        self._emitted = 0
+        self._max_bytes = max_bytes
+
+    def _clean_line(self, line: str) -> str:
+        s = ANSI_ESC_RE.sub("", line)
+        s = CTRL_CHAR_RE.sub("", s)
+        s = BIDI_ZW_RE.sub("", s)
+        return s
+
+    def feed(self, data: bytes, *, final: bool = False) -> bytes:
+        if self._emitted >= self._max_bytes:
+            return b""
+        text = self._pending + self._dec.decode(data, final=final)
+        out_parts: List[str] = []
+        while "\n" in text:
+            line, text = text.split("\n", 1)
+            out_parts.append(self._clean_line(line) + "\n")
+        if final and text:
+            out_parts.append(self._clean_line(text))
+            text = ""
+        self._pending = text
+        if not out_parts:
+            return b""
+        raw = "".join(out_parts).encode("utf-8", errors="replace")
+        avail = self._max_bytes - self._emitted
+        if len(raw) > avail:
+            raw = raw[:avail]
+        self._emitted += len(raw)
+        return raw
+
+
+def _get_winsize_bytes(fd: int) -> bytes:
+    try:
+        return fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+    except OSError:
+        return struct.pack("HHHH", 24, 80, 0, 0)
+
+
+def _set_winsize_bytes(fd: int, winsz: bytes) -> None:
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, winsz)
+    except OSError:
+        pass
+
+
+def _set_local_raw_mode(fd: int, *, keep_isig: bool, flush: bool) -> None:
+    when = termios.TCSAFLUSH if flush else termios.TCSANOW
+    tty.setraw(fd, when)
+    if keep_isig:
+        attrs = termios.tcgetattr(fd)
+        attrs[3] |= termios.ISIG
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+
+def _probe_proxy_icanon(master_fd: int) -> Optional[bool]:
+    """Return True if proxy slave is canonical (cooked), False if raw, None on ioctl error."""
+    try:
+        return bool(termios.tcgetattr(master_fd)[3] & termios.ICANON)
+    except (termios.error, OSError):
+        return None
+
+
+def _terminate_ssh_bounded(proc: "subprocess.Popen[bytes]") -> int:
+    """Terminate only our ssh child with bounded terminate->wait->kill->wait; never killpg."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+    rc = proc.poll()
+    return rc if rc is not None else -1
+
+
+def _run_ssh_transport(
+    cmd: Sequence[str],
+    launch: RemoteSSHLaunch,
+    *,
+    use_pty: bool,
+) -> _SSHTransportResult:
+    """Run the unified single-channel SSH streaming state machine for both -T and -t modes."""
+    stdin_fd = 0
+    stdout_fd = 1
+    stderr_fd = 2
+    pipe_chunk = max(1, int(getattr(select, "PIPE_BUF", 512)))
+    high_water = 65536
+
+    orig_local_t: Optional[list] = None
+    master_fd: Optional[int] = None
+    slave_fd: Optional[int] = None
+    wakeup_r: Optional[int] = None
+    wakeup_w: Optional[int] = None
+    old_wakeup: Optional[int] = None
+    saved_handlers: Dict[int, object] = {}
+    proc: Optional["subprocess.Popen[bytes]"] = None
+
+    interrupted = False
+    term_signal = 0
+    winch_pending = False
+    cont_pending = False
+    is_main_thread = threading.current_thread() is threading.main_thread()
+
+    try:
+        if use_pty:
+            orig_local_t = termios.tcgetattr(stdin_fd)
+            master_fd, slave_fd = pty.openpty()
+            # Copy cooked user termios and winsize before Popen so OpenSSH sends real cooked modes in pty-req.
+            termios.tcsetattr(slave_fd, termios.TCSANOW, orig_local_t)
+            _set_winsize_bytes(slave_fd, _get_winsize_bytes(stdin_fd))
+            proc = subprocess.Popen(cmd, stdin=slave_fd, stdout=subprocess.PIPE, stderr=None)
+            os.close(slave_fd)
+            slave_fd = None
+            remote_in_fd: Optional[int] = master_fd
+        else:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None)
+            assert proc.stdin is not None
+            remote_in_fd = proc.stdin.fileno()
+
+        assert proc.stdout is not None
+        ssh_out_fd: Optional[int] = proc.stdout.fileno()
+        if remote_in_fd is not None:
+            os.set_blocking(remote_in_fd, False)
+        os.set_blocking(ssh_out_fd, False)
+
+        wakeup_r, wakeup_w = os.pipe()
+        os.set_blocking(wakeup_r, False)
+        os.set_blocking(wakeup_w, False)
+
+        if is_main_thread:
+            old_wakeup = signal.set_wakeup_fd(wakeup_w, warn_on_full_buffer=False)
+
+            def _install(sig_name: str, handler: Callable[[int, object], None]) -> None:
+                sig_num = getattr(signal, sig_name, None)
+                if sig_num is None:
+                    return
+                prev = signal.getsignal(sig_num)
+                if prev == signal.SIG_IGN:
+                    return
+                saved_handlers[sig_num] = prev
+                signal.signal(sig_num, handler)
+
+            def _on_sigint(_s: int, _f: object) -> None:
+                nonlocal interrupted
+                interrupted = True
+
+            def _on_term(sig_num: int, _f: object) -> None:
+                nonlocal term_signal
+                if term_signal == 0:
+                    term_signal = sig_num
+
+            def _on_winch(_s: int, _f: object) -> None:
+                nonlocal winch_pending
+                winch_pending = True
+
+            def _on_cont(_s: int, _f: object) -> None:
+                nonlocal cont_pending
+                cont_pending = True
+
+            _install("SIGINT", _on_sigint)
+            _install("SIGTERM", _on_term)
+            _install("SIGHUP", _on_term)
+            if use_pty:
+                _install("SIGWINCH", _on_winch)
+                _install("SIGCONT", _on_cont)
+
+        state = "PRE"
+        scanner = _TokenScanner([launch.ready_z_token, launch.ready_n_token])
+        pre_sanitizer = _LineSanitizer()
+        to_remote = bytearray()
+        to_local = bytearray()
+        diag_tail = bytearray()
+        go_buf = launch.go_frame
+        go_off = 0
+        go_sent = False
+        saw_run = False
+        local_raw = False
+        local_isig = False
+        pending_ctrl_c = False
+        local_timeout = False
+        handshake_failed = False
+
+        master_read_open = use_pty and master_fd is not None
+        remote_in_open = remote_in_fd is not None
+        ssh_out_open = True
+        stdin_open = use_pty
+        stdout_closed = False
+
+        proxy_saw_raw = False
+        proxy_paused = False
+        proxy_probe_errs = 0
+
+        wire_len = 0
+        phase_deadline: Optional[float] = None
+        last_progress = time.monotonic()
+
+        def _append_diag(chunk: bytes) -> None:
+            if not chunk:
+                return
+            diag_tail.extend(chunk)
+            if len(diag_tail) > 4096:
+                del diag_tail[: len(diag_tail) - 4096]
+
+        def _write_stderr_best_effort(data: bytes) -> None:
+            if not data:
+                return
+            try:
+                os.write(stderr_fd, data)
+            except OSError:
+                pass
+
+        def _close_remote_stdin() -> None:
+            nonlocal remote_in_open, remote_in_fd
+            if not remote_in_open:
+                return
+            remote_in_open = False
+            if not use_pty and proc is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                remote_in_fd = None
+
+        def _restore_local_cooked() -> None:
+            nonlocal local_raw, local_isig
+            if use_pty and orig_local_t is not None and local_raw:
+                try:
+                    termios.tcsetattr(stdin_fd, termios.TCSANOW, orig_local_t)
+                except (termios.error, OSError):
+                    pass
+                local_raw = False
+                local_isig = False
+
+        def _sync_proxy_mode() -> bool:
+            """Mirror local OpenSSH client's proxy slave ICANON state; returns False on persistent probe error."""
+            nonlocal proxy_saw_raw, proxy_paused, proxy_probe_errs, local_raw, local_isig
+            if not use_pty or master_fd is None or proc is None or proc.poll() is not None:
+                return True
+            icanon = _probe_proxy_icanon(master_fd)
+            if icanon is None:
+                proxy_probe_errs += 1
+                if proxy_probe_errs >= 5 and local_raw:
+                    _restore_local_cooked()
+                    return False
+                return True
+            proxy_probe_errs = 0
+            if not icanon:
+                proxy_saw_raw = True
+                if proxy_paused:
+                    proxy_paused = False
+                    if state in ("SEND_GO", "WAIT_RUN", "RUN") and not local_raw:
+                        try:
+                            _set_local_raw_mode(stdin_fd, keep_isig=(state != "RUN"), flush=False)
+                            local_raw = True
+                            local_isig = state != "RUN"
+                        except (termios.error, OSError):
+                            return False
+            elif proxy_saw_raw:
+                if not proxy_paused:
+                    proxy_paused = True
+                    _restore_local_cooked()
+            return True
+
+        def _handle_ssh_stdout_bytes(chunk: bytes) -> None:
+            nonlocal state, wire_len, phase_deadline, last_progress, saw_run
+            nonlocal local_raw, local_isig, pending_ctrl_c, handshake_failed
+            data = chunk
+            while data:
+                if state == "RUN":
+                    if not stdout_closed:
+                        to_local.extend(data)
+                    return
+                emit, matched, rest = scanner.feed(data)
+                if emit:
+                    if state == "PRE":
+                        if use_pty:
+                            if not stdout_closed:
+                                to_local.extend(emit)
+                        else:
+                            _write_stderr_best_effort(pre_sanitizer.feed(emit))
+                    else:
+                        _append_diag(emit)
+                if matched is None:
+                    return
+                data = rest
+                now = time.monotonic()
+                if state == "PRE":
+                    if matched == launch.ready_z_token:
+                        if launch.z_wire is None:
+                            handshake_failed = True
+                            return
+                        wire = launch.z_wire
+                    else:
+                        wire = launch.n_wire
+                    if not use_pty:
+                        _write_stderr_best_effort(pre_sanitizer.feed(b"", final=True))
+                    wire_len = len(wire)
+                    to_remote.extend(wire)
+                    state = "SEND"
+                    scanner.set_targets([launch.loaded_token])
+                    last_progress = now
+                    phase_deadline = now + max(float(launch.idle_timeout) + 5.0, 65.0 + wire_len / 1024.0)
+                elif state in ("SEND", "WAIT_LOADED"):
+                    if matched == launch.loaded_token:
+                        state = "ARM"
+                        scanner.set_targets([launch.run_token])
+                        last_progress = now
+                        phase_deadline = now + max(float(launch.idle_timeout) + 5.0, 65.0)
+                elif state in ("ARM", "SEND_GO", "WAIT_RUN"):
+                    if matched == launch.run_token:
+                        saw_run = True
+                        state = "RUN"
+                        phase_deadline = None
+                        if use_pty:
+                            try:
+                                termios.tcflush(stdin_fd, termios.TCIFLUSH)
+                                _set_local_raw_mode(stdin_fd, keep_isig=False, flush=False)
+                                local_raw = True
+                                local_isig = False
+                            except (termios.error, OSError):
+                                _restore_local_cooked()
+                                handshake_failed = True
+                                return
+                            if pending_ctrl_c:
+                                pending_ctrl_c = False
+                                to_remote.extend(b"\x03")
+                        if data and not stdout_closed:
+                            to_local.extend(data)
+                        return
+
+        def _flush_to_local_step() -> None:
+            nonlocal stdout_closed
+            if not to_local or stdout_closed:
+                return
+            chunk = bytes(to_local[:pipe_chunk])
+            try:
+                w = os.write(stdout_fd, chunk)
+            except BlockingIOError:
+                return
+            except (BrokenPipeError, OSError) as exc:
+                err_no = getattr(exc, "errno", None)
+                if err_no in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return
+                if err_no == errno.EINTR:
+                    return
+                stdout_closed = True
+                to_local.clear()
+                return
+            if w > 0:
+                del to_local[:w]
+
+        crit_sigs = {
+            s for s in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None))
+            if s is not None
+        }
+
+        while True:
+            # Drain wakeup pipe.
+            if wakeup_r is not None:
+                while True:
+                    try:
+                        if not os.read(wakeup_r, 256):
+                            break
+                    except OSError:
+                        break
+
+            if use_pty and winch_pending and master_fd is not None:
+                winch_pending = False
+                _set_winsize_bytes(master_fd, _get_winsize_bytes(stdin_fd))
+                if proc.poll() is None:
+                    try:
+                        os.kill(proc.pid, signal.SIGWINCH)
+                    except ProcessLookupError:
+                        pass
+
+            if use_pty and cont_pending and master_fd is not None:
+                cont_pending = False
+                _set_winsize_bytes(master_fd, _get_winsize_bytes(stdin_fd))
+                if state in ("SEND_GO", "WAIT_RUN", "RUN") and not proxy_paused:
+                    try:
+                        _set_local_raw_mode(stdin_fd, keep_isig=(state != "RUN"), flush=False)
+                        local_raw = True
+                        local_isig = state != "RUN"
+                    except (termios.error, OSError):
+                        pass
+
+            if term_signal or handshake_failed:
+                break
+
+            if interrupted:
+                if not go_sent:
+                    _close_remote_stdin()
+                    break
+                if use_pty:
+                    interrupted = False
+                    if state == "RUN":
+                        to_remote.extend(b"\x03")
+                    else:
+                        pending_ctrl_c = True
+                else:
+                    break
+
+            if state in ("SEND", "WAIT_LOADED", "ARM", "SEND_GO", "WAIT_RUN"):
+                if not _sync_proxy_mode():
+                    handshake_failed = True
+                    break
+                if phase_deadline is not None and time.monotonic() > phase_deadline:
+                    local_timeout = True
+                    _close_remote_stdin()
+                    break
+            elif state == "RUN":
+                if not _sync_proxy_mode():
+                    break
+
+            if state == "ARM":
+                if interrupted or term_signal:
+                    _close_remote_stdin()
+                    break
+                if use_pty and proxy_paused:
+                    pass
+                else:
+                    if use_pty:
+                        try:
+                            _set_local_raw_mode(stdin_fd, keep_isig=True, flush=True)
+                            local_raw = True
+                            local_isig = True
+                        except (termios.error, OSError):
+                            handshake_failed = True
+                            break
+                    if interrupted or term_signal:
+                        _close_remote_stdin()
+                        break
+                    state = "SEND_GO"
+                    go_off = 0
+                    phase_deadline = time.monotonic() + max(float(launch.idle_timeout) + 5.0, 65.0)
+
+            if proc.poll() is not None:
+                break
+
+            rlist: List[int] = []
+            wlist: List[int] = []
+            if wakeup_r is not None:
+                rlist.append(wakeup_r)
+            if ssh_out_open and ssh_out_fd is not None and len(to_local) < high_water:
+                rlist.append(ssh_out_fd)
+            if master_read_open and master_fd is not None:
+                rlist.append(master_fd)
+            if (
+                use_pty
+                and state == "RUN"
+                and stdin_open
+                and not proxy_paused
+                and len(to_remote) < high_water
+            ):
+                rlist.append(stdin_fd)
+            if remote_in_open and remote_in_fd is not None and not proxy_paused:
+                if state == "SEND_GO" and go_off < len(go_buf):
+                    wlist.append(remote_in_fd)
+                elif to_remote:
+                    wlist.append(remote_in_fd)
+            if to_local and not stdout_closed:
+                wlist.append(stdout_fd)
+
+            try:
+                readable, writable, _ = select.select(rlist, wlist, [], 0.1)
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EBADF and stdout_fd in wlist:
+                    stdout_closed = True
+                    to_local.clear()
+                    continue
+                break
+
+            if master_fd is not None and master_fd in readable:
+                try:
+                    discard = os.read(master_fd, 4096)
+                    if not discard:
+                        master_read_open = False
+                except BlockingIOError:
+                    pass
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                        master_read_open = False
+
+            if ssh_out_fd is not None and ssh_out_fd in readable:
+                try:
+                    chunk = os.read(ssh_out_fd, 16384)
+                except BlockingIOError:
+                    chunk = None
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                        chunk = None
+                    else:
+                        ssh_out_open = False
+                        chunk = b""
+                if chunk is not None:
+                    if not chunk:
+                        ssh_out_open = False
+                        tail = scanner.flush()
+                        if tail:
+                            if state == "PRE":
+                                if use_pty:
+                                    if not stdout_closed:
+                                        to_local.extend(tail)
+                                else:
+                                    _write_stderr_best_effort(pre_sanitizer.feed(tail, final=True))
+                            elif state == "RUN":
+                                if not stdout_closed:
+                                    to_local.extend(tail)
+                            else:
+                                _append_diag(tail)
+                    else:
+                        _handle_ssh_stdout_bytes(chunk)
+
+            if stdin_fd in readable and state == "RUN" and not proxy_paused:
+                if not _sync_proxy_mode():
+                    break
+                if not proxy_paused:
+                    try:
+                        kdata = os.read(stdin_fd, 4096)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            stdin_open = False
+                        kdata = b""
+                    if not kdata:
+                        stdin_open = False
+                    else:
+                        to_remote.extend(kdata)
+
+            if remote_in_fd is not None and remote_in_fd in writable and not proxy_paused:
+                if state == "SEND_GO" and go_off < len(go_buf):
+                    old_mask = None
+                    if is_main_thread and crit_sigs and hasattr(signal, "pthread_sigmask"):
+                        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, crit_sigs)
+                    try:
+                        if interrupted or term_signal:
+                            _close_remote_stdin()
+                            break
+                        try:
+                            w = os.write(remote_in_fd, go_buf[go_off:])
+                        except BlockingIOError:
+                            w = 0
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                                w = 0
+                            else:
+                                remote_in_open = False
+                                w = 0
+                        if w > 0:
+                            go_off += w
+                            last_progress = time.monotonic()
+                            if go_off >= len(go_buf):
+                                go_sent = True
+                                state = "WAIT_RUN"
+                                phase_deadline = last_progress + max(float(launch.idle_timeout) + 5.0, 65.0)
+                                if not use_pty:
+                                    _close_remote_stdin()
+                    finally:
+                        if old_mask is not None:
+                            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                elif to_remote:
+                    if use_pty and state == "SEND":
+                        if not _sync_proxy_mode():
+                            handshake_failed = True
+                            break
+                        if proxy_paused:
+                            continue
+                    try:
+                        w = os.write(remote_in_fd, memoryview(to_remote)[:16384])
+                    except BlockingIOError:
+                        w = 0
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            w = 0
+                        else:
+                            remote_in_open = False
+                            w = 0
+                    if w > 0:
+                        del to_remote[:w]
+                        last_progress = time.monotonic()
+                        if state == "SEND" and not to_remote:
+                            state = "WAIT_LOADED"
+                            phase_deadline = last_progress + max(float(launch.idle_timeout) + 5.0, 65.0 + wire_len / 1024.0)
+
+            if stdout_fd in writable:
+                _flush_to_local_step()
+
+        # Terminate ssh child if we exited due to local interrupt, signal, timeout, or handshake error.
+        if proc.poll() is None and (term_signal or local_timeout or handshake_failed or (interrupted and not go_sent) or (interrupted and not use_pty)):
+            _terminate_ssh_bounded(proc)
+
+        # Bounded final drain of ssh_stdout through the active scanner so fast GO -> RUN -> exit 80 is never missed.
+        if ssh_out_open and ssh_out_fd is not None:
+            drain_deadline = time.monotonic() + 0.25
+            drained = 0
+            while drained < 1048576 and time.monotonic() < drain_deadline:
+                try:
+                    r_fin, _, _ = select.select([ssh_out_fd], [], [], max(0.0, min(0.05, drain_deadline - time.monotonic())))
+                except (InterruptedError, OSError):
+                    break
+                if not r_fin:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(ssh_out_fd, 16384)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+                if not chunk:
+                    tail = scanner.flush()
+                    if tail:
+                        if state == "PRE":
+                            if use_pty and not stdout_closed:
+                                to_local.extend(tail)
+                            elif not use_pty:
+                                _write_stderr_best_effort(pre_sanitizer.feed(tail, final=True))
+                        elif state == "RUN" and not stdout_closed:
+                            to_local.extend(tail)
+                        else:
+                            _append_diag(tail)
+                    break
+                drained += len(chunk)
+                _handle_ssh_stdout_bytes(chunk)
+
+        # Flush remaining buffered application output without a short timeout so slow pagers (| less) are not truncated.
+        while to_local and not stdout_closed and not term_signal:
+            r_fl = [wakeup_r] if wakeup_r is not None else []
+            try:
+                _, w_fl, _ = select.select(r_fl, [stdout_fd], [], 0.1)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if wakeup_r is not None:
+                while True:
+                    try:
+                        if not os.read(wakeup_r, 256):
+                            break
+                    except OSError:
+                        break
+            if stdout_fd in w_fl:
+                _flush_to_local_step()
+
+        rc = proc.poll()
+        if rc is None:
+            rc = proc.wait()
+
+        return _SSHTransportResult(
+            rc=rc,
+            go_sent=go_sent,
+            saw_run=saw_run,
+            local_interrupted=interrupted,
+            term_signal=term_signal,
+            local_timeout=local_timeout,
+            handshake_failed=handshake_failed,
+            diag_tail=bytes(diag_tail),
+        )
+    finally:
+        if proc is not None and proc.poll() is None:
+            _terminate_ssh_bounded(proc)
+        if use_pty and orig_local_t is not None:
+            # Always restore real terminal attrs even if killed during ssh password prompt before local_raw.
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, orig_local_t)
+            except (termios.error, OSError):
+                pass
+        if is_main_thread:
+            for sig_num, prev in saved_handlers.items():
+                try:
+                    signal.signal(sig_num, prev)  # type: ignore[arg-type]
+                except (OSError, ValueError):
+                    pass
+            if old_wakeup is not None:
+                try:
+                    signal.set_wakeup_fd(old_wakeup)
+                except (OSError, ValueError):
+                    pass
+        for fd_opt in (slave_fd, master_fd, wakeup_r, wakeup_w):
+            if fd_opt is not None:
+                try:
+                    os.close(fd_opt)
+                except OSError:
+                    pass
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
 
 def run_remote_ssh(
@@ -8823,87 +9721,118 @@ def run_remote_ssh(
     tr: Translator,
     *,
     script_source: Optional[str] = None,
+    idle_timeout: Optional[int] = None,
 ) -> int:
-    """Execute this cleaner over a single SSH exec channel with explicit completion code mapping."""
+    """Execute this cleaner over a single SSH exec channel with streaming payload and staged exit mapping."""
     ssh_bin = ssh_bin_path()
     if not ssh_bin.is_file():
         print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_missing', bin=escape_display_path(str(ssh_bin)))}", file=sys.stderr)
         return 1
 
-    use_pty = sys.stdin.isatty() and sys.stdout.isatty()
+    stdin_is_tty = sys.stdin.isatty()
+    stdout_is_tty = sys.stdout.isatty()
+    use_pty = stdin_is_tty and stdout_is_tty
     try:
-        remote_cmd = _build_remote_ssh_command(
-            target, remote_python, forward_argv, expect_pty=use_pty, script_source=script_source
+        launch = _build_remote_ssh_launch(
+            target,
+            remote_python,
+            forward_argv,
+            expect_pty=use_pty,
+            script_source=script_source,
+            idle_timeout=idle_timeout,
         )
     except ContractError as exc:
         print(
             f"{st.bold_red('ERROR (fail-closed): ')}"
-            f"{tr('ssh_err_cmd_too_large', size=sanitize_display_text(str(exc)), limit=str(SSH_REMOTE_CMD_MAX_BYTES))}",
-            file=sys.stderr,
-        )
-        return 2
-    except LocalBz2UnavailableError:
-        print(
-            f"{st.bold_red('ERROR (fail-closed): ')}"
-            f"{tr('ssh_err_no_bz2', py=sanitize_display_text(sys.executable))}",
+            f"{tr('ssh_err_cmd_too_large', size=sanitize_display_text(str(exc)), limit=str(SSH_BOOTSTRAP_CMD_MAX_BYTES))}",
             file=sys.stderr,
         )
         return 2
 
-    cmd = [str(ssh_bin), "-t" if use_pty else "-T"]
-    if not sys.stdin.isatty():
+    cmd = [str(ssh_bin), "-t", "-e", "none"] if use_pty else [str(ssh_bin), "-T"]
+    if not stdin_is_tty:
         cmd.extend(["-o", "BatchMode=yes"])
-    cmd.extend(["--", target, remote_cmd])
+    cmd.extend(["--", target, launch.command])
 
-    # Spawn before ignoring SIGINT so child ssh inherits default SIGINT handling while parent waits cleanly.
-    prev_sigint = signal.getsignal(signal.SIGINT)
     try:
-        proc = subprocess.Popen(cmd)
+        res = _run_ssh_transport(cmd, launch, use_pty=use_pty)
     except OSError as exc:
         print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_exec', err=sanitize_display_text(str(exc)))}", file=sys.stderr)
         return 1
-    try:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        rc = proc.wait()
-    except KeyboardInterrupt:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        rc = proc.wait()
-    finally:
-        signal.signal(signal.SIGINT, prev_sigint)
 
-    mapped = {
-        SSH_EXIT_OK: 0,
-        SSH_EXIT_ERR: 1,
-        SSH_EXIT_FAIL_CLOSED: 2,
-        SSH_EXIT_INTERRUPTED: 130,
-    }
-    if rc in mapped:
-        return mapped[rc]
+    def _emit_diag_tail() -> None:
+        if not res.diag_tail:
+            return
+        clean = sanitize_message_text(res.diag_tail.decode("utf-8", errors="replace"))
+        if clean:
+            print(f"  {clean[:512]}", file=sys.stderr)
+
+    if res.term_signal:
+        key = "ssh_err_interrupted_unknown" if res.go_sent else "ssh_err_interrupted_not_run"
+        print(f"{st.bold_red('ERROR: ')}{tr(key)}", file=sys.stderr)
+        return 128 + res.term_signal
+
+    if res.local_interrupted:
+        key = "ssh_err_interrupted_unknown" if res.go_sent else "ssh_err_interrupted_not_run"
+        print(f"{st.bold_red('ERROR: ')}{tr(key)}", file=sys.stderr)
+        return 130
+
+    if res.local_timeout or res.handshake_failed:
+        _emit_diag_tail()
+        if res.go_sent:
+            print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_unknown_status', code=str(res.rc))}", file=sys.stderr)
+            return 1
+        print(f"{st.bold_red('ERROR (fail-closed): ')}{tr('ssh_err_handshake')}", file=sys.stderr)
+        return 2
+
+    rc = res.rc
+    if res.go_sent and res.saw_run:
+        mapped = {
+            SSH_EXIT_OK: 0,
+            SSH_EXIT_ERR: 1,
+            SSH_EXIT_FAIL_CLOSED: 2,
+            SSH_EXIT_INTERRUPTED: 130,
+        }
+        if rc in mapped:
+            return mapped[rc]
+        if rc == 255:
+            print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_transport')}", file=sys.stderr)
+            return 255
+        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_unknown_status', code=str(rc))}", file=sys.stderr)
+        return 1
+
+    if res.go_sent:
+        if rc == 255:
+            print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_transport')}", file=sys.stderr)
+            return 255
+        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_unknown_status', code=str(rc))}", file=sys.stderr)
+        return 1
+
+    # Before GO was committed: guaranteed that no remote cleanup started.
     if rc == SSH_EXIT_PY_TOO_OLD:
         print(
             f"{st.bold_red('ERROR (fail-closed): ')}{tr('ssh_err_py_too_old', py=sanitize_display_text(remote_python))}",
             file=sys.stderr,
         )
         return 2
-    if rc == SSH_EXIT_NO_BZ2:
-        print(
-            f"{st.bold_red('ERROR (fail-closed): ')}{tr('ssh_err_no_bz2', py=sanitize_display_text(remote_python))}",
-            file=sys.stderr,
-        )
-        return 2
     if rc == SSH_EXIT_NO_PTY:
         print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_no_pty')}", file=sys.stderr)
         return 1
+    if rc == SSH_EXIT_HANDSHAKE:
+        _emit_diag_tail()
+        print(f"{st.bold_red('ERROR (fail-closed): ')}{tr('ssh_err_handshake')}", file=sys.stderr)
+        return 2
     if rc == 127:
         print(
-            f"{st.bold_red('ERROR: ')}{tr('ssh_err_not_found', py=sanitize_display_text(remote_python))}",
+            f"{st.bold_red('ERROR: ')}{tr('ssh_err_not_found_not_run', py=sanitize_display_text(remote_python))}",
             file=sys.stderr,
         )
         return 1
     if rc == 255:
-        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_transport')}", file=sys.stderr)
+        print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_transport_not_run')}", file=sys.stderr)
         return 255
-    print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_unknown_status', code=str(rc))}", file=sys.stderr)
+    _emit_diag_tail()
+    print(f"{st.bold_red('ERROR: ')}{tr('ssh_err_unknown_not_run', code=str(rc))}", file=sys.stderr)
     return 1
 
 

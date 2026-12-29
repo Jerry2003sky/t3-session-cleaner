@@ -5092,14 +5092,14 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual((acp / "conversation_summaries.db").read_bytes(), sdb_orig)
 
     def _make_mock_ssh(self, name: str = "mock_ssh", *, mode: str = "exec", fixed_rc: int = 0) -> Tuple[Path, Path]:
-        """Create an isolated mock ssh executable that records argv and optionally executes the remote command."""
+        """Create an isolated mock ssh executable that emulates -T pipes and -t inner cooked PTY forwarding."""
         log_file = self.root / f"{name}.argv.json"
         bin_dir = self.root / "ssh_stubs"
         bin_dir.mkdir(exist_ok=True)
         stub = bin_dir / name
         stub.write_text(
             f"#!{sys.executable}\n"
-            "import json, os, subprocess, sys\n"
+            "import errno, fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time, tty\n"
             f"log_path = {str(log_file)!r}\n"
             "with open(log_path, 'w', encoding='utf-8') as f:\n"
             "    json.dump({'argv': sys.argv[1:], 'stdin_tty': sys.stdin.isatty(), 'stdout_tty': sys.stdout.isatty()}, f)\n"
@@ -5110,12 +5110,106 @@ class TestT3SessionCleaner(unittest.TestCase):
             "    sys.stderr.write('missing -- separator\\n')\n"
             "    sys.exit(255)\n"
             "idx = sys.argv[1:].index('--')\n"
+            "ssh_flags = sys.argv[1:][:idx]\n"
             "remote_cmd = sys.argv[1:][idx + 2]\n"
             "if mode == 'exec_no_pty':\n"
             "    res = subprocess.run(['/bin/sh', '-c', remote_cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
             "    sys.stdout.buffer.write(res.stdout)\n"
             "    sys.stderr.buffer.write(res.stderr)\n"
             "    sys.exit(res.returncode)\n"
+            "if '-t' in ssh_flags and sys.stdin.isatty():\n"
+            "    orig_in = termios.tcgetattr(0)\n"
+            "    try:\n"
+            "        winsz = fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\x00' * 8)\n"
+            "    except OSError:\n"
+            "        winsz = struct.pack('HHHH', 24, 80, 0, 0)\n"
+            "    im, islv = pty.openpty()\n"
+            "    termios.tcsetattr(islv, termios.TCSANOW, orig_in)\n"
+            "    try:\n"
+            "        fcntl.ioctl(islv, termios.TIOCSWINSZ, winsz)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    tty.setraw(0, termios.TCSANOW)\n"
+            "    child = subprocess.Popen(['/bin/sh', '-c', remote_cmd], stdin=islv, stdout=islv, stderr=islv, start_new_session=True)\n"
+            "    os.close(islv)\n"
+            "    os.set_blocking(im, False)\n"
+            "    os.set_blocking(0, False)\n"
+            "    winch_flag = [False]\n"
+            "    def _on_winch(_s, _f):\n"
+            "        winch_flag[0] = True\n"
+            "    signal.signal(signal.SIGWINCH, _on_winch)\n"
+            "    to_child = bytearray()\n"
+            "    to_out = bytearray()\n"
+            "    in_open = True\n"
+            "    im_open = True\n"
+            "    try:\n"
+            "        while True:\n"
+            "            if winch_flag[0]:\n"
+            "                winch_flag[0] = False\n"
+            "                try:\n"
+            "                    ws = fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\x00' * 8)\n"
+            "                    fcntl.ioctl(im, termios.TIOCSWINSZ, ws)\n"
+            "                    os.killpg(child.pid, signal.SIGWINCH)\n"
+            "                except OSError:\n"
+            "                    pass\n"
+            "            if child.poll() is not None and not im_open and not to_out:\n"
+            "                break\n"
+            "            rl, wl = [], []\n"
+            "            if in_open and len(to_child) < 65536: rl.append(0)\n"
+            "            if im_open and len(to_out) < 65536: rl.append(im)\n"
+            "            if to_child and im_open: wl.append(im)\n"
+            "            if to_out: wl.append(1)\n"
+            "            if not rl and not wl:\n"
+            "                if child.poll() is not None:\n"
+            "                    break\n"
+            "                time.sleep(0.01)\n"
+            "                continue\n"
+            "            try:\n"
+            "                rdy, wrdy, _ = select.select(rl, wl, [], 0.05)\n"
+            "            except InterruptedError:\n"
+            "                continue\n"
+            "            if 0 in rdy:\n"
+            "                try:\n"
+            "                    c = os.read(0, 16384)\n"
+            "                    if not c: in_open = False\n"
+            "                    else: to_child.extend(c)\n"
+            "                except BlockingIOError:\n"
+            "                    pass\n"
+            "                except OSError:\n"
+            "                    in_open = False\n"
+            "            if im in rdy:\n"
+            "                try:\n"
+            "                    c = os.read(im, 16384)\n"
+            "                    if not c: im_open = False\n"
+            "                    else: to_out.extend(c)\n"
+            "                except BlockingIOError:\n"
+            "                    pass\n"
+            "                except OSError:\n"
+            "                    im_open = False\n"
+            "            if im in wrdy and to_child:\n"
+            "                try:\n"
+            "                    w = os.write(im, memoryview(to_child)[:4096])\n"
+            "                    if w > 0: del to_child[:w]\n"
+            "                except BlockingIOError:\n"
+            "                    pass\n"
+            "                except OSError:\n"
+            "                    to_child.clear()\n"
+            "            if 1 in wrdy and to_out:\n"
+            "                try:\n"
+            "                    w = os.write(1, memoryview(to_out)[:512])\n"
+            "                    if w > 0: del to_out[:w]\n"
+            "                except BlockingIOError:\n"
+            "                    pass\n"
+            "                except OSError:\n"
+            "                    to_out.clear()\n"
+            "                    break\n"
+            "        rc = child.wait()\n"
+            "    finally:\n"
+            "        try: termios.tcsetattr(0, termios.TCSANOW, orig_in)\n"
+            "        except Exception: pass\n"
+            "        try: os.close(im)\n"
+            "        except OSError: pass\n"
+            "    sys.exit(rc)\n"
             "res = subprocess.run(['/bin/sh', '-c', remote_cmd])\n"
             "sys.exit(res.returncode)\n",
             encoding="utf-8",
@@ -5305,7 +5399,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("\x1b[", joined_n)
         self.assertIn("[SSH: gpu-box · ", strip_ansi(joined_n))
         rec_pty = json.loads(log_exec.read_text(encoding="utf-8"))
-        self.assertEqual(rec_pty["argv"][:3], ["-t", "--", "gpu-box"])
+        self.assertEqual(rec_pty["argv"][:5], ["-t", "-e", "none", "--", "gpu-box"])
+        self.assertNotIn("\x1eT3", joined_n)
 
         rc_tui, caps_tui = run_pty(
             [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "--lang", "en", "-i"],
@@ -5314,23 +5409,27 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc_tui, 0, "".join(strip_ansi(c) for c in caps_tui))
         self.assertIn("[SSH: gpu-box · ", strip_ansi(caps_tui[0]))
+        self.assertNotIn("\x1eT3", "".join(caps_tui))
         self.assertFalse((remote_cfg / "t3-session-cleaner" / "config.json").exists())
 
         # (3) Asymmetric redirections: both pass -T, while BatchMode=yes is only added when stdin is not a TTY.
+        # A ForceCommand/stub exiting 80 without completing handshake is rejected (exit 1, not 0).
         ssh_fix, log_fix = self._make_mock_ssh("ssh_fix80", mode="fixed", fixed_rc=80)
         with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_fix)}):
             for stdin_tty, stdout_tty, exp_prefix in (
                 (True, False, ["-T", "--", "gpu-box"]),
                 (False, True, ["-T", "-o", "BatchMode=yes", "--", "gpu-box"]),
             ):
+                err_a = io.StringIO()
                 with mock.patch.object(sys.stdin, "isatty", return_value=stdin_tty), mock.patch.object(
                     sys.stdout, "isatty", return_value=stdout_tty
-                ):
+                ), redirect_stderr(err_a):
                     rc_asym = mod.run_remote_ssh(
                         "gpu-box", sys.executable, ["--t3-home", str(t), "-n", "--lang", "en"],
                         mod.Style(False), mod.Translator("en"),
                     )
-                self.assertEqual(rc_asym, 0)
+                self.assertEqual(rc_asym, 1)
+                self.assertIn("before completing handshake", err_a.getvalue().lower())
                 rec_a = json.loads(log_fix.read_text(encoding="utf-8"))
                 self.assertEqual(rec_a["argv"][: len(exp_prefix)], exp_prefix)
 
@@ -5345,53 +5444,90 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("refused PTY", strip_ansi("".join(caps_nopty)))
         self.assertTrue(target_db.exists())
 
-        # (5) Command exceeding 120 KiB fails closed with exit 2 without launching ssh.
-        huge_source = "".join(f"x_{i} = '{hashlib.sha256(str(i).encode()).hexdigest()}'\n" for i in range(4000))
-        with self.assertRaises(mod.ContractError):
-            mod._build_remote_ssh_command("gpu-box", "python3", ["-n"], expect_pty=False, script_source=huge_source)
-        ssh_unused, log_unused = self._make_mock_ssh("ssh_unused", mode="fixed", fixed_rc=80)
-        err_big = io.StringIO()
-        with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_unused)}), redirect_stderr(err_big):
-            rc_big = mod.run_remote_ssh(
-                "gpu-box", "python3", ["-n"], mod.Style(False), mod.Translator("en"), script_source=huge_source
-            )
-        self.assertEqual(rc_big, 2)
-        self.assertIn("exceeds safety limit", err_big.getvalue())
-        self.assertFalse(log_unused.exists())
+        # (5) Large source (>1 MiB low-compressibility) streams cleanly over a tiny fixed bootstrap command.
+        huge_source = (
+            "".join(f"x_{i} = '{hashlib.sha256(str(i).encode()).hexdigest()}'\n" for i in range(18000))
+            + "import sys\nprint('HUGE_OK')\nsys.exit(0)\n"
+        )
+        launch_big = mod._build_remote_ssh_launch("gpu-box", sys.executable, ["-n"], expect_pty=False, script_source=huge_source)
+        self.assertLess(len(launch_big.command.encode("utf-8")) + 1, mod.SSH_BOOTSTRAP_CMD_MAX_BYTES)
+        out_big_r, out_big_w = os.pipe()
+        try:
+            with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_exec)}), mock.patch.object(
+                sys.stdin, "isatty", return_value=False
+            ), mock.patch.object(sys.stdout, "isatty", return_value=False):
+                saved_stdout_fd = os.dup(1)
+                try:
+                    os.dup2(out_big_w, 1)
+                    os.close(out_big_w)
+                    out_big_w = -1
+                    rc_big = mod.run_remote_ssh(
+                        "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"), script_source=huge_source
+                    )
+                finally:
+                    os.dup2(saved_stdout_fd, 1)
+                    os.close(saved_stdout_fd)
+            big_output = b""
+            while True:
+                chunk = os.read(out_big_r, 4096)
+                if not chunk:
+                    break
+                big_output += chunk
+        finally:
+            os.close(out_big_r)
+            if out_big_w >= 0:
+                os.close(out_big_w)
+        self.assertEqual(rc_big, 0)
+        self.assertIn(b"HUGE_OK", big_output)
 
     def test_ssh_completion_codes_and_legacy_python_bootstrap(self):
-        cases = (
-            (80, 0, None),
-            (81, 1, None),
-            (82, 2, None),
-            (83, 130, None),
+        # Pre-GO exit codes: 80..83 without handshake are never trusted; 86 is retired (unknown).
+        pre_go_cases = (
+            (80, 1, "before completing handshake"),
+            (81, 1, "before completing handshake"),
+            (82, 1, "before completing handshake"),
+            (83, 1, "before completing handshake"),
             (84, 2, "older than 3.8"),
             (85, 1, "refused pty"),
-            (86, 2, "bz2"),
-            (127, 1, "may be unavailable"),
-            (255, 255, "unknown"),
-            (0, 1, "unknown"),
-            (42, 1, "unknown"),
+            (86, 1, "before completing handshake"),
+            (87, 2, "handshake or integrity"),
+            (127, 1, "unavailable"),
+            (255, 255, "no cleanup was executed"),
+            (0, 1, "before completing handshake"),
+            (42, 1, "before completing handshake"),
         )
         stub = self.root / "ssh_exit"
         stub.write_text('#!/bin/sh\nprintf "%s\\000" "$@" > "$0.argv"\nexit "$TEST_SSH_RC"\n')
         stub.chmod(0o755)
-        for remote_rc, expected_rc, expected_err in cases:
+        for remote_rc, expected_rc, expected_err in pre_go_cases:
             err = io.StringIO()
             env = {"T3_CLEAN_SSH_BIN": str(stub), "TEST_SSH_RC": str(remote_rc)}
-            with mock.patch.dict(os.environ, env), redirect_stderr(err):
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                sys.stdin, "isatty", return_value=False
+            ), mock.patch.object(sys.stdout, "isatty", return_value=False), redirect_stderr(err):
                 got_rc = mod.run_remote_ssh(
                     "gpu-box", "python3", ["-n"], mod.Style(False), mod.Translator("en")
                 )
-            self.assertEqual(got_rc, expected_rc, f"remote_rc={remote_rc}: {err.getvalue()}")
-            if expected_err is None:
-                self.assertEqual(err.getvalue(), "")
-            else:
-                self.assertIn(expected_err, err.getvalue().lower(), f"remote_rc={remote_rc}: {err.getvalue()}")
+            self.assertEqual(got_rc, expected_rc, f"pre_go remote_rc={remote_rc}: {err.getvalue()}")
+            self.assertIn(expected_err, err.getvalue().lower(), f"pre_go remote_rc={remote_rc}: {err.getvalue()}")
+
+        # Post-GO + saw_run exit mapping via real stage1 execution.
+        ssh_exec, _ = self._make_mock_ssh("ssh_rc_exec", mode="exec")
+        for app_rc, expected_rc in ((0, 0), (1, 1), (2, 2), (130, 130)):
+            err_p = io.StringIO()
+            with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_exec)}), mock.patch.object(
+                sys.stdin, "isatty", return_value=False
+            ), mock.patch.object(sys.stdout, "isatty", return_value=False), redirect_stderr(err_p):
+                got_rc = mod.run_remote_ssh(
+                    "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
+                    script_source=f"import sys\nsys.exit({app_rc})\n",
+                )
+            self.assertEqual(got_rc, expected_rc, f"post_go app_rc={app_rc}: {err_p.getvalue()}")
+            self.assertEqual(err_p.getvalue(), "")
 
         # Execute the exact outer bootstrap under mocked Python 3.7 version_info and confirm exit 84.
-        cmd = mod._build_remote_ssh_command("gpu-box", "python3", ["-n"], expect_pty=False)
-        outer = cmd[len("python3 -c '") : -1]
+        launch = mod._build_remote_ssh_launch("gpu-box", "python3", ["-n"], expect_pty=False, script_source="import sys\nsys.exit(0)\n")
+        outer = launch.command[len("python3 -B -c '") : -1]
         legacy_probe = (
             "import sys; sys.version_info = (3, 7, 9, 'final', 0); "
             f"exec({outer!r}, {{'__name__': '__main__'}})"
@@ -5399,13 +5535,24 @@ class TestT3SessionCleaner(unittest.TestCase):
         res_old = subprocess.run([sys.executable, "-c", legacy_probe], capture_output=True, text=True, check=False)
         self.assertEqual(res_old.returncode, 84, res_old.stderr)
 
-        # Execute the exact outer bootstrap with bz2 blocked and confirm exit 86.
-        no_bz2_probe = (
-            "import sys; sys.modules['bz2'] = None; "
+        # Remote without zlib negotiates READY.N (uncompressed fallback) and succeeds cleanly.
+        no_zlib_probe = (
+            "import sys; sys.modules['zlib'] = None; "
             f"exec({outer!r}, {{'__name__': '__main__'}})"
         )
-        res_nobz2 = subprocess.run([sys.executable, "-c", no_bz2_probe], capture_output=True, text=True, check=False)
-        self.assertEqual(res_nobz2.returncode, 86, res_nobz2.stderr)
+        with subprocess.Popen(
+            [sys.executable, "-c", no_zlib_probe],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as p_nz:
+            assert p_nz.stdin is not None and p_nz.stdout is not None and p_nz.stderr is not None
+            self.assertEqual(p_nz.stdout.read(len(launch.ready_n_token)), launch.ready_n_token)
+            p_nz.stdin.write(launch.n_wire)
+            p_nz.stdin.flush()
+            self.assertEqual(p_nz.stdout.read(len(launch.loaded_token)), launch.loaded_token)
+            p_nz.stdin.write(launch.go_frame)
+            p_nz.stdin.close()
+            self.assertEqual(p_nz.stdout.read(len(launch.run_token)), launch.run_token)
+            self.assertEqual(p_nz.wait(), mod.SSH_EXIT_OK, p_nz.stderr.read().decode("utf-8", errors="replace"))
 
     def test_ssh_confirm_identity_two_deployments_and_posix_restore_fallback(self):
         # (1) Remote identity uses actual EUID (ignoring LOGNAME/USER) and falls back to numeric UID when passwd lookup fails.

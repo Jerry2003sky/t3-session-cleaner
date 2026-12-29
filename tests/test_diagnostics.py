@@ -443,19 +443,38 @@ class TestDiagnostics(unittest.TestCase):
         local = self._cli("-n", "--no-color", "--lang", "en", "--t3-home", str(t))
         self.assertEqual(local.returncode, 1)
 
-        cmd = mod._build_remote_ssh_command(
+        launch = mod._build_remote_ssh_launch(
             "box", "python3", ["-n", "--no-color", "--lang", "en", "--t3-home", str(t)],
             expect_pty=False, script_source=self.script.read_text(encoding="utf-8"),
         )
-        outer = cmd[len("python3 -c ") + 1 : -1]
-        remote = subprocess.run([sys.executable, "-c", outer], capture_output=True, text=True, env=self.env, check=False)
-        self.assertEqual(remote.returncode, mod.SSH_EXIT_ERR)
+        outer = launch.command[len("python3 -B -c ") + 1 : -1]
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", outer],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env,
+        ) as proc:
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            ready = proc.stdout.read(len(launch.ready_z_token))
+            self.assertIn(ready, (launch.ready_z_token, launch.ready_n_token))
+            wire = launch.z_wire if ready == launch.ready_z_token else launch.n_wire
+            assert wire is not None
+            proc.stdin.write(wire)
+            proc.stdin.flush()
+            loaded = proc.stdout.read(len(launch.loaded_token))
+            self.assertEqual(loaded, launch.loaded_token)
+            proc.stdin.write(launch.go_frame)
+            proc.stdin.close()
+            run_tok = proc.stdout.read(len(launch.run_token))
+            self.assertEqual(run_tok, launch.run_token)
+            _ = proc.stdout.read()
+            rem_err = proc.stderr.read().decode("utf-8", errors="replace")
+            rem_rc = proc.wait()
+        self.assertEqual(rem_rc, mod.SSH_EXIT_ERR, rem_err)
 
         pat = re.compile(r"Report code:\s*(.+)")
         m_loc = pat.search(local.stderr)
-        m_rem = pat.search(remote.stderr)
+        m_rem = pat.search(rem_err)
         self.assertIsNotNone(m_loc, local.stderr)
-        self.assertIsNotNone(m_rem, remote.stderr)
+        self.assertIsNotNone(m_rem, rem_err)
         self.assertEqual(m_loc.group(1).strip(), m_rem.group(1).strip())
 
 
