@@ -442,7 +442,7 @@ class TestSchedule(AutoCleanCase):
                 self.assertIn(first["err_diag"], st_res.stdout)
                 rc, caps = base.run_pty(
                     [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=74, rows=20,
-                    steps=[(b"j", "❯ " + tr("act_auto")), (b"\r", "OSError(ENOSPC)"), b"\x1b", b"\x1b"],
+                    steps=[(b"jj", "❯ " + tr("act_auto")), (b"\r", "OSError(ENOSPC)"), b"\x1b", b"\x1b"],
                 )
                 self.assertEqual(rc, 0)
                 self.assertBoxAligned(caps[2], 74, lang)
@@ -517,7 +517,7 @@ class TestSchedule(AutoCleanCase):
         mod.enable_auto_clean(mod.AutoSettings(), other, self.tr)
         rc, caps = base.run_pty(
             [sys.executable, str(self.script), "--t3-home", str(t), "--lang", "zh"], self.env, cols=74, rows=20,
-            steps=[(b"jjjjj", "❯ " + mod.Translator("zh")("act_auto")), (b"\r", "ContractError"), b"\x1b", b"\x1b"],
+            steps=[(b"jjj", "❯ " + mod.Translator("zh")("act_auto")), (b"\r", "ContractError"), b"\x1b", b"\x1b"],
         )
         self.assertEqual(rc, 0)
         self.assertBoxAligned(caps[2], 74, "zh")
@@ -984,11 +984,12 @@ class TestSchedule(AutoCleanCase):
                 rc, caps = base.run_pty(
                     [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=cols, rows=rows,
                     steps=[
-                        (b"jjjjj", "❯ " + tr("act_auto")),
+                        (b"jjj", "❯ " + tr("act_auto")),
                         (b"\r", tr("auto_note_trash")),
                         (b"\x1b[C", tr("auto_dirty")),  # daily -> interval
-                        (b"jjjjj ", tr("off")),  # stale index off
-                        (b"jj\r", tr("auto_saved", when=tr("auto_every", h=6))),
+                        (b"jjj\r", tr("drawer_title", name="Antigravity")),  # open Antigravity scope drawer
+                        (b"jjj \r", tr("auto_dirty")),  # toggle Stale index OFF and return
+                        (b"jjj\r", tr("auto_saved", when=tr("auto_every", h=6))),  # save
                         (b"\r", tr("auto_turn_off")),
                         (b"k\r", tr("auto_stopped")),
                         b"\x1b",
@@ -999,6 +1000,8 @@ class TestSchedule(AutoCleanCase):
                     if "╭" in cap:
                         self.assertBoxAligned(cap, cols, lang)
                         self.assertLessEqual(len(cap.split("\x1b[H")[-1].split("\n")), rows)
+                raw_sched = json.loads((self.cfg / "schedule.json").read_text(encoding="utf-8"))
+                self.assertEqual(raw_sched.get("version"), 2)
                 saved = mod.load_auto_settings(self.cfg)
                 self.assertEqual((saved.mode, saved.index), ("interval", False))
                 self.assertFalse((self.sched / "active").exists())
@@ -1013,7 +1016,7 @@ class TestSchedule(AutoCleanCase):
             tr = mod.Translator(lang)
             rc, caps = base.run_pty(
                 [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=74, rows=20,
-                steps=[(b"jjjjj", tr("auto_unknown")), (b"\r", tr("auto_turn_off")), (b"k\r", tr("auto_err", err="Failed")), b"\x1b", b"\x1b"],
+                steps=[(b"jjj", tr("auto_unknown")), (b"\r", tr("auto_turn_off")), (b"k\r", tr("auto_err", err="Failed")), b"\x1b", b"\x1b"],
             )
             self.assertEqual(rc, 0)
             for cap in caps[1:3]:
@@ -1031,7 +1034,7 @@ class TestSchedule(AutoCleanCase):
                 tr = mod.Translator(lang)
                 rc, caps = base.run_pty(
                     [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=74, rows=20,
-                    steps=[(b"jjjjj", tr("auto_idle")), (b"\r", tr("auto_turn_off")), (b"k\r", tr("auto_stopped")), b"\x1b"],
+                    steps=[(b"jjj", tr("auto_idle")), (b"\r", tr("auto_turn_off")), (b"k\r", tr("auto_stopped")), b"\x1b"],
                 )
                 self.assertEqual(rc, 0)
                 self.assertIn(tr("auto_save_on"), caps[2])
@@ -1061,7 +1064,7 @@ class TestSchedule(AutoCleanCase):
                         self.assertNotIn(text, res.stdout)
                     rc, caps = base.run_pty(
                         [sys.executable, str(self.script), "--t3-home", str(t), "--lang", lang], self.env, cols=74, rows=20,
-                        steps=[(b"jjjjj", tr("auto_bad")), (b"\r", tr("auto_turn_off")), b"\x1b", b"\x1b"],
+                        steps=[(b"jjj", tr("auto_bad")), (b"\r", tr("auto_turn_off")), b"\x1b", b"\x1b"],
                     )
                     self.assertEqual(rc, 0)
                     self.assertNotIn(plan[0], caps[1])
@@ -1076,7 +1079,7 @@ class TestSchedule(AutoCleanCase):
         env = {**self.env, "T3_CLEAN_SCHEDULER_BIN": str(self.root / "missing")}
         rc, _ = base.run_pty(
             [sys.executable, str(self.script), "--t3-home", str(t), "--lang", "en"], env, cols=74, rows=20,
-            steps=[b"jjjjj", b"\r", (b"k\r", "Could not change auto clean"), b"\x1b", b"\x1b"],
+            steps=[b"jjj", b"\r", (b"k\r", "Could not change auto clean"), b"\x1b", b"\x1b"],
         )
         self.assertEqual(rc, 0)
         self.assertFalse((self.cfg / "schedule.json").exists())
@@ -1130,16 +1133,38 @@ class TestSchedule(AutoCleanCase):
         self.assertFalse(decoded.pi_enabled)
         self.assertEqual((decoded.mode, decoded.every, decoded.ignore_cooldown), ("interval", 3, True))
 
-        # (1b) --schedule on MUST refuse (exit 2) to downgrade non-v1-lossless v2 settings (never re-enables Antigravity!).
-        raw_v2_text = (self.cfg / "schedule.json").read_text(encoding="utf-8")
+        # (1b) --schedule on now writes v2 losslessly (preserving antigravity.enabled=false without re-enabling it!).
         r_v2_on = self._cli("--schedule", "on", "--t3-home", str(t), "--lang", "en")
-        self.assertEqual(r_v2_on.returncode, 2, r_v2_on.stdout + r_v2_on.stderr)
-        self.assertEqual((self.cfg / "schedule.json").read_text(encoding="utf-8"), raw_v2_text)
+        self.assertEqual(r_v2_on.returncode, 0, r_v2_on.stdout + r_v2_on.stderr)
+        reloaded = mod.load_auto_settings(self.cfg)
+        self.assertFalse(reloaded.antigravity_enabled)
+        self.assertEqual(reloaded.claude, "forks")
         # Running scheduled job with antigravity.enabled=false MUST leave Antigravity deleted session untouched!
         self.assertEqual(self._run(t), 0)
         self.assertTrue((acps[0] / "conversations" / f"{agy_dels[0]}.db").exists())
 
-        # (2) Strict v2 rejection cases: bad version, bool-as-int, extra key, missing provider, pi enabled,
+        # (1c) v2 with pi.enabled=True pins --pi-home on registration, refuses Pi if --pi-home missing on run,
+        #      and warns in --schedule status when --pi-home is missing!
+        pi_home = self.root / "pi_sched"
+        pi_home.mkdir()
+        v2_pi = mod.AutoSettings(
+            antigravity_enabled=False, antigravity_deleted=False, index=False,
+            claude="off", pi_enabled=True, pi_deleted=True,
+        )
+        mod.enable_auto_clean(v2_pi, t, self.tr, pi_home=pi_home)
+        job_pi = mod.read_auto_job()
+        self.assertEqual(mod._auto_cmd_opt(job_pi.command, "--pi-home"), str(pi_home.resolve()))
+        st_pi = self._cli("--schedule", "status", "--lang", "en")
+        self.assertEqual(st_pi.returncode, 0)
+        self.assertIn("Pi: Deleted", st_pi.stdout)
+        self.assertIn(str(pi_home.resolve()), st_pi.stdout)
+        # Missing --pi-home on run MUST fail-closed refuse (exit 2) when Pi is the only enabled provider!
+        self.assertEqual(mod.run_auto_clean(t, mod.Style(False), self.tr, pi_home=None), 2)
+        self.assertEqual(self._last()["state"], "refused")
+        self.assertIn("pi_home_missing", self._last()["err_diag"])
+        mod.disable_auto_clean()
+
+        # (2) Strict v2 rejection cases: bad version, bool-as-int, extra key, missing provider, empty pi scope,
         #     all providers disabled, OR any single enabled provider with zero active scopes (even if another is active).
         bad_v2 = [
             {**v2_valid, "version": 3},
@@ -1147,13 +1172,6 @@ class TestSchedule(AutoCleanCase):
             {**v2_valid, "extra": 1},
             {**v2_valid, "every": True},
             {**v2_valid, "providers": {**v2_valid["providers"], "extra": {}}},
-            {
-                **v2_valid,
-                "providers": {
-                    **v2_valid["providers"],
-                    "pi": {"enabled": True, "deleted": True},
-                },
-            },
             {
                 **v2_valid,
                 "providers": {
@@ -1229,6 +1247,99 @@ class TestSchedule(AutoCleanCase):
         last_mix = self._last()
         self.assertEqual(last_mix["state"], "refused")
         self.assertEqual(last_mix["sessions"], 1)
+
+    def test_phase3_auto_clean_v2_pi_end_to_end_and_tui_drawer_guards(self):
+        """Verify end-to-end Pi scheduled cleanup with pinned --pi-home and TUI Auto-Clean zero-scope refusal + zero disk scan."""
+        import sqlite3
+        import test_pi_cleanup as pi_t
+
+        t = self.root / "t_p3_auto"
+        pi_home = self.root / "pi_p3_auto"
+        pi_home.mkdir()
+        db = pi_t._make_pi_t3_db(t)
+
+        # Antigravity old deleted session (disabled in v2 settings -> must stay untouched)
+        acp = t / "userdata" / "providers" / "antigravity" / "aaaa1111bbbb2222" / "antigravity-acp"
+        (acp / "conversations").mkdir(parents=True)
+        u_ag = "22222222-2222-4222-8222-000000000099"
+        old_ts = time.time() - 72 * 3600
+        ag_file = acp / "conversations" / f"{u_ag}.db"
+        ag_file.write_bytes(b"x" * 1024)
+        os.utime(ag_file, (old_ts, old_ts))
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)",
+            ("t-ag-del", "AG Del", "antigravity", "antigravity", None, pi_t._iso_utc(old_ts), json.dumps({})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+            ("t-ag-del", "antigravity", "pt:ag-del", None, json.dumps({"driver": "antigravity", "nativeThreadRef": {"driver": "antigravity", "nativeId": u_ag}})),
+        )
+        conn.commit()
+        conn.close()
+
+        # Pi sessions: 1 active + 1 old deleted (with -blobs/) + 1 superseded rollback target
+        u_act = "11111111-1111-4111-8111-000000000099"
+        u_del = "33333333-3333-4333-8333-000000000099"
+        u_sup = "44444444-4444-4444-8444-000000000099"
+        p_act = pi_t._write_pi_session(pi_home, "--auto--", u_act, header_ts=pi_t._iso_utc(old_ts - 600), mtime=old_ts, entries=[{"type": "message", "id": "a1", "timestamp": pi_t._iso_utc(old_ts - 500), "message": {"role": "user", "content": "act"}}])
+        p_del = pi_t._write_pi_session(pi_home, "--auto--", u_del, header_ts=pi_t._iso_utc(old_ts - 600), mtime=old_ts, entries=[{"type": "message", "id": "d1", "timestamp": pi_t._iso_utc(old_ts - 500), "message": {"role": "user", "content": "del"}}])
+        b_del = p_del.parent / f"{u_del}-blobs"
+        b_del.mkdir()
+        (b_del / "blob.txt").write_bytes(b"b" * 512)
+        os.utime(b_del / "blob.txt", (old_ts, old_ts))
+        os.utime(b_del, (old_ts, old_ts))
+        p_sup = pi_t._write_pi_session(pi_home, "--auto--", u_sup, header_ts=pi_t._iso_utc(old_ts - 600), mtime=old_ts, entries=[{"type": "message", "id": "s1", "timestamp": pi_t._iso_utc(old_ts - 500), "message": {"role": "user", "content": "sup"}}])
+        pi_t._add_pi_thread(db, tid="t-pi-act", title="Pi Act", jsonl_path=p_act, head_id="a1", turns=[("ta", "completed", pi_t._iso_utc(old_ts - 500), pi_t._iso_utc(old_ts - 500), "a1")])
+        pi_t._add_pi_thread(db, tid="t-pi-del", title="Pi Del", jsonl_path=p_del, head_id="d1", deleted_at=pi_t._iso_utc(old_ts), turns=[("td", "completed", pi_t._iso_utc(old_ts - 500), pi_t._iso_utc(old_ts - 500), "d1")])
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?,?,?)",
+            ("t-pi-act", "pi", "pt:t-pi-act", "completed", json.dumps({"driver": "pi", "nativeThreadRef": {"driver": "pi", "nativeId": str(p_sup)}})),
+        )
+        conn.commit()
+        conn.close()
+
+        # (1) Enable v2 Pi-only auto-clean and execute run_auto_clean end-to-end
+        v2_pi = mod.AutoSettings(
+            antigravity_enabled=False, antigravity_deleted=False, index=False,
+            claude="off", pi_enabled=True, pi_deleted=True,
+        )
+        mod.enable_auto_clean(v2_pi, t, self.tr, pi_home=pi_home)
+        raw_cfg = json.loads((self.cfg / "schedule.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw_cfg["version"], 2)
+        self.assertFalse(raw_cfg["providers"]["antigravity"]["enabled"])
+        self.assertTrue(raw_cfg["providers"]["pi"]["enabled"])
+        self.assertTrue(raw_cfg["providers"]["pi"]["deleted"])
+
+        with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod.time, "time", return_value=time.time() + 72 * 3600):
+            rc = mod.run_auto_clean(t, mod.Style(False), self.tr, pi_home=pi_home)
+        self.assertEqual(rc, 0)
+        self.assertFalse(p_del.exists(), "Old deleted Pi session must be moved to Trash")
+        self.assertFalse(b_del.exists(), "Pi companion -blobs/ must be moved with deleted session")
+        self.assertTrue(p_act.exists(), "Active Pi session must remain intact")
+        self.assertTrue(p_sup.exists(), "Superseded Pi rollback target must remain intact")
+        self.assertTrue(ag_file.exists(), "Disabled Antigravity session must remain intact")
+        last = self._last()
+        self.assertEqual(last["state"], "done")
+        self.assertEqual(last["sessions"], 1)
+        mod.disable_auto_clean()
+
+        # (2) TUI Auto-Clean subpage: zero-scope save refusal AND zero disk scan!
+        (self.cfg / "schedule.json").unlink(missing_ok=True)
+        painted: list = []
+        # Slots: 0=mode, 1=time, 2=ignore_cooldown, 3=prov:antigravity, 4=prov:claude, 5=prov:pi, 6=save
+        # Move to slot 3 (Antigravity), Space to disable it -> all providers disabled -> move to slot 6 (save), Enter -> refused! Then Esc exits.
+        keys = iter(["down", "down", "down", "space", "down", "down", "down", "enter", "esc"])
+        with mock.patch.object(mod, "paint_screen", side_effect=lambda buf: painted.append("\n".join(buf))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys)), \
+                mock.patch.object(mod, "build_plan", side_effect=AssertionError("must not scan Antigravity")), \
+                mock.patch.object(mod, "build_claude_plan", side_effect=AssertionError("must not scan Claude")), \
+                mock.patch.object(mod, "build_pi_plan", side_effect=AssertionError("must not scan Pi")):
+            mod.tui_auto_clean(t, mod.Style(False), self.tr, pi_home=pi_home)
+        self.assertIn("Enable at least one provider", "\n".join(painted))
+        self.assertEqual(mod.read_auto_job().state, "off")
 
 
 if __name__ == "__main__":

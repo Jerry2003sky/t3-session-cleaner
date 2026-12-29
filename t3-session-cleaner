@@ -223,16 +223,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rows_cnt": "{n} 条",
         "status_all_clean": "✓ 无残留文件 · 100% 受保护",
         "status_empty": "暂无本地会话",
-        "bar_reclaimable": "彻底清理可释放",
         "bar_inactive": "非活跃 {pct}",
         "m_del_old": "已删对话",
-        "m_del_new": "冷静期内",
-        "m_active": "受保护",
         "m_super": "旧版会话",
         "m_unknown": "未关联",
         "m_index": "失效索引",
         "idx_busy": "agy 运行中",
-        "idx_partial_busy": "{ready} 可清理 · {busy} 占用",
         "idx_unverified": "无法确认状态",
         "idx_owner": "属主不匹配",
         "idx_staging": "有暂存残留",
@@ -244,18 +240,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "staging_warn_restore": "发现残留暂存包：{path}（先运行其中的 restore.sh，确认还原后再删除该目录）",
         "staging_warn_plain": "发现残留暂存项：{path}（请先检查内容，勿直接删除）",
         "staging_warn_err": "无法检查暂存目录：{err}（已暂禁该 Profile 的索引清理）",
-        "act_std": "标准清理",
         "act_std_desc": "已删超过 {h} 小时的对话",
-        "act_std_desc_idx": "已删超过 {h} 小时的对话及索引",
-        "act_deep": "彻底清理",
-        "act_deep_desc": "已删（含冷静期）与旧版会话",
-        "act_deep_desc_idx": "已删（含冷静期）、旧版及索引",
-        "act_idx": "清理索引",
-        "act_idx_desc": "移除 summaries.db 失效记录",
         "act_idx_need_quit": "{n} 条 · 需结束 agy",
-        "act_idx_partial": "{ready} 条 · {busy} 占用",
         "act_idx_unverified": "{n} 条 · 无法确认状态",
-        "act_idx_owner": "{n} 条 · 属主不匹配",
         "act_idx_need_staging": "{n} 条 · 需处理暂存",
         "act_custom": "自定义勾选…",
         "act_custom_desc": "逐条挑选（含未关联会话）",
@@ -294,7 +281,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_forks": "保留已删 Claude 对话",
         "auto_claude_desc_deleted": "保留压缩旧代",
         "auto_claude_desc_all": "已删对话与压缩旧代",
-        "home_claude_scope": "Claude 清理：{scope}（{desc} · c 切换）",
         "auto_dirty": "有未保存的修改",
         "auto_save_on": "开启自动清理",
         "auto_save": "保存修改",
@@ -358,9 +344,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_lang": "English",
         "k_back": "返回",
         "k_quit": "退出",
-        "notice_no_std": "当前没有超过冷静期的已删对话可清理。",
-        "notice_no_deep": "当前没有可清理的已删对话或旧版会话。",
-        "notice_idx_clean": "summaries.db 已干净，无需清理。",
         "notice_idx_busy": "检测到 Antigravity (agy) 正在运行，请先结束活跃的 Antigravity 对话后再清理索引。",
         "notice_idx_unverified": "无法确认 Antigravity 是否已空闲（{err}），暂不清理索引。",
         "notice_owner_mismatch": "数据属主与当前账号不一致（{err}），已禁用清理与索引改写；请切换到数据属主账号运行（勿用 sudo）。",
@@ -568,7 +551,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_trash": "正在复检并移入废纸篓…",
         "stage_index_prune": "正在备份并同步索引…",
         "stage_refresh": "正在刷新状态…",
-        "stage_claude_scan": "正在扫描 Claude 会话…",
         "tui_too_small": "窗口过小（{cur}），请放大到至少 {need}；Esc 返回",
         "home_more_warnings": "另有 {n} 条警告",
         "note_pi_24h": "Pi 24h 冷静期",
@@ -588,6 +570,47 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_pi_parent": "分叉父会话文件在磁盘缺失",
         "cli_pi_hint": "（检测到 {n} 个可清理 Pi 会话，共 {sz}；如需清理请附加 {flags}）",
         "confirm_pi_del": "Pi 已删会话移入废纸篓后将无法在 Pi 中直接恢复，直到运行包内 restore.sh。",
+        "cli_meta_parallel": "冷静期 {h}h · 已启用：{enabled}",
+        "cli_enabled_none": "无",
+        "act_clean": "清理可清项",
+        "act_clean_desc": "按已启用 Provider 范围清理",
+        "act_clean_desc_idx": "按范围清理并同步失效索引",
+        "act_clean_desc_idx_only": "移除 summaries.db 失效索引",
+        "act_clean_empty_desc": "请先在上方按 Space 启用 Provider",
+        "prov_off_hint": "未启用 · Space 开启",
+        "prov_cli_disabled": "已通过 --disable 停用",
+        "prov_blocked_short": "⚠ 不可用",
+        "prov_clean_short": "已干净",
+        "prov_idx_only_stat": "{n} 条索引",
+        "prov_enabled_short": "已启用",
+        "prov_scope_empty": "未选范围",
+        "drawer_title": "{name} · 清理范围",
+        "drawer_sub": "Space 开关 · Enter 返回",
+        "drawer_note_agy": "关闭「已删对话」可仅清理失效索引；关闭「失效索引」清理会话时仍默认同步本次对应行（确认页可按 p 开关）。",
+        "drawer_note_claude": "回滚缓冲默认受保护，如需清理请进「自定义勾选…」按 b 显示。",
+        "drawer_note_pi": "旧版为 T3 回滚目标永久受保护；Pi 强制 24 小时冷静期保护。",
+        "drawer_ready_stat": "就绪 {n}",
+        "drawer_cool_stat": "冷静期 {n}",
+        "drawer_busy_stat": "占用 {n}",
+        "drawer_none_stat": "0 项",
+        "drawer_empty_warn": "当前未勾选任何范围，返回后该 Provider 将无可执行项。",
+        "k_prov_toggle": "启停",
+        "k_prov_scope": "配置范围",
+        "stage_provider_scan": "正在扫描 {name} 会话…",
+        "notice_no_clean": "当前已启用范围内没有可清理的项目。",
+        "notice_enable_provider": "请先在上方选中 Provider 并按 Space 启用及配置范围。",
+        "notice_prov_cli_disabled": "{name} 已通过 --disable 命令行参数停用，无法在当前会话启用。",
+        "notice_remote_prov_temp": "远程会话：Provider 设置仅本次生效（不写入远端配置）。",
+        "v_confirm_idx_extra": "另清理 {n} 条既有失效索引（先备份至废纸篓）",
+        "v_confirm_prov_sum": "{name}：{n} 项 · {sz}",
+        "auto_pi": "Pi",
+        "auto_pi_home": "Pi 目录：{path}",
+        "auto_warn_pi_home": "当前任务使用另一个 Pi 目录：{path}；保存后改为本目录。",
+        "auto_warn_pi_home_missing": "已启用 Pi 但当前定时任务未固定 --pi-home，运行期将拒清 Pi；请重新保存以修复。",
+        "auto_err_no_scope": "请至少启用一个 Provider，并确保每个已启用的 Provider 至少勾选一项范围。",
+        "bar_reclaimable_scope": "可释放",
+        "auto_del_desc": "超过冷静期的已删对话",
+        "auto_pi_del_desc": "纯 T3 已删对话（强制 24h 保护）",
     },
     "en": {
         "app_sub": "T3 Session Cleanup",
@@ -599,16 +622,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rows_cnt": "{n}",
         "status_all_clean": "✓ Clean · 100% protected",
         "status_empty": "No local sessions",
-        "bar_reclaimable": "Deep clean frees",
         "bar_inactive": "{pct} inactive",
         "m_del_old": "Deleted",
-        "m_del_new": "In cooldown",
-        "m_active": "Protected",
         "m_super": "Superseded",
         "m_unknown": "Unlinked",
         "m_index": "Stale index",
         "idx_busy": "agy running",
-        "idx_partial_busy": "{ready} ready · {busy} busy",
         "idx_unverified": "Unverified",
         "idx_owner": "Owner mismatch",
         "idx_staging": "Staging leftover",
@@ -620,18 +639,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "staging_warn_restore": "Leftover staging bundle: {path} (run restore.sh inside it first, verify restored, then remove)",
         "staging_warn_plain": "Leftover staging item: {path} (inspect contents first; do not delete directly)",
         "staging_warn_err": "Cannot inspect staging directory: {err} (index pruning blocked for this profile)",
-        "act_std": "Standard clean",
         "act_std_desc": "Deleted over {h}h ago",
-        "act_std_desc_idx": "Deleted >{h}h ago & index",
-        "act_deep": "Deep clean",
-        "act_deep_desc": "Incl. cooldown & superseded",
-        "act_deep_desc_idx": "Incl. cooldown, old & index",
-        "act_idx": "Prune index",
-        "act_idx_desc": "Drop stale summaries.db rows",
         "act_idx_need_quit": "{n} entries · Stop agy",
-        "act_idx_partial": "{ready} rows · {busy} busy",
         "act_idx_unverified": "{n} entries · Unverified",
-        "act_idx_owner": "{n} entries · Owner mismatch",
         "act_idx_need_staging": "{n} entries · Resolve staging",
         "act_custom": "Select manually…",
         "act_custom_desc": "Pick sessions one by one (incl. unlinked)",
@@ -670,7 +680,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_forks": "Keeps deleted Claude chats",
         "auto_claude_desc_deleted": "Keeps old compaction forks",
         "auto_claude_desc_all": "Deleted chats and old forks",
-        "home_claude_scope": "Claude scope: {scope} ({desc} · c)",
         "auto_dirty": "Unsaved changes",
         "auto_save_on": "Turn on auto clean",
         "auto_save": "Save changes",
@@ -734,9 +743,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_lang": "中文",
         "k_back": "Back",
         "k_quit": "Quit",
-        "notice_no_std": "No deleted sessions past the cooldown period.",
-        "notice_no_deep": "No deleted or superseded sessions to clean.",
-        "notice_idx_clean": "summaries.db is already clean.",
         "notice_idx_busy": "Antigravity (agy) is running. End active Antigravity sessions before pruning the index.",
         "notice_idx_unverified": "Cannot verify Antigravity is idle ({err}); index pruning skipped.",
         "notice_owner_mismatch": "Data ownership mismatch ({err}); cleanup and index pruning disabled. Run as the owning account (do not use sudo).",
@@ -944,7 +950,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_trash": "Verifying and moving to Trash…",
         "stage_index_prune": "Backing up and syncing index…",
         "stage_refresh": "Refreshing status…",
-        "stage_claude_scan": "Scanning Claude sessions…",
         "tui_too_small": "Window too small ({cur}); enlarge to at least {need}. Esc: back",
         "home_more_warnings": "{n} more warning(s)",
         "note_pi_24h": "Pi 24h floor",
@@ -964,6 +969,47 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_pi_parent": "parentSession file is missing on disk",
         "cli_pi_hint": "({n} cleanable Pi session(s), {sz}; pass {flags} to include)",
         "confirm_pi_del": "Deleted Pi sessions cannot be resumed in Pi until restored via restore.sh.",
+        "cli_meta_parallel": "Cooldown {h}h · Enabled: {enabled}",
+        "cli_enabled_none": "none",
+        "act_clean": "Clean eligible",
+        "act_clean_desc": "Clean enabled providers' scopes",
+        "act_clean_desc_idx": "Clean scopes & prune stale index",
+        "act_clean_desc_idx_only": "Prune stale summaries.db index",
+        "act_clean_empty_desc": "Press Space above to enable a provider",
+        "prov_off_hint": "Off · Space to enable",
+        "prov_cli_disabled": "Disabled via --disable",
+        "prov_blocked_short": "⚠ Blocked",
+        "prov_clean_short": "Clean",
+        "prov_idx_only_stat": "{n} idx",
+        "prov_enabled_short": "Enabled",
+        "prov_scope_empty": "No scope",
+        "drawer_title": "{name} · Scope",
+        "drawer_sub": "Space toggle · Enter done",
+        "drawer_note_agy": "Turn off Deleted for index-only prune; with Index off, cleaning sessions still syncs their rows (toggle p on confirm).",
+        "drawer_note_claude": "Rollback buffers stay protected; press b in Select manually to inspect them.",
+        "drawer_note_pi": "Superseded Pi files are protected rollback targets; Pi enforces a mandatory 24h cooldown.",
+        "drawer_ready_stat": "{n} ready",
+        "drawer_cool_stat": "{n} cooldown",
+        "drawer_busy_stat": "{n} busy",
+        "drawer_none_stat": "0 items",
+        "drawer_empty_warn": "No scopes selected; this provider will have nothing eligible.",
+        "k_prov_toggle": "Toggle",
+        "k_prov_scope": "Scope",
+        "stage_provider_scan": "Scanning {name} sessions…",
+        "notice_no_clean": "No eligible items in the enabled provider scopes.",
+        "notice_enable_provider": "Enable at least one provider above with Space and select a scope.",
+        "notice_prov_cli_disabled": "{name} was disabled via --disable and cannot be enabled in this session.",
+        "notice_remote_prov_temp": "Remote session: provider changes apply to this run only.",
+        "v_confirm_idx_extra": "Also prune {n} pre-existing stale index row(s) (backed up)",
+        "v_confirm_prov_sum": "{name}: {n} item(s) · {sz}",
+        "auto_pi": "Pi",
+        "auto_pi_home": "Pi dir: {path}",
+        "auto_warn_pi_home": "The current job uses another Pi dir: {path}. Saving switches it to this one.",
+        "auto_warn_pi_home_missing": "Pi is enabled but the scheduled job lacks --pi-home; Pi will be refused until you re-save.",
+        "auto_err_no_scope": "Enable at least one provider and keep at least one scope selected per enabled provider.",
+        "bar_reclaimable_scope": "Reclaimable",
+        "auto_del_desc": "Deleted threads past cooldown",
+        "auto_pi_del_desc": "Pure T3 deleted chats (fixed 24h floor)",
     },
 }
 
@@ -1037,6 +1083,66 @@ def save_tui_claude_scope(scope: str) -> None:
     if scope not in CLAUDE_SCOPES:
         return
     _save_config_update("tui_claude", scope)
+
+
+@dataclass
+class TuiProviderPref:
+    enabled: bool
+    scopes: Set[str]
+
+
+_TUI_PROVIDER_SCOPE_KEYS: Dict[str, Tuple[str, ...]] = {
+    "antigravity": ("deleted", "superseded", "unknown", "index"),
+    "claude": ("deleted", "superseded"),
+    "pi": ("deleted",),
+}
+
+
+def load_saved_tui_providers(*, allow_legacy_claude: bool = True) -> Dict[str, TuiProviderPref]:
+    """Load per-provider TUI preferences; drops invalid provider entries individually and optionally falls back to legacy tui_claude."""
+    if _REMOTE_SSH_ACTIVE:
+        return {}
+    data = _load_config_dict()
+    out: Dict[str, TuiProviderPref] = {}
+    raw_provs = data.get("tui_providers")
+    if isinstance(raw_provs, dict):
+        for pkey, scope_keys in _TUI_PROVIDER_SCOPE_KEYS.items():
+            entry = raw_provs.get(pkey)
+            if not isinstance(entry, dict):
+                continue
+            expected_keys = {"enabled", *scope_keys}
+            if set(entry) != expected_keys:
+                continue
+            if any(type(entry[k]) is not bool for k in expected_keys):
+                continue
+            out[pkey] = TuiProviderPref(
+                enabled=bool(entry["enabled"]),
+                scopes={sk for sk in scope_keys if entry[sk]},
+            )
+    if allow_legacy_claude and "claude" not in out:
+        legacy = data.get("tui_claude")
+        if isinstance(legacy, str) and legacy in CLAUDE_SCOPES:
+            if legacy == "off":
+                out["claude"] = TuiProviderPref(False, {"superseded"})
+            else:
+                out["claude"] = TuiProviderPref(True, set(_claude_str_to_scopes(legacy)))
+    return out
+
+
+def save_tui_providers(prefs: Dict[str, TuiProviderPref]) -> None:
+    """Persist per-provider TUI preferences to config.json (no-op in remote SSH sessions)."""
+    if _REMOTE_SSH_ACTIVE:
+        return
+    payload: Dict[str, Dict[str, bool]] = {}
+    for pkey, scope_keys in _TUI_PROVIDER_SCOPE_KEYS.items():
+        pref = prefs.get(pkey)
+        if pref is None:
+            continue
+        payload[pkey] = {
+            "enabled": bool(pref.enabled),
+            **{sk: (sk in pref.scopes) for sk in scope_keys},
+        }
+    _save_config_update("tui_providers", payload)
 
 
 class Translator:
@@ -1499,6 +1605,19 @@ def box_split_row(st: Style, left: str, right: str, inner_w: int, margin: str = 
     return box_row(st, truncate_width(strip_ansi(left), body_w), inner_w, margin)
 
 
+def box_divider(st: Style, inner_w: int, margin: str = "  ") -> str:
+    return margin + st.border("│" + "─" * inner_w + "│")
+
+
+def box_focus_row(st: Style, content: str, inner_w: int, *, focused: bool, margin: str = "  ") -> str:
+    body_w = inner_w - 4
+    gap = max(0, body_w - display_width(content))
+    if focused:
+        padded = f"{st.accent_bold('❯')} {content}" + (" " * (gap + 2))
+        return margin + st.border("│") + row_bar(st, padded, inner_w) + st.border("│")
+    return margin + st.border("│") + "  " + content + (" " * gap) + "  " + st.border("│")
+
+
 def render_storage_bar(st: Style, bar_w: int, segments: Sequence[Tuple[int, Callable[[str], str]]]) -> str:
     """Segmented slim bar with 1-cell breathing gaps between non-zero segments."""
     present = [(v, fn) for v, fn in segments if v > 0]
@@ -1935,10 +2054,10 @@ def clip_lines(lines: List[str], limit: int) -> List[str]:
 
 
 def drop_blanks(lines: List[str], count: int) -> List[str]:
-    """Remove up to `count` spacer rows (empty, bare box borders, or rules), topmost first."""
+    """Remove up to `count` empty spacer rows (blank lines or empty box rows), never stripping divider rules."""
     out: List[str] = []
     for ln in lines:
-        if count > 0 and not strip_ansi(ln).strip(" │─"):
+        if count > 0 and not strip_ansi(ln).strip(" │"):
             count -= 1
         else:
             out.append(ln)
@@ -9025,11 +9144,16 @@ def print_report(
     width = term_width()
     inner_w = width - 6
     mode_label = st.bold_cyan(tr("cli_apply_trash")) if args.apply else st.accent_bold(tr("cli_preview"))
-    meta = st.subtle(tr(
-        "cli_meta", h=f"{args.min_age:g}",
-        s=tr("on") if args.include_superseded else tr("off"),
-        u=tr("on") if args.include_unknown else tr("off"),
-    ))
+    if access_map is not None:
+        enabled_names = [spec.display_name for spec in PROVIDER_SPECS if access_map.get(spec.key) and access_map[spec.key].apply]
+        enabled_str = ", ".join(enabled_names) if enabled_names else tr("cli_enabled_none")
+        meta = st.subtle(tr("cli_meta_parallel", h=f"{args.min_age:g}", enabled=enabled_str))
+    else:
+        meta = st.subtle(tr(
+            "cli_meta", h=f"{args.min_age:g}",
+            s=tr("on") if args.include_superseded else tr("off"),
+            u=tr("on") if args.include_unknown else tr("off"),
+        ))
     print()
     print(box_top(st, inner_w))
     print(box_split_row(st, st.accent("◆ ") + st.hi("t3-session-cleaner") + "  " + mode_label, meta, inner_w))
@@ -9362,23 +9486,30 @@ def tui_per_session_selector(
     reports: List[ProfileReport], snap: MenuSnapshot, args: argparse.Namespace, st: Style, tr: Translator,
     state: dict,
 ) -> Optional[Tuple[List[SessionRecord], bool]]:
-    # snap.all_sessions is already scoped to the active claude_scope (including ACTIVE Claude when scope != "off").
+    # snap.all_sessions only includes currently enabled providers.
     all_sessions = list(snap.all_sessions)
     regular = [s for s in all_sessions if not s.is_protected]
     buffers = [s for s in all_sessions if s.rollback_buffer]
     actives = [s for s in all_sessions if s.category == "ACTIVE"]
-    # Never pre-select Claude SUPERSEDED forks or rollback buffers; only pre-select eligible DELETED.
+    # Pre-select currently eligible clean targets (never pre-selecting Claude SUPERSEDED forks or rollback buffers).
     initial_checked: Set[Tuple[str, Path, str]] = {
-        s.composite_key for s in regular
-        if s.selected and not (s.provider == "claude" and s.category != "DELETED")
+        s.composite_key for s in snap.clean_targets
+        if s.selectable_in_tui and not (s.provider == "claude" and s.category != "DELETED")
     }
     can_prune_any = any(
         r.index is not None and r.root in snap.ready_acps
         and r.index.summaries_db_exists and not r.staging_blocked and not r.index.summaries_read_error
         for r in reports
+        if snap.provider_prefs.get(r.provider, TuiProviderPref(True, set())).enabled
     )
-    has_staging_leftover = any(r.index is not None and r.index.summaries_db_exists and r.staging_leftovers for r in reports)
-    has_staging_err = any(r.index is not None and r.index.summaries_db_exists and r.staging_error for r in reports)
+    has_staging_leftover = any(
+        r.index is not None and r.index.summaries_db_exists and r.staging_leftovers for r in reports
+        if snap.provider_prefs.get(r.provider, TuiProviderPref(True, set())).enabled
+    )
+    has_staging_err = any(
+        r.index is not None and r.index.summaries_db_exists and r.staging_error for r in reports
+        if snap.provider_prefs.get(r.provider, TuiProviderPref(True, set())).enabled
+    )
     checked: Set[Tuple[str, Path, str]] = state.setdefault("checked", set(initial_checked))
     prune_summaries = state.get("prune", can_prune_any)
     show_active = state.get("show_active", args.verbose)
@@ -9392,11 +9523,33 @@ def tui_per_session_selector(
         if not show_buffers and buffers:
             checked.difference_update(s.composite_key for s in buffers)
         visible_selectable = regular + (buffers if show_buffers else [])
-        rows = visible_selectable + (actives if show_active else [])
+        flat_sessions = visible_selectable + (actives if show_active else [])
+        # Group by Provider in registry order when >= 2 enabled providers have visible rows.
+        grouped_by_prov: List[Tuple[ProviderSpec, List[SessionRecord]]] = []
+        for spec in PROVIDER_SPECS:
+            ps = [s for s in flat_sessions if s.provider == spec.key]
+            if ps:
+                grouped_by_prov.append((spec, ps))
+        use_headers = len(grouped_by_prov) >= 2
+        # Display list mixes optional non-selectable header entries ("hdr", spec, count, bytes) and ("sess", SessionRecord).
+        display_rows: List[Tuple[str, object]] = []
+        session_indices: List[int] = []
+        if use_headers:
+            for spec, ps in grouped_by_prov:
+                display_rows.append(("hdr", (spec.display_name, len(ps), sum(x.size_bytes for x in ps))))
+                for s in ps:
+                    session_indices.append(len(display_rows))
+                    display_rows.append(("sess", s))
+        else:
+            for s in flat_sessions:
+                session_indices.append(len(display_rows))
+                display_rows.append(("sess", s))
+
+        ordered_sessions: List[SessionRecord] = [display_rows[i][1] for i in session_indices]  # type: ignore[misc]
         if keep is not None:
-            cursor = next((i for i, s in enumerate(rows) if s is keep), cursor)
+            cursor = next((i for i, s in enumerate(ordered_sessions) if s is keep), cursor)
             keep = None
-        cursor = max(0, min(cursor, len(rows) - 1)) if rows else 0
+        cursor = max(0, min(cursor, len(ordered_sessions) - 1)) if ordered_sessions else 0
         width = term_width()
         inner_w = width - 6
 
@@ -9410,12 +9563,19 @@ def tui_per_session_selector(
             footer_pairs.append(("p", tr("k_idx")))
         footer_pairs.extend([("l", tr("k_lang")), ("Enter", tr("k_next")), ("Esc", tr("k_back"))])
         # 12 = header 6, range 1, spacers 2, details 3
-        footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 12, len(rows))
+        footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 12, len(display_rows))
         chosen_objs = [s for s in visible_selectable if s.selectable_in_tui and s.composite_key in checked]
         est_idx = estimate_pruned_summaries(reports, chosen_objs, only_cleaned=True, allowed_acps=snap.ready_acps)
 
-        start = max(0, min(cursor - max_list_lines // 2, len(rows) - max_list_lines)) if len(rows) > max_list_lines else 0
-        end = min(len(rows), start + max_list_lines)
+        cur_disp_idx = session_indices[cursor] if ordered_sessions else 0
+        if len(display_rows) > max_list_lines:
+            start = max(0, min(cur_disp_idx - max_list_lines // 2, len(display_rows) - max_list_lines))
+            # Keep the provider header above the cursor visible when cursor is the first row under a header.
+            if start > 0 and cur_disp_idx == start and display_rows[start - 1][0] == "hdr":
+                start -= 1
+        else:
+            start = 0
+        end = min(len(display_rows), start + max_list_lines)
 
         if not snap.any_summaries_db:
             idx_badge = ""
@@ -9450,23 +9610,29 @@ def tui_per_session_selector(
             "",
         ]
 
-        if not rows:
-            if not all_sessions and (snap.has_claude_report or snap.has_claude_hint) and snap.claude_scope == "off":
-                lbl_k, desc_k = CLAUDE_SCOPE_KEYS["off"]
-                buf.append(f"     {st.subtle(tr('home_claude_scope', scope=tr(lbl_k), desc=tr(desc_k)))}")
+        if not ordered_sessions:
+            if not all_sessions and not any(p.enabled for p in snap.provider_prefs.values()):
+                buf.append(f"     {st.subtle(tr('notice_enable_provider'))}")
             elif buffers and not show_buffers:
                 buf.append(f"     {st.subtle(tr('v_custom_empty_buf', n=len(buffers)))}")
             else:
                 buf.append(f"     {st.subtle(tr('v_custom_empty' if all_sessions else 'v_details_empty'))}")
         else:
-            tuples = make_session_tuples(rows, now, tr)
-            widths = compute_table_widths(tuples, width - 5, 9, tr)
+            tuples_by_id = {id(s): t for s, t in zip(ordered_sessions, make_session_tuples(ordered_sessions, now, tr))}
+            widths = compute_table_widths(list(tuples_by_id.values()), width - 5, 9, tr)
             bw, uw, sw, aw, nw, tw = widths
             buf.append(st.dim(format_table_header("         ", widths, tr)))
 
-            for idx in range(start, end):
-                s, t = rows[idx], tuples[idx]
-                is_cur = idx == cursor
+            for disp_idx in range(start, end):
+                kind, payload = display_rows[disp_idx]
+                if kind == "hdr":
+                    pname, pcnt, pbytes = payload  # type: ignore[misc]
+                    hdr_txt = truncate_width(f"── {pname} ({pcnt} · {format_bytes(pbytes)}) ──", width - 10)
+                    buf.append(f"     {st.accent(hdr_txt)}")
+                    continue
+                s: SessionRecord = payload  # type: ignore[assignment]
+                t = tuples_by_id[id(s)]
+                is_cur = disp_idx == cur_disp_idx
                 is_checked = s.composite_key in checked
                 dot = st.dim("·") if not s.selectable_in_tui else (
                     st.accent_bold("◉") if is_checked else st.dim("○")
@@ -9488,12 +9654,12 @@ def tui_per_session_selector(
                 line = f" {ptr}{dot} " + "  ".join(styled)
                 buf.append("    " + (row_bar(st, line, width - 8) if is_cur else line))
 
-            if len(rows) > max_list_lines:
-                buf.append(f"     {st.dim(f'{start + 1}–{end} / {len(rows)}')}")
+            if len(display_rows) > max_list_lines:
+                buf.append(f"     {st.dim(f'{cursor + 1} / {len(ordered_sessions)}')}")
 
-            cur = rows[cursor]
+            cur = ordered_sessions[cursor]
             detail = clip_lines(wrap_display_lines(session_title(cur, tr), width - 10), 2)
-            meta = truncate_width(f"ID {cur.uuid} · Profile {sanitize_display_text(cur.profile_name)}", width - 8)
+            meta = truncate_width(f"ID {cur.uuid} · {get_provider_spec(cur.provider).display_name} · {sanitize_display_text(cur.profile_name)}", width - 8)
             buf.extend(["", f"     {st.subtle(meta)}"])
             buf.extend(f"     {st.soft(wl)}" for wl in (detail + [""])[:2])
 
@@ -9508,20 +9674,20 @@ def tui_per_session_selector(
             return None
         if k == "l":
             tr.toggle_and_save()
-        elif k in ("up", "k") and rows:
-            cursor = (cursor - 1) % len(rows)
-        elif k in ("down", "j") and rows:
-            cursor = (cursor + 1) % len(rows)
-        elif k == "home" and rows:
+        elif k in ("up", "k") and ordered_sessions:
+            cursor = (cursor - 1) % len(ordered_sessions)
+        elif k in ("down", "j") and ordered_sessions:
+            cursor = (cursor + 1) % len(ordered_sessions)
+        elif k == "home" and ordered_sessions:
             cursor = 0
-        elif k == "end" and rows:
-            cursor = len(rows) - 1
-        elif k == "pgup" and rows:
+        elif k == "end" and ordered_sessions:
+            cursor = len(ordered_sessions) - 1
+        elif k == "pgup" and ordered_sessions:
             cursor = max(0, cursor - max_list_lines)
-        elif k == "pgdn" and rows:
-            cursor = min(len(rows) - 1, cursor + max_list_lines)
-        elif k == "space" and rows and rows[cursor].selectable_in_tui:
-            checked.symmetric_difference_update({rows[cursor].composite_key})
+        elif k == "pgdn" and ordered_sessions:
+            cursor = min(len(ordered_sessions) - 1, cursor + max_list_lines)
+        elif k == "space" and ordered_sessions and ordered_sessions[cursor].selectable_in_tui:
+            checked.symmetric_difference_update({ordered_sessions[cursor].composite_key})
         elif k == "a":
             checked.update(
                 s.composite_key for s in regular
@@ -9530,13 +9696,13 @@ def tui_per_session_selector(
         elif k == "n":
             checked.clear()
         elif k == "s":
-            show_active, keep = not show_active, (rows[cursor] if rows else None)
+            show_active, keep = not show_active, (ordered_sessions[cursor] if ordered_sessions else None)
         elif k == "b" and buffers:
             show_buffers = not show_buffers
             if show_buffers:
                 keep = buffers[0]
             else:
-                keep = rows[cursor] if rows and not rows[cursor].rollback_buffer else None
+                keep = ordered_sessions[cursor] if ordered_sessions and not ordered_sessions[cursor].rollback_buffer else None
         elif k == "p" and can_prune_any:
             prune_summaries = not prune_summaries
         elif k == "enter":
@@ -9609,6 +9775,7 @@ def tui_confirm_cleanup(
     *,
     prune_summaries: bool,
     orphan_summary_count: int,
+    extra_orphan_count: int = 0,
     can_toggle_prune: bool = False,
     prune_block_reason: Optional[str] = None,
     prune_unverified_reason: Optional[str] = None,
@@ -9624,6 +9791,11 @@ def tui_confirm_cleanup(
     recent_cnt = sum(1 for s in chosen if s.too_recent)
     h_str = f"{min_age_hours:g}"
     focus, offset = 1, 0  # default to Cancel to prevent accidental double-Enter
+    involved_provs = [
+        (spec, [s for s in chosen if s.provider == spec.key])
+        for spec in PROVIDER_SPECS
+    ]
+    involved_provs = [(sp, items) for sp, items in involved_provs if items]
 
     while True:
         width = term_width()
@@ -9644,10 +9816,16 @@ def tui_confirm_cleanup(
         h_right = st.subtle(tr("v_confirm_sub_idx" if index_only else "v_confirm_sub_trash"))
         blank = box_row(st, "", inner_w)
         head = ["", box_top(st, inner_w, h_left, h_right), blank, *remote_header_lines]
+        prov_sum_rows: List[str] = []
         tail: List[str] = []
 
         if chosen:
             head.append(box_row(st, tr("v_confirm_body", n=st.hi(str(len(chosen))), sz=st.green(format_bytes(total_bytes))), inner_w))
+            if len(involved_provs) >= 2:
+                for sp, p_items in involved_provs:
+                    line_p = tr("v_confirm_prov_sum", name=sp.display_name, n=len(p_items), sz=format_bytes(sum(x.size_bytes for x in p_items)))
+                    prov_sum_rows.append(box_row(st, st.subtle("  " + truncate_width(line_p, body_w - 2)), inner_w))
+                head.extend(prov_sum_rows)
             if recent_cnt > 0:
                 head.append(box_row(st, st.yellow("⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)), inner_w))
             buf_cnt = sum(1 for s in chosen if s.provider == "claude" and s.rollback_buffer)
@@ -9670,7 +9848,9 @@ def tui_confirm_cleanup(
 
         idx_spec: Optional[Tuple[str, object, object]] = None
         if not index_only:
-            if prune_summaries and orphan_summary_count > 0:
+            if prune_summaries and extra_orphan_count > 0:
+                idx_spec = (tr("v_confirm_idx_extra", n=str(extra_orphan_count)), st.lavender, lambda x: x)
+            elif prune_summaries and orphan_summary_count > 0:
                 idx_spec = (tr("v_confirm_idx_matched", n=str(orphan_summary_count)), st.lavender, lambda x: x)
             elif can_toggle_prune and orphan_summary_count > 0:
                 idx_spec = (tr("v_confirm_idx_off", n=str(orphan_summary_count)), st.dim, st.dim)
@@ -9694,7 +9874,7 @@ def tui_confirm_cleanup(
                 pfx = f"{dot_fn('•')} " if i == 0 else "  "
                 idx_rows.append(box_row(st, pfx + txt_fn(wl), inner_w))
             tail.extend(idx_rows)
-        if prune_summaries and orphan_summary_count > 0 and skipped_busy_summaries > 0:
+        if prune_summaries and (orphan_summary_count > 0 or extra_orphan_count > 0) and skipped_busy_summaries > 0:
             part_line = tr("v_confirm_idx_partial_busy", n=str(skipped_busy_summaries))
             for i, wl in enumerate(wrap_display_lines(part_line, body_w - 2)):
                 pfx = f"{st.yellow('•')} " if i == 0 else "  "
@@ -9722,6 +9902,16 @@ def tui_confirm_cleanup(
         if room() < len(chosen):
             head = drop_blanks(head, min(8, len(chosen)) + 2 - room())
             tail = drop_blanks(tail, min(8, len(chosen)) + 2 - room())
+        # On tight 20-row screens, collapse multi-line per-provider summary into 1 line to keep >=4 session rows visible.
+        if len(chosen) >= 4 and prov_sum_rows and room() < 6:
+            joined = " · ".join(
+                f"{sp.display_name} {len(p_items)} ({format_bytes(sum(x.size_bytes for x in p_items))})"
+                for sp, p_items in involved_provs
+            )
+            compact_row = box_row(st, st.subtle("  " + truncate_width(joined, body_w - 2)), inner_w)
+            head = [ln for ln in head if ln not in prov_sum_rows]
+            insert_at = next((i + 1 for i, ln in enumerate(head) if tr("v_confirm_body", n="", sz="")[:4] in strip_ansi(ln)), len(head))
+            head.insert(insert_at, compact_row)
         paged = room() < len(chosen)
         if paged:  # the reserved ↑/↓ rows below double as spacers
             head, tail = head[: -1 if head[-1] == blank else None], tail[1 if tail[0] == blank else 0 :]
@@ -9879,16 +10069,44 @@ class MenuSnapshot:
     claude_scope: str = "off"
     has_claude_report: bool = False
     has_claude_hint: bool = False
+    pi_scan_errors: List[str] = field(default_factory=list)
+    pi_warnings: List[str] = field(default_factory=list)
+    pi_owner_mismatch_error: Optional[str] = None
+    provider_prefs: Dict[str, TuiProviderPref] = field(default_factory=dict)
+    provider_stats: Dict[str, dict] = field(default_factory=dict)
+    clean_targets: List[SessionRecord] = field(default_factory=list)
 
     @property
     def profiles_busy(self) -> bool:
         return not self.ready_acps and (self.profiles_in_use or bool(self.profiles_unverified_reason))
 
+    @property
+    def has_any_enabled_scope(self) -> bool:
+        return any(p.enabled and bool(p.scopes) for p in self.provider_prefs.values())
+
+    @property
+    def index_orphan_authorized(self) -> bool:
+        ap = self.provider_prefs.get("antigravity")
+        return bool(ap is not None and ap.enabled and "index" in ap.scopes and not self.owner_mismatch_error)
+
     def in_scope(self, s: SessionRecord) -> bool:
-        return s.provider != "claude" or (
-            not self.claude_owner_mismatch_error
-            and s.category in CLAUDE_SCOPES[self.claude_scope]
-        )
+        pref = self.provider_prefs.get(s.provider)
+        if pref is None:
+            return s.provider != "claude" or (
+                not self.claude_owner_mismatch_error
+                and s.category in CLAUDE_SCOPES[self.claude_scope]
+            )
+        if not pref.enabled:
+            return False
+        if s.provider == "antigravity" and self.owner_mismatch_error:
+            return False
+        if s.provider == "claude" and self.claude_owner_mismatch_error:
+            return False
+        if s.provider == "pi" and self.pi_owner_mismatch_error:
+            return False
+        cat_to_scope = {"DELETED": "deleted", "SUPERSEDED": "superseded", "UNKNOWN": "unknown"}
+        sc = cat_to_scope.get(s.category)
+        return sc is not None and sc in pref.scopes
 
     @property
     def std_targets(self) -> List[SessionRecord]:
@@ -9927,10 +10145,55 @@ def _index_usage(
     return False, idx.index_visibility_error or rep.lsof_error or proc_err
 
 
+def _eligible_provider_sessions(rep_list: Sequence[ProfileReport], pref: TuiProviderPref) -> List[SessionRecord]:
+    """Return sessions eligible for immediate cleanup under this provider's enabled scopes (past cooldown)."""
+    if not pref.enabled or not pref.scopes:
+        return []
+    cat_to_scope = {"DELETED": "deleted", "SUPERSEDED": "superseded", "UNKNOWN": "unknown"}
+    out: List[SessionRecord] = []
+    for rep in rep_list:
+        if rep.owner_mismatch_error or rep.scan_error or rep.probe_failed:
+            continue
+        for s in rep.sessions:
+            if s.is_protected or s.locked or s.too_recent or s.rollback_buffer or s.hard_block_reason is not None:
+                continue
+            sc = cat_to_scope.get(s.category)
+            if sc is not None and sc in pref.scopes:
+                out.append(s)
+    return out
+
+
 def build_menu_snapshot(
-    reports: Sequence[ProfileReport], *, claude_scope: str = "off", has_claude_hint: bool = False
+    reports: Sequence[ProfileReport],
+    *,
+    claude_scope: str = "off",
+    has_claude_hint: bool = False,
+    provider_prefs: Optional[Dict[str, TuiProviderPref]] = None,
 ) -> MenuSnapshot:
-    idx_reports = [rep for rep in reports if rep.index is not None]
+    if provider_prefs is None:
+        prefs: Dict[str, TuiProviderPref] = {
+            "antigravity": TuiProviderPref(True, {"deleted", "index"}),
+            "claude": TuiProviderPref(claude_scope != "off", set(_claude_str_to_scopes(claude_scope)) or {"superseded"}),
+            "pi": TuiProviderPref(any(r.provider == "pi" for r in reports), {"deleted"}),
+        }
+    else:
+        prefs = {
+            spec.key: TuiProviderPref(
+                enabled=provider_prefs[spec.key].enabled,
+                scopes=set(provider_prefs[spec.key].scopes),
+            )
+            if spec.key in provider_prefs
+            else TuiProviderPref(False, {sd.key for sd in spec.scope_defs if sd.default_on})
+            for spec in PROVIDER_SPECS
+        }
+        c_pref = prefs["claude"]
+        claude_scope = _claude_scopes_to_str(frozenset(c_pref.scopes)) if c_pref.enabled else "off"
+
+    agy_enabled = prefs["antigravity"].enabled
+    claude_enabled = prefs["claude"].enabled
+    pi_enabled = prefs["pi"].enabled
+
+    idx_reports = [rep for rep in reports if rep.index is not None and prefs.get(rep.provider, TuiProviderPref(False, set())).enabled]
     has_claude_report = any(rep.provider == "claude" for rep in reports)
     unchecked_pdirs = [
         rep.root.parent for rep in idx_reports
@@ -9949,14 +10212,28 @@ def build_menu_snapshot(
     claude_scan_errors: List[str] = []
     claude_warnings: List[str] = []
     claude_owner_mismatch_error: Optional[str] = None
+    pi_scan_errors: List[str] = []
+    pi_warnings: List[str] = []
+    pi_owner_mismatch_error: Optional[str] = None
+
     for rep in reports:
         if rep.provider == "claude":
-            if claude_scope != "off":
+            if claude_enabled:
                 if rep.owner_mismatch_error and claude_owner_mismatch_error is None:
                     claude_owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
                 if rep.scan_error:
                     claude_scan_errors.append(sanitize_message_text(rep.scan_error))
                 claude_warnings.extend(sanitize_message_text(w) for w in rep.info_warnings)
+            continue
+        if rep.provider == "pi":
+            if pi_enabled:
+                if rep.owner_mismatch_error and pi_owner_mismatch_error is None:
+                    pi_owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
+                if rep.scan_error:
+                    pi_scan_errors.append(sanitize_message_text(rep.scan_error))
+                pi_warnings.extend(sanitize_message_text(w) for w in rep.info_warnings)
+            continue
+        if not agy_enabled:
             continue
         if owner_mismatch_error is None and rep.owner_mismatch_error:
             owner_mismatch_error = sanitize_display_text(rep.owner_mismatch_error)
@@ -9978,14 +10255,66 @@ def build_menu_snapshot(
             ready_acps.add(rep.root)
             if not rep.staging_blocked:
                 prunable_orphan_cnt += len(rep.index.orphan_summary_ids)
-    allowed_claude_cats = CLAUDE_SCOPES[claude_scope]
+
     all_s: List[SessionRecord] = []
-    for rep in reports:
-        if rep.provider != "claude":
-            all_s.extend(rep.sessions)
-        elif claude_scope != "off" and not claude_owner_mismatch_error:
-            all_s.extend(s for s in rep.sessions if s.category == "ACTIVE" or s.category in allowed_claude_cats)
-    scoped_reports = [r for r in reports if r.provider != "claude" or claude_scope != "off"]
+    scoped_reports: List[ProfileReport] = []
+    provider_stats: Dict[str, dict] = {}
+    clean_targets: List[SessionRecord] = []
+
+    for spec in PROVIDER_SPECS:
+        pref = prefs[spec.key]
+        p_reps = [r for r in reports if r.provider == spec.key]
+        if pref.enabled:
+            scoped_reports.extend(p_reps)
+            p_owner_err = (
+                owner_mismatch_error if spec.key == "antigravity"
+                else (claude_owner_mismatch_error if spec.key == "claude" else pi_owner_mismatch_error)
+            )
+            p_scan_err = next((sanitize_message_text(r.scan_error) for r in p_reps if r.scan_error), None)
+            p_probe_err = any(r.probe_failed for r in p_reps)
+            if not p_owner_err:
+                if provider_prefs is None and spec.key == "claude":
+                    allowed_c = CLAUDE_SCOPES[claude_scope]
+                    for r in p_reps:
+                        all_s.extend(s for s in r.sessions if s.category == "ACTIVE" or s.category in allowed_c)
+                else:
+                    for r in p_reps:
+                        all_s.extend(r.sessions)
+            elig = _eligible_provider_sessions(p_reps, pref) if not p_owner_err else []
+            clean_targets.extend(elig)
+            idx_ready = prunable_orphan_cnt if (spec.key == "antigravity" and "index" in pref.scopes and not p_owner_err) else 0
+            idx_status_key = ""
+            if spec.key == "antigravity" and "index" in pref.scopes and not p_owner_err and idx_ready == 0:
+                orphan_sum = sum(len(r.index.orphan_summary_ids) for r in idx_reports if r.index is not None)
+                if orphan_sum > 0 and (prunable_orphan_cnt + busy_orphan_cnt + unverified_orphan_cnt) == 0:
+                    idx_status_key = "idx_staging" if any(r.staging_leftovers for r in p_reps) else "idx_staging_err"
+                elif busy_orphan_cnt > 0:
+                    idx_status_key = "idx_busy"
+                elif unverified_orphan_cnt > 0:
+                    idx_status_key = "idx_unverified"
+                elif any(r.index is not None and r.index.summaries_read_error for r in p_reps):
+                    idx_status_key = "idx_read_err"
+            provider_stats[spec.key] = {
+                "enabled": True,
+                "eligible_items": elig,
+                "eligible_bytes": sum(s.size_bytes for s in elig),
+                "index_ready": idx_ready,
+                "index_status_key": idx_status_key,
+                "scan_error": p_scan_err,
+                "owner_mismatch": p_owner_err,
+                "probe_failed": p_probe_err,
+            }
+        else:
+            provider_stats[spec.key] = {
+                "enabled": False,
+                "eligible_items": [],
+                "eligible_bytes": 0,
+                "index_ready": 0,
+                "scan_error": None,
+                "owner_mismatch": None,
+                "probe_failed": False,
+            }
+
     return MenuSnapshot(
         all_sessions=all_s,
         total_bytes=sum(s.size_bytes for s in all_s),
@@ -10018,6 +10347,12 @@ def build_menu_snapshot(
         claude_scope=claude_scope,
         has_claude_report=has_claude_report,
         has_claude_hint=has_claude_hint,
+        pi_scan_errors=pi_scan_errors,
+        pi_warnings=pi_warnings,
+        pi_owner_mismatch_error=pi_owner_mismatch_error,
+        provider_prefs=prefs,
+        provider_stats=provider_stats,
+        clean_targets=clean_targets,
     )
 
 
@@ -10025,17 +10360,226 @@ def _items_stat(items: Sequence[SessionRecord], tr: Translator) -> Tuple[str, st
     return tr("items_cnt", n=len(items)), format_bytes(sum(s.size_bytes for s in items))
 
 
+def _scope_summary_text(spec: ProviderSpec, scopes: Set[str], tr: Translator) -> str:
+    names = [tr(sd.label_key) for sd in spec.scope_defs if sd.key in scopes]
+    return " · ".join(names) if names else tr("prov_scope_empty")
+
+
+def _format_provider_row_content(
+    spec: ProviderSpec,
+    pref: TuiProviderPref,
+    body_w: int,
+    st: Style,
+    tr: Translator,
+    *,
+    pstat: Optional[dict] = None,
+    cli_disabled: bool = False,
+    focused: bool = False,
+    auto_mode: bool = False,
+) -> str:
+    """Format one parallel Provider row fitting cleanly within body_w (64 cols at 74-col width)."""
+    name_w = 11
+    name_pad = pad_right(spec.display_name, name_w)
+    if cli_disabled:
+        dot = st.dim("○")
+        hint = truncate_width(tr("prov_cli_disabled"), max(8, body_w - name_w - 4))
+        return f"{dot} {st.dim(name_pad)}  {st.dim(hint)}"
+    if not pref.enabled:
+        dot = st.accent("○") if focused else st.dim("○")
+        name_styled = st.accent(name_pad) if focused else st.dim(name_pad)
+        hint_raw = tr("prov_off_hint")
+        hint = truncate_width(hint_raw, max(8, body_w - name_w - 4))
+        return f"{dot} {name_styled}  {(st.subtle if focused else st.dim)(hint)}"
+
+    dot = st.accent_bold("●") if focused else st.green("●")
+    name_styled = st.accent_bold(name_pad) if focused else st.hi(name_pad)
+    stat_w = 16
+    if auto_mode:
+        stat_raw = tr("prov_enabled_short")
+        stat_styled = st.green(pad_left(stat_raw, stat_w))
+    else:
+        ps = pstat or {}
+        if ps.get("owner_mismatch"):
+            stat_raw = tr("idx_owner") if spec.key == "antigravity" else tr("prov_blocked_short")
+            stat_styled = st.yellow(pad_left(stat_raw, stat_w))
+        elif ps.get("scan_error") or ps.get("probe_failed"):
+            stat_raw = tr("prov_blocked_short")
+            stat_styled = st.yellow(pad_left(stat_raw, stat_w))
+        else:
+            elig_items = ps.get("eligible_items") or []
+            idx_ready = int(ps.get("index_ready") or 0)
+            idx_status_key = ps.get("index_status_key") or ""
+            if elig_items:
+                stat_raw = f"{tr('items_cnt', n=len(elig_items))} · {format_bytes(int(ps.get('eligible_bytes') or 0))}"
+                stat_styled = (st.hi if focused else st.soft)(pad_left(stat_raw, stat_w))
+            elif idx_ready > 0:
+                stat_raw = tr("prov_idx_only_stat", n=idx_ready)
+                stat_styled = (st.hi if focused else st.soft)(pad_left(stat_raw, stat_w))
+            elif idx_status_key:
+                stat_raw = tr(idx_status_key)
+                stat_styled = st.yellow(pad_left(stat_raw, stat_w))
+            else:
+                stat_raw = tr("prov_clean_short")
+                stat_styled = (st.subtle if focused else st.dim)(pad_left(stat_raw, stat_w))
+
+    avail_scope = max(6, body_w - (2 + name_w + 2 + stat_w + 2))
+    scope_txt = truncate_width(_scope_summary_text(spec, pref.scopes, tr), avail_scope)
+    scope_styled = st.yellow(scope_txt) if not pref.scopes else (st.soft if focused else st.subtle)(scope_txt)
+    return f"{dot} {name_styled}  {stat_styled}  {scope_styled}"
+
+
+def _drawer_scope_stat(
+    spec: ProviderSpec,
+    sd: ScopeDef,
+    rep_list: Sequence[ProfileReport],
+    snap: Optional[MenuSnapshot],
+    tr: Translator,
+) -> str:
+    if sd.key == "index":
+        if snap is None or not snap.any_summaries_db:
+            return tr("idx_clean")
+        if snap.owner_mismatch_error:
+            return tr("idx_owner")
+        if snap.prunable_orphan_cnt > 0:
+            return f"{tr('rows_cnt', n=snap.prunable_orphan_cnt)} · {tr('idx_ready')}"
+        if snap.busy_orphan_cnt > 0:
+            return f"{tr('rows_cnt', n=snap.busy_orphan_cnt)} · {tr('idx_busy')}"
+        if snap.unverified_orphan_cnt > 0:
+            return f"{tr('rows_cnt', n=snap.unverified_orphan_cnt)} · {tr('idx_unverified')}"
+        if snap.summaries_read_errors:
+            return tr("idx_read_err")
+        return tr("idx_clean")
+    scope_to_cat = {"deleted": "DELETED", "superseded": "SUPERSEDED", "unknown": "UNKNOWN"}
+    cat = scope_to_cat.get(sd.key, "")
+    all_cat = [s for r in rep_list for s in r.sessions if s.category == cat and not s.is_protected]
+    ready = [s for s in all_cat if not s.locked and not s.too_recent and not s.rollback_buffer and s.hard_block_reason is None]
+    cool = [s for s in all_cat if not s.locked and s.too_recent and not s.rollback_buffer]
+    busy = [s for s in all_cat if s.locked or s.hard_block_reason in ("pi_cwd_busy", "agy_active_24h")]
+    parts: List[str] = []
+    if ready:
+        parts.append(tr("drawer_ready_stat", n=len(ready)))
+    if cool:
+        parts.append(tr("drawer_cool_stat", n=len(cool)))
+    if busy:
+        parts.append(tr("drawer_busy_stat", n=len(busy)))
+    return " · ".join(parts) if parts else tr("drawer_none_stat")
+
+
+def tui_provider_scope_drawer(
+    spec: ProviderSpec,
+    pref: TuiProviderPref,
+    *,
+    rep_list: Sequence[ProfileReport] = (),
+    snap: Optional[MenuSnapshot] = None,
+    auto_mode: bool = False,
+    st: Style,
+    tr: Translator,
+) -> bool:
+    """Full-screen shared scope drawer for one Provider; returns True if scopes changed."""
+    initial_scopes = set(pref.scopes)
+    cursor = 0
+    note_keys = {
+        "antigravity": "drawer_note_agy",
+        "claude": "drawer_note_claude",
+        "pi": "drawer_note_pi",
+    }
+    auto_desc_keys: Dict[Tuple[str, str], str] = {
+        ("antigravity", "deleted"): "auto_del_desc",
+        ("antigravity", "superseded"): "auto_super_desc",
+        ("antigravity", "unknown"): "auto_unknown_desc",
+        ("antigravity", "index"): "auto_index_desc",
+        ("claude", "deleted"): "auto_claude_desc_deleted",
+        ("claude", "superseded"): "auto_claude_desc_forks",
+        ("pi", "deleted"): "auto_pi_del_desc",
+    }
+
+    while True:
+        width = term_width()
+        inner_w = width - 6
+        body_w = inner_w - 4
+        defs = spec.scope_defs
+        cursor = max(0, min(cursor, len(defs) - 1)) if defs else 0
+        title = st.accent("◆ ") + st.hi(tr("drawer_title", name=spec.display_name))
+        buf = [
+            "",
+            box_top(st, inner_w, title, st.subtle(tr("drawer_sub"))),
+            box_row(st, "", inner_w),
+        ]
+        lbl_w = max(display_width(tr(sd.label_key)) for sd in defs) if defs else 8
+        for idx, sd in enumerate(defs):
+            on = sd.key in pref.scopes
+            is_cur = idx == cursor
+            dot = (st.accent_bold("●") if is_cur else st.green("●")) if on else (st.accent("○") if is_cur else st.dim("○"))
+            lbl = (st.accent_bold if is_cur else (st.hi if on else st.subtle))(pad_right(tr(sd.label_key), lbl_w))
+            if auto_mode:
+                right_raw = tr(auto_desc_keys.get((spec.key, sd.key), sd.desc_key))
+            else:
+                right_raw = _drawer_scope_stat(spec, sd, rep_list, snap, tr)
+            avail_r = max(8, body_w - lbl_w - 6)
+            right = (st.soft if is_cur else st.subtle)(truncate_width(right_raw, avail_r))
+            gap = " " * max(2, body_w - 2 - lbl_w - display_width(right))
+            buf.append(box_focus_row(st, f"{dot} {lbl}{gap}{right}", inner_w, focused=is_cur))
+
+        buf.append(box_row(st, "", inner_w))
+        if not pref.scopes:
+            for wl in wrap_display_lines("⚠ " + tr("drawer_empty_warn"), body_w):
+                buf.append(box_row(st, st.yellow(wl), inner_w))
+        note_k = note_keys.get(spec.key)
+        if note_k:
+            for wl in clip_lines(wrap_display_lines(tr(note_k), body_w), 2):
+                buf.append(box_row(st, st.dim(wl), inner_w))
+        buf.extend([box_bottom(st, inner_w), ""])
+        footer_lines = format_footer_lines(
+            st,
+            [("↑↓", tr("k_move")), ("Space", tr("k_toggle")), ("Enter / Esc", tr("k_back")), ("l", tr("k_lang"))],
+            width, margin="     ",
+        )
+        page = buf + footer_lines
+        if len(page) > _term_size()[1]:
+            page = drop_blanks(page, len(page) - _term_size()[1])
+        paint_screen(page)
+
+        k = read_key()
+        if k in ("enter", "esc", "q", "ctrl_c"):
+            return pref.scopes != initial_scopes
+        if k == "l":
+            tr.toggle_and_save()
+        elif k in ("up", "k") and defs:
+            cursor = (cursor - 1) % len(defs)
+        elif k in ("down", "j") and defs:
+            cursor = (cursor + 1) % len(defs)
+        elif k == "space" and defs:
+            sk = defs[cursor].key
+            if sk in pref.scopes:
+                pref.scopes.remove(sk)
+            else:
+                pref.scopes.add(sk)
+
+
 def _render_home_card(
-    snap: MenuSnapshot, inner_w: int, st: Style, tr: Translator, room: Optional[int] = None
+    snap: MenuSnapshot,
+    inner_w: int,
+    st: Style,
+    tr: Translator,
+    *,
+    room: Optional[int] = None,
+    focused_provider_idx: Optional[int] = None,
+    cli_disabled_keys: FrozenSet[str] = frozenset(),
 ) -> List[str]:
     body_w = inner_w - 4
 
-    title = st.accent("◆ ") + st.hi("t3-session-cleaner") + st.subtle(f"  {tr('app_sub')}")
-    buf = ["", box_top(st, inner_w, title, st.subtle(tr("mode_trash") if body_w >= 68 else tr("mode_trash_short")))]
+    title = st.accent("◆ ") + st.hi("t3-session-cleaner") + (st.subtle(f"  {tr('app_sub')}") if body_w >= 72 else "")
     ssh_badge = _format_ssh_header_badge()
     if ssh_badge:
-        buf.append(box_row(st, st.bold_cyan(truncate_width(ssh_badge, body_w)), inner_w))
-    buf.append(box_row(st, "", inner_w))
+        mode_lbl = tr("mode_trash_short")
+        avail_r = inner_w - display_width(title) - 7
+        if body_w >= 80 and display_width(f"{mode_lbl} · {ssh_badge}") <= avail_r:
+            top_right = st.subtle(mode_lbl + " · ") + st.bold_cyan(ssh_badge)
+        else:
+            top_right = st.bold_cyan(truncate_width(ssh_badge, max(12, avail_r)))
+    else:
+        top_right = st.subtle(tr("mode_trash") if body_w >= 68 else tr("mode_trash_short"))
+    buf = ["", box_top(st, inner_w, title, top_right)]
 
     left_total = st.hi(format_bytes(snap.total_bytes)) + st.subtle(f"  {tr('sessions_cnt', n=len(snap.all_sessions))}")
     groups_by_color = (
@@ -10044,77 +10588,85 @@ def _render_home_card(
     )
     segments = [(sum(s.size_bytes for s in items), fn) for items, fn in groups_by_color]
     inactive = sum(v for v, _ in segments[1:])
-    freeable = sum(s.size_bytes for s in snap.deep_targets)
-    if snap.total_bytes == 0:
+    freeable = sum(s.size_bytes for s in snap.clean_targets)
+    if not any(p.enabled for p in snap.provider_prefs.values()):
+        summary = st.dim(tr("prov_off_hint"))
+    elif snap.total_bytes == 0:
         summary = st.subtle(tr("status_empty"))
-    elif inactive == 0:
-        summary = st.green(tr("status_all_clean"))
-    elif freeable == 0:
-        summary = st.subtle(tr("bar_inactive", pct=fmt_pct(inactive, snap.total_bytes)))
-    else:
+    elif freeable > 0:
         summary = (
-            f"{st.subtle(tr('bar_reclaimable'))} {st.hi(format_bytes(freeable))}"
+            f"{st.subtle(tr('bar_reclaimable_scope'))} {st.hi(format_bytes(freeable))}"
             + st.subtle(f" · {fmt_pct(freeable, snap.total_bytes)}")
         )
+    elif inactive == 0:
+        summary = st.green(tr("status_all_clean"))
+    else:
+        summary = st.subtle(tr("bar_inactive", pct=fmt_pct(inactive, snap.total_bytes)))
     buf.append(box_split_row(st, left_total, summary, inner_w))
     if inactive > 0:
         buf.append(box_row(st, render_storage_bar(st, body_w, segments), inner_w))
-    buf.append(box_row(st, "", inner_w))
+    buf.append(box_divider(st, inner_w))
 
-    sep = "   │   " if body_w >= 72 else "  │  "
-    half_w = (body_w - len(sep)) // 2
-    right_w = body_w - len(sep) - half_w
+    # Parallel Provider rows (fixed window of 3 with scroll markers if >3 providers registered).
+    n_provs = len(PROVIDER_SPECS)
+    max_prov_rows = 3
+    if n_provs > max_prov_rows:
+        p_focus = focused_provider_idx if focused_provider_idx is not None else 0
+        p_start = max(0, min(p_focus - 1, n_provs - max_prov_rows))
+        p_end = p_start + max_prov_rows
+    else:
+        p_start, p_end = 0, n_provs
 
-    def cell(label: str, stat: Tuple[str, str], cell_w: int, dot: str, val_fn: Callable[[str], str], on: bool) -> str:
-        right = format_stat(*stat, st.subtle if on else st.dim, val_fn if on else st.dim)
-        lbl = truncate_width(label, max(1, cell_w - display_width(right) - 3))
-        gap = " " * max(1, cell_w - display_width(lbl) - display_width(right) - 2)
-        return f"{dot if on else st.dim('○')} {(st.soft if on else st.dim)(lbl)}{gap}{right}"
-
-    def items_cell(key: str, items: List[SessionRecord], cell_w: int, dot_fn: Callable[[str], str]) -> str:
-        return cell(tr(key), _items_stat(items, tr), cell_w, dot_fn("●"), st.soft, bool(items))
-
-    idx_cell = ""
-    if snap.any_summaries_db:
-        n_idx, n_ready, n_busy = snap.orphan_summary_cnt, snap.prunable_orphan_cnt, snap.busy_orphan_cnt
-        n_unv, val_fn = snap.unverified_orphan_cnt, st.subtle
+    # Backwards-compat fallback when tests construct MenuSnapshot directly without provider_prefs.
+    eff_prefs = snap.provider_prefs
+    eff_stats = snap.provider_stats
+    if not eff_prefs:
+        eff_prefs = {
+            "antigravity": TuiProviderPref(True, {"deleted", "index"}),
+            "claude": TuiProviderPref(snap.claude_scope != "off", set(_claude_str_to_scopes(snap.claude_scope)) or {"superseded"}),
+            "pi": TuiProviderPref(False, {"deleted"}),
+        }
+        agy_idx_key = ""
         if snap.owner_mismatch_error:
-            idx_key = "idx_owner"
-        elif n_idx > 0 and (n_ready + n_busy + n_unv) == 0:
-            idx_key = "idx_staging" if snap.staging_leftovers else "idx_staging_err"
-        elif n_ready > 0:
-            idx_key, n_idx, val_fn = "idx_ready", n_ready, st.soft
-        elif n_busy > 0:
-            idx_key, n_idx = "idx_busy", n_busy
-        elif n_unv > 0:
-            idx_key, n_idx = "idx_unverified", n_unv
+            agy_idx_key = "idx_owner"
+        elif snap.orphan_summary_cnt > 0 and (snap.prunable_orphan_cnt + snap.busy_orphan_cnt + snap.unverified_orphan_cnt) == 0:
+            agy_idx_key = "idx_staging" if snap.staging_leftovers else "idx_staging_err"
+        elif snap.busy_orphan_cnt > 0 and snap.prunable_orphan_cnt == 0:
+            agy_idx_key = "idx_busy"
+        elif snap.unverified_orphan_cnt > 0 and snap.prunable_orphan_cnt == 0:
+            agy_idx_key = "idx_unverified"
         elif snap.summaries_read_errors:
-            idx_key, val_fn = "idx_read_err", st.yellow
-        else:
-            idx_key = "idx_clean"
-        idx_val = tr(idx_key)
-        if idx_key == "idx_ready" and n_busy > 0:
-            idx_val = tr("idx_partial_busy", ready=n_ready, busy=n_busy)
-            n_idx = 0
-        stat = (tr("rows_cnt", n=n_idx) if n_idx > 0 else "", idx_val)
-        idx_cell = cell(tr("m_index"), stat, right_w, st.subtle("○"), val_fn, idx_key != "idx_clean")
+            agy_idx_key = "idx_read_err"
+        eff_stats = {
+            "antigravity": {
+                "enabled": True,
+                "eligible_items": snap.std_targets,
+                "eligible_bytes": sum(s.size_bytes for s in snap.std_targets),
+                "index_ready": snap.prunable_orphan_cnt,
+                "index_status_key": agy_idx_key,
+                "owner_mismatch": snap.owner_mismatch_error,
+            },
+        }
 
-    for left, right in (
-        (items_cell("m_active", snap.active, half_w, st.green), items_cell("m_super", snap.superseded, right_w, st.lavender)),
-        (items_cell("m_del_old", snap.del_old, half_w, st.yellow), items_cell("m_unknown", snap.unknown, right_w, st.cyan)),
-        (items_cell("m_del_new", snap.del_recent, half_w, st.orange), idx_cell),
-    ):
-        buf.append(box_row(st, left + st.border(sep) + right, inner_w))
-    if snap.has_claude_report or snap.has_claude_hint or snap.claude_scope != "off":
-        lbl_k, desc_k = CLAUDE_SCOPE_KEYS[snap.claude_scope]
-        c_line = tr("home_claude_scope", scope=tr(lbl_k), desc=tr(desc_k))
-        c_fn = st.subtle if snap.claude_scope == "off" else st.accent
-        buf.append(box_row(st, c_fn(truncate_width("◦ " + c_line, body_w)), inner_w))
+    for pidx in range(p_start, p_end):
+        spec = PROVIDER_SPECS[pidx]
+        pref = eff_prefs.get(spec.key, TuiProviderPref(False, set()))
+        is_f = focused_provider_idx == pidx
+        row_txt = _format_provider_row_content(
+            spec, pref, body_w, st, tr,
+            pstat=eff_stats.get(spec.key),
+            cli_disabled=(spec.key in cli_disabled_keys),
+            focused=is_f,
+        )
+        buf.append(box_focus_row(st, row_txt, inner_w, focused=is_f))
+
     warn_texts: List[str] = []
     if snap.owner_mismatch_error:
         warn_texts.append(tr("owner_mismatch_warn", err=snap.owner_mismatch_error))
     if snap.claude_owner_mismatch_error:
         warn_texts.append(tr("claude_scan_warn", err=tr("owner_mismatch_warn", err=snap.claude_owner_mismatch_error)))
+    if snap.pi_owner_mismatch_error:
+        warn_texts.append(tr("pi_scan_warn", err=tr("owner_mismatch_warn", err=snap.pi_owner_mismatch_error)))
     if snap.del_locked:
         warn_texts.append(tr("locked_warn", n=len(snap.del_locked)))
     warn_texts.extend(tr("staging_warn_err", err=e) for e in snap.staging_errors)
@@ -10122,20 +10674,25 @@ def _render_home_card(
     warn_texts.extend(tr("cli_idx_read_err", err=e) for e in snap.summaries_read_errors)
     warn_texts.extend(tr("claude_scan_warn", err=e) for e in snap.claude_scan_errors)
     warn_texts.extend(snap.claude_warnings)
+    warn_texts.extend(tr("pi_scan_warn", err=e) for e in snap.pi_scan_errors)
+    warn_texts.extend(snap.pi_warnings)
     groups = [wrap_display_lines("⚠ " + t, body_w) for t in warn_texts]
     warn_lines = [wl for g in groups for wl in g]
     if room is not None:
         buf = drop_blanks(buf, len(buf))
-        avail = max(1, room - len(buf) - 1)
+        avail = max(0, room - len(buf) - 1)
         if len(warn_lines) > avail:
-            warn_lines, shown = [], 0
-            keep = avail - 1 if avail > 1 and len(groups) > 1 else avail  # the rest holds the "N more" row
-            groups[0] = clip_lines(groups[0], keep)
-            while shown < len(groups) and len(warn_lines) + len(groups[shown]) <= keep:
-                warn_lines += groups[shown]
-                shown += 1
-            if shown < len(groups) and len(warn_lines) < avail:
-                warn_lines.append("⚠ " + tr("home_more_warnings", n=len(groups) - shown))
+            if avail == 0:
+                warn_lines = []
+            else:
+                warn_lines, shown = [], 0
+                keep = avail - 1 if avail > 1 and len(groups) > 1 else avail
+                groups[0] = clip_lines(groups[0], keep)
+                while shown < len(groups) and len(warn_lines) + len(groups[shown]) <= keep:
+                    warn_lines += groups[shown]
+                    shown += 1
+                if shown < len(groups) and len(warn_lines) < avail:
+                    warn_lines.append("⚠ " + tr("home_more_warnings", n=len(groups) - shown))
     buf.extend(box_row(st, st.yellow(wl), inner_w) for wl in warn_lines)
     buf.append(box_bottom(st, inner_w))
     return buf
@@ -10223,106 +10780,128 @@ def run_interactive_menu(
     claude_hint_available: bool = False,
     claude_loaded: Optional[bool] = None,
     access_map: Optional[Dict[str, ProviderAccess]] = None,
+    init_provider_prefs: Optional[Dict[str, TuiProviderPref]] = None,
+    loaded_providers: Optional[Set[str]] = None,
 ) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("ERROR: interactive UI requires a TTY.", file=sys.stderr)
         return 1
 
-    agy_disabled = bool(access_map is not None and access_map.get("antigravity") and access_map["antigravity"].explicit_disable)
-    claude_disabled = bool(access_map is not None and access_map.get("claude") and access_map["claude"].explicit_disable)
-    h_str = f"{args.min_age:g}"
-    has_agy = (not agy_disabled) and any(r.provider == "antigravity" for r in reports)
-    has_claude = (not claude_disabled) and any(r.provider == "claude" for r in reports)
-    if claude_loaded is None:
-        claude_loaded = has_claude
-    # Initial TUI scope priority: explicit disable > explicit --claude arg > saved config.json > forks (pure Claude) > off.
-    cli_claude = _resolved_claude_arg(args)
-    if claude_disabled:
-        claude_scope = "off"
-    elif init_claude_scope is not None:
-        claude_scope = init_claude_scope
-    elif cli_claude is not None:
-        claude_scope = cli_claude
-    elif has_claude or claude_hint_available:
-        saved_scope = load_saved_tui_claude_scope()
-        if saved_scope is not None:
-            claude_scope = saved_scope
-        elif not has_agy:
-            claude_scope = "forks"
-        else:
-            claude_scope = "off"
-    else:
-        claude_scope = "off"
-    snap = build_menu_snapshot(reports, claude_scope=claude_scope, has_claude_hint=claude_hint_available)
-    auto_job = AutoJob() if is_remote_ssh_session() else read_auto_job()
+    cli_disabled_keys: FrozenSet[str] = frozenset(
+        k for k, a in (access_map or {}).items() if a.explicit_disable
+    )
+    claude_home = getattr(args, "claude_home", None)
+    pi_home = getattr(args, "pi_home", None)
 
-    def build_menu_items() -> List[Tuple[str, str, str, Tuple[str, str], bool]]:
-        n_ready = snap.prunable_orphan_cnt
-        n_busy = snap.busy_orphan_cnt
-        n_unv = snap.unverified_orphan_cnt
-        staging_blocked = snap.orphan_summary_cnt > 0 and (n_ready + n_busy + n_unv) == 0
-        can_act, none = not snap.owner_mismatch_error, ("—", "")
-        if snap.owner_mismatch_error:
-            idx_stat = ("", tr("act_idx_owner", n=snap.orphan_summary_cnt)) if snap.orphan_summary_cnt > 0 else none
-        elif staging_blocked:
-            idx_stat = ("", tr("act_idx_need_staging", n=snap.orphan_summary_cnt))
-        elif n_ready > 0 and n_busy > 0:
-            idx_stat = ("", tr("act_idx_partial", ready=n_ready, busy=n_busy))
-        elif n_ready > 0:
-            idx_stat = (tr("rows_cnt", n=n_ready), "")
-        elif n_busy > 0:
-            idx_stat = ("", tr("act_idx_need_quit", n=n_busy))
-        elif n_unv > 0:
-            idx_stat = ("", tr("act_idx_unverified", n=n_unv))
+    if init_provider_prefs is not None:
+        prefs: Dict[str, TuiProviderPref] = {
+            k: TuiProviderPref(v.enabled and (k not in cli_disabled_keys), set(v.scopes))
+            for k, v in init_provider_prefs.items()
+        }
+    else:
+        has_agy = ("antigravity" not in cli_disabled_keys) and any(r.provider == "antigravity" for r in reports)
+        has_claude = ("claude" not in cli_disabled_keys) and any(r.provider == "claude" for r in reports)
+        cli_claude = _resolved_claude_arg(args)
+        saved_provs = load_saved_tui_providers()
+        agy_scopes = {"deleted", "index"}
+        if getattr(args, "include_superseded", False):
+            agy_scopes.add("superseded")
+        if getattr(args, "include_unknown", False):
+            agy_scopes.add("unknown")
+        if "antigravity" in cli_disabled_keys:
+            agy_pref = TuiProviderPref(False, agy_scopes)
+        elif "antigravity" in saved_provs and not (getattr(args, "include_superseded", False) or getattr(args, "include_unknown", False)):
+            agy_pref = TuiProviderPref(saved_provs["antigravity"].enabled, set(saved_provs["antigravity"].scopes))
         else:
-            idx_stat = none
-        std_sync_idx = (
-            can_act and bool(snap.std_targets)
-            and estimate_pruned_summaries(reports, snap.std_targets, only_cleaned=True, allowed_acps=snap.ready_acps) > 0
-        )
-        deep_sync_idx = (
-            can_act and bool(snap.deep_targets)
-            and estimate_pruned_summaries(reports, snap.deep_targets, only_cleaned=True, allowed_acps=snap.ready_acps) > 0
-        )
+            agy_pref = TuiProviderPref(True, agy_scopes)
+
+        if "claude" in cli_disabled_keys:
+            cld_pref = TuiProviderPref(False, {"superseded"})
+        elif init_claude_scope is not None:
+            cld_pref = TuiProviderPref(init_claude_scope != "off", set(_claude_str_to_scopes(init_claude_scope)) or {"superseded"})
+        elif cli_claude is not None:
+            cld_pref = TuiProviderPref(cli_claude != "off", set(_claude_str_to_scopes(cli_claude)) or {"superseded"})
+        elif "claude" in saved_provs:
+            cld_pref = TuiProviderPref(saved_provs["claude"].enabled, set(saved_provs["claude"].scopes))
+        elif (has_claude or claude_hint_available) and not has_agy:
+            cld_pref = TuiProviderPref(True, {"superseded"})
+        else:
+            cld_pref = TuiProviderPref(False, {"superseded"})
+
+        cli_pi = _resolved_pi_arg(args)
+        if "pi" in cli_disabled_keys:
+            pi_pref = TuiProviderPref(False, {"deleted"})
+        elif cli_pi == "deleted" or (access_map is not None and access_map.get("pi") and access_map["pi"].apply):
+            pi_pref = TuiProviderPref(True, {"deleted"})
+        elif "pi" in saved_provs:
+            pi_pref = TuiProviderPref(saved_provs["pi"].enabled, set(saved_provs["pi"].scopes))
+        else:
+            pi_pref = TuiProviderPref(False, {"deleted"})
+
+        prefs = {"antigravity": agy_pref, "claude": cld_pref, "pi": pi_pref}
+
+    if loaded_providers is None:
+        loaded_provs: Set[str] = {r.provider for r in reports}
+        if claude_loaded:
+            loaded_provs.add("claude")
+    else:
+        loaded_provs = set(loaded_providers)
+
+    snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
+    auto_job = AutoJob() if is_remote_ssh_session() else read_auto_job()
+    n_provs = len(PROVIDER_SPECS)
+
+    def build_action_items() -> List[Tuple[str, str, str, Tuple[str, str], bool]]:
+        none = ("—", "")
+        elig = snap.clean_targets
+        idx_only_ready = (not elig) and snap.index_orphan_authorized and snap.prunable_orphan_cnt > 0
+        idx_only_blocked = (not elig) and snap.index_orphan_authorized and snap.orphan_summary_cnt > 0 and snap.prunable_orphan_cnt == 0
+        can_clean = bool(elig) or idx_only_ready
+        if not snap.has_any_enabled_scope:
+            clean_desc = tr("act_clean_empty_desc")
+            clean_stat = none
+        elif elig:
+            will_prune_orph = snap.index_orphan_authorized and snap.prunable_orphan_cnt > 0
+            clean_desc = tr("act_clean_desc_idx" if will_prune_orph else "act_clean_desc")
+            clean_stat = _items_stat(elig, tr)
+        elif idx_only_ready:
+            clean_desc = tr("act_clean_desc_idx_only")
+            clean_stat = (tr("rows_cnt", n=snap.prunable_orphan_cnt), "")
+        elif idx_only_blocked:
+            clean_desc = tr("act_clean_desc_idx_only")
+            if snap.busy_orphan_cnt > 0:
+                clean_stat = ("", tr("act_idx_need_quit", n=snap.busy_orphan_cnt))
+            elif snap.unverified_orphan_cnt > 0:
+                clean_stat = ("", tr("act_idx_unverified", n=snap.unverified_orphan_cnt))
+            else:
+                clean_stat = ("", tr("act_idx_need_staging", n=snap.orphan_summary_cnt))
+        else:
+            clean_desc = tr("act_clean_desc")
+            clean_stat = none
+
+        any_enabled = any(p.enabled for p in prefs.values())
+        can_custom = any_enabled and bool(snap.all_sessions)
         auto_stat = _auto_state_text(auto_job, tr)
         if auto_job.state == "on" and auto_job.command:
             auto_cfg = _auto_settings_or_none(auto_job.config_dir)
             auto_stat = _auto_when(auto_cfg, tr) if auto_cfg else tr("auto_bad")
-        # Remote runs never write settings on the host.
         auto_items = [] if is_remote_ssh_session() else [("auto", tr("act_auto"), tr("act_auto_desc"), ("", auto_stat), True)]
-        idx_items = (
-            [("summaries", tr("act_idx"), tr("act_idx_desc"), idx_stat, can_act and n_ready > 0)]
-            if snap.any_summaries_db or any(r.index is not None for r in reports)
-            else []
-        )
         return [
-            (
-                "std", tr("act_std"),
-                tr("act_std_desc_idx" if std_sync_idx else "act_std_desc", h=h_str),
-                _items_stat(snap.std_targets, tr) if snap.std_targets else none,
-                can_act and bool(snap.std_targets),
-            ),
-            (
-                "deep", tr("act_deep"),
-                tr("act_deep_desc_idx" if deep_sync_idx else "act_deep_desc"),
-                _items_stat(snap.deep_targets, tr) if snap.deep_targets else none,
-                can_act and bool(snap.deep_targets),
-            ),
-            *idx_items,
-            ("custom", tr("act_custom"), tr("act_custom_desc"), ("", ""), can_act),
+            ("clean", tr("act_clean"), clean_desc, clean_stat, can_clean),
+            ("custom", tr("act_custom"), tr("act_custom_desc"), ("", ""), can_custom),
             ("details", tr("act_details"), tr("act_details_desc"), (tr("items_cnt", n=len(snap.all_sessions)), ""), True),
             *auto_items,
             ("quit", tr("act_quit"), "", ("", ""), True),
         ]
 
-    def default_cursor(items: Sequence[Tuple[str, str, str, Tuple[str, str], bool]]) -> int:
-        for pref in ("std", "deep", "summaries"):
-            idx = next((i for i, it in enumerate(items) if it[0] == pref and it[4]), None)
-            if idx is not None:
-                return idx
-        return next((i for i, it in enumerate(items) if it[0] == "details"), max(0, len(items) - 1))
+    def default_cursor(actions: Sequence[Tuple[str, str, str, Tuple[str, str], bool]]) -> int:
+        if actions and actions[0][4]:
+            return n_provs  # primary action: Clean eligible
+        if len(actions) > 1 and actions[1][4]:
+            return n_provs + 1  # Custom select
+        return 0  # first Provider row
 
-    cursor = default_cursor(build_menu_items())
+    cursor = default_cursor(build_action_items())
     status_notice: Optional[Tuple[str, str]] = None
     session_stdout: List[str] = []
     session_stderr: List[str] = []
@@ -10357,54 +10936,77 @@ def run_interactive_menu(
     def paint_stage(msg: str) -> None:
         tui_paint_progress(msg, st=st, tr=tr)
 
-    def load_claude_report(state: Optional[T3State] = None) -> Optional[ProfileReport]:
+    def _scan_one_provider(pkey: str, state: Optional[T3State] = None, state_db: Optional[Path] = None) -> List[ProfileReport]:
+        spec = get_provider_spec(pkey)
+        if state is None or state_db is None:
+            state_db, state = _open_verified_t3_state(t3_home / "userdata")
+        widest_scopes = frozenset(sd.key for sd in spec.scope_defs)
+        home_ov = claude_home if pkey == "claude" else (pi_home if pkey == "pi" else None)
+        acc = ProviderAccess(scan=True, apply=False, explicit_disable=False, scopes=widest_scopes, home_override=home_ov)
         try:
-            c_rep, _ = build_claude_plan(
-                t3_home, state=state,
-                state_db=(t3_home / "userdata" / "statev2.sqlite") if state is not None else None,
-                claude_home=getattr(args, "claude_home", None), claude_scope="all",
-                min_age_hours=args.min_age, strict_circuit_breaker=False, tr=tr,
+            return spec.scan(
+                t3_home, state, state_db, acc,
+                min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
+                probe_index=True, tr=tr,
             )
-            return c_rep
         except Exception as exc:
-            c_root = _safe_claude_fallback_root(getattr(args, "claude_home", None))
-            diag = format_diag(exc)
+            diag = getattr(exc, "diag", "") or format_diag(exc)
             add_diag(diag)
-            return ProfileReport(
-                "claude", CLAUDE_PROFILE_LABEL, c_root,
-                scan_error=str(exc), scan_diag=diag,
+            fallback = (
+                _safe_claude_fallback_root(claude_home) if pkey == "claude"
+                else ((pi_home if pi_home is not None else (Path.home() / ".pi" / "agent")) if pkey == "pi" else t3_home)
             )
+            return [ProfileReport(pkey, spec.display_name, fallback, scan_error=str(exc), scan_diag=diag)]
 
     def reload_plan() -> None:
-        nonlocal reports, snap, claude_loaded, claude_hint_available
+        nonlocal reports, snap, loaded_provs
+        enabled_keys = [sp.key for sp in PROVIDER_SPECS if prefs[sp.key].enabled and sp.key not in cli_disabled_keys]
+        if not enabled_keys:
+            reports = []
+            loaded_provs = set()
+            snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
+            return
         state_db, state = _open_verified_t3_state(t3_home / "userdata")
-        agy_reports: List[ProfileReport] = []
-        if not agy_disabled:
-            _, agy_reports = build_plan(
-                t3_home, include_superseded=args.include_superseded,
-                include_unknown=args.include_unknown, min_age_hours=args.min_age,
-                skip_lsof=args.skip_lsof, state=state, state_db=state_db,
-            )
-        claude_hint_available = (not claude_disabled) and (_state_has_claude(state) or (getattr(args, "claude_home", None) is not None))
-        claude_rep: Optional[ProfileReport] = None
-        if (not claude_disabled) and claude_scope != "off":
-            claude_rep = load_claude_report(state=state)
-            claude_loaded = True
-        else:
-            claude_loaded = False
-        reports = agy_reports + ([claude_rep] if claude_rep is not None else [])
-        snap = build_menu_snapshot(reports, claude_scope=claude_scope, has_claude_hint=claude_hint_available)
+        fresh_reports: List[ProfileReport] = []
+        new_loaded: Set[str] = set()
+        for pk in enabled_keys:
+            fresh_reports.extend(_scan_one_provider(pk, state=state, state_db=state_db))
+            new_loaded.add(pk)
+        reports = fresh_reports
+        loaded_provs = new_loaded
+        snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
         note_report_diags(reports)
+
+    has_cli_prov_override = bool(
+        _resolved_claude_arg(args) is not None
+        or _resolved_pi_arg(args) is not None
+        or getattr(args, "enable", None)
+        or getattr(args, "disable", None)
+        or getattr(args, "include_superseded", False)
+        or getattr(args, "include_unknown", False)
+    )
+
+    def persist_prefs_or_notice() -> None:
+        nonlocal status_notice
+        if is_remote_ssh_session():
+            status_notice = ("info", tr("notice_remote_prov_temp"))
+        elif not has_cli_prov_override:
+            save_tui_providers(prefs)
 
     def run_and_refresh(
         chosen: List[SessionRecord], do_prune: bool, only_cleaned: bool
     ) -> Tuple[Optional[CleanupOutcome], Optional[int]]:
         nonlocal cursor, status_notice, executed_any, last_rc
         idx_mode = "none" if not do_prune else ("only_cleaned" if only_cleaned else "include_orphans")
+        home_ovs: Dict[str, Path] = {}
+        if claude_home is not None:
+            home_ovs["claude"] = claude_home
+        if pi_home is not None:
+            home_ovs["pi"] = pi_home
         outcome = _run_cleanup(
             t3_home, chosen, index_prune_mode=idx_mode,
             skip_lsof=args.skip_lsof, min_age_hours=args.min_age,
-            claude_home=getattr(args, "claude_home", None), st=st, tr=tr,
+            home_overrides=home_ovs, st=st, tr=tr,
             on_progress=paint_stage,
         )
         executed_any = True
@@ -10417,8 +11019,9 @@ def run_interactive_menu(
         try:
             paint_stage(tr("stage_refresh"))
             reload_plan()
-            refreshed = build_menu_items()
-            if cursor >= len(refreshed) or not refreshed[cursor][4]:
+            refreshed = build_action_items()
+            total_slots = n_provs + len(refreshed)
+            if cursor >= total_slots or (cursor >= n_provs and not refreshed[cursor - n_provs][4]):
                 cursor = default_cursor(refreshed)
         except KeyboardInterrupt:
             session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
@@ -10440,18 +11043,18 @@ def run_interactive_menu(
         if st.enabled:
             sys.stdout.write("\x1b]11;?\x1b\\")  # ask for the background color; read_key handles the reply
         while True:
-            menu_items = build_menu_items()
+            action_items = build_action_items()
+            total_slots = n_provs + len(action_items)
+            cursor = max(0, min(cursor, total_slots - 1))
+            on_provider = cursor < n_provs
             width = term_width()
             inner_w = width - 6
             body_w = inner_w - 4
 
             buf = [""]
-
-            name_w = max(display_width(item[1]) for item in menu_items)
-            for idx, (key, name, desc, stat, actionable) in enumerate(menu_items):
-                if key == "details":
-                    buf.append("    " + st.border("─" * (inner_w - 2)))
-                is_cur = idx == cursor
+            name_w = max(display_width(item[1]) for item in action_items)
+            for aidx, (key, name, desc, stat, actionable) in enumerate(action_items):
+                is_cur = (n_provs + aidx) == cursor
                 if is_cur:
                     name_fn, desc_fn = (st.accent_bold, st.subtle) if actionable else (st.accent, st.dim)
                     cnt_fn, val_fn = (st.soft, st.hi) if actionable else (st.dim, st.dim)
@@ -10460,7 +11063,6 @@ def run_interactive_menu(
                     cnt_fn, val_fn = (st.subtle, st.soft) if actionable else (st.dim, st.dim)
                 stat_txt = format_stat(*stat, cnt_fn, val_fn) if any(stat) else ""
                 sw = display_width(stat_txt)
-                # Pointer and names share the columns of the dots and labels in the card above.
                 desc_str = truncate_width(desc, max(8, body_w - name_w - 5 - (sw + 2 if sw else 0)))
                 gap = " " * max(2, body_w - name_w - 5 - display_width(desc_str) - sw)
                 line = f" {name_fn('❯ ' if is_cur else '  ')}{name_fn(pad_right(name, name_w))}   {desc_fn(desc_str)}{gap}{stat_txt}"
@@ -10472,53 +11074,42 @@ def run_interactive_menu(
                 n_kind, n_msg = status_notice
                 pfx, color_fn = {"info": ("✓ ", st.green), "warn": ("⚠ ", st.yellow)}.get(n_kind, ("", st.subtle))
                 notice_lines = [f"     {color_fn(wl)}" for wl in wrap_display_lines(pfx + n_msg, max(20, width - 6))]
-            footer_lines = format_footer_lines(
-                st,
-                [("↑↓", tr("k_move")), ("Enter", tr("k_confirm")), ("r", tr("k_refresh")), ("l", tr("k_lang")), ("Esc", tr("k_quit"))],
-                width, margin="     ",
-            )
+
+            if on_provider:
+                footer_pairs = [
+                    ("↑↓", tr("k_move")), ("Space", tr("k_prov_toggle")), ("Enter", tr("k_prov_scope")),
+                    ("r", tr("k_refresh")), ("l", tr("k_lang")), ("Esc", tr("k_quit")),
+                ]
+            else:
+                footer_pairs = [
+                    ("↑↓", tr("k_move")), ("Enter", tr("k_confirm")),
+                    ("r", tr("k_refresh")), ("l", tr("k_lang")), ("Esc", tr("k_quit")),
+                ]
+            footer_lines = format_footer_lines(st, footer_pairs, width, margin="     ")
             rows = _term_size()[1]
-            page = _render_home_card(snap, inner_w, st, tr) + buf + notice_lines + footer_lines
+            p_focus = cursor if on_provider else None
+            page = _render_home_card(
+                snap, inner_w, st, tr, focused_provider_idx=p_focus, cli_disabled_keys=cli_disabled_keys,
+            ) + buf + notice_lines + footer_lines
             page = drop_blanks(page, len(page) - rows)
             if len(page) > rows:
-                # Preserve at least 1 notice line even on 20-row terminals so refresh/error feedback never vanishes.
-                rest = drop_blanks(buf, len(buf)) + notice_lines[: max(1, rows - 20)] + footer_lines
-                page = _render_home_card(snap, inner_w, st, tr, room=rows - len(rest)) + rest
+                rest = drop_blanks(buf, len(buf)) + notice_lines[: max(1, rows - 19)] + footer_lines
+                page = _render_home_card(
+                    snap, inner_w, st, tr, room=rows - len(rest),
+                    focused_provider_idx=p_focus, cli_disabled_keys=cli_disabled_keys,
+                ) + rest
                 if len(page) > rows:
                     page = drop_blanks(page, len(page) - rows)
             paint_screen(page)
 
             k = read_key()
-            if k not in ("esc", "q", "ctrl_c", "l", "r", "c", "up", "k", "down", "j", "enter"):
+            if k not in ("esc", "q", "ctrl_c", "l", "r", "up", "k", "down", "j", "space", "enter"):
                 continue
             status_notice = None
             if k in ("esc", "q", "ctrl_c"):
                 break
             if k == "l":
                 tr.toggle_and_save()
-                continue
-            if k == "c":
-                if (not claude_disabled) and (snap.has_claude_report or claude_hint_available or claude_scope != "off"):
-                    claude_scope = CLAUDE_SCOPE_ORDER[(CLAUDE_SCOPE_ORDER.index(claude_scope) + 1) % len(CLAUDE_SCOPE_ORDER)]
-                    if claude_scope != "off" and not claude_loaded:
-                        try:
-                            paint_stage(tr("stage_claude_scan"))
-                            c_rep = load_claude_report()
-                            reports = [r for r in reports if r.provider != "claude"] + ([c_rep] if c_rep is not None else [])
-                            note_report_diags(reports)
-                            claude_loaded = True
-                        except KeyboardInterrupt:
-                            session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
-                            fatal_rc = 130
-                            break
-                        finally:
-                            _flush_tty_input()
-                    if _resolved_claude_arg(args) is None:
-                        save_tui_claude_scope(claude_scope)
-                    snap = build_menu_snapshot(reports, claude_scope=claude_scope, has_claude_hint=claude_hint_available)
-                    refreshed = build_menu_items()
-                    if cursor >= len(refreshed) or not refreshed[cursor][4]:
-                        cursor = next((i for i, it in enumerate(refreshed) if it[0] == "details"), max(0, len(refreshed) - 1))
                 continue
             if k == "r":
                 try:
@@ -10540,26 +11131,66 @@ def run_interactive_menu(
                     _flush_tty_input()
                 continue
             if k in ("up", "k"):
-                cursor = (cursor - 1) % len(menu_items)
+                cursor = (cursor - 1) % total_slots
                 continue
             if k in ("down", "j"):
-                cursor = (cursor + 1) % len(menu_items)
+                cursor = (cursor + 1) % total_slots
                 continue
+
+            if on_provider:
+                spec = PROVIDER_SPECS[cursor]
+                pref = prefs[spec.key]
+                if spec.key in cli_disabled_keys:
+                    status_notice = ("warn", tr("notice_prov_cli_disabled", name=spec.display_name))
+                    continue
+                if k == "space":
+                    pref.enabled = not pref.enabled
+                    if pref.enabled and spec.key not in loaded_provs:
+                        try:
+                            paint_stage(tr("stage_provider_scan", name=spec.display_name))
+                            p_reps = _scan_one_provider(spec.key)
+                            reports = [r for r in reports if r.provider != spec.key] + p_reps
+                            loaded_provs.add(spec.key)
+                            note_report_diags(p_reps)
+                        except KeyboardInterrupt:
+                            session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
+                            fatal_rc = 130
+                            break
+                        except ContractError as exc:
+                            fail_contract(exc)
+                            fatal_rc = 2
+                            break
+                        finally:
+                            _flush_tty_input()
+                    elif not pref.enabled:
+                        reports = [r for r in reports if r.provider != spec.key]
+                        loaded_provs.discard(spec.key)
+                    snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
+                    persist_prefs_or_notice()
+                elif k == "enter":
+                    p_reps = [r for r in reports if r.provider == spec.key]
+                    changed = tui_provider_scope_drawer(
+                        spec, pref, rep_list=p_reps, snap=snap, auto_mode=False, st=st, tr=tr,
+                    )
+                    if changed:
+                        snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
+                        persist_prefs_or_notice()
+                continue
+
             if k != "enter":
                 continue
 
-            action_key = menu_items[cursor][0]
+            action_key = action_items[cursor - n_provs][0]
             if action_key == "quit":
                 break
             if action_key == "details":
                 tui_view_all_sessions(reports, st, tr, snap)
                 continue
             if action_key == "auto":
-                status_notice = tui_auto_clean(t3_home, st, tr, claude_home=getattr(args, "claude_home", None), on_diag=add_diag)
+                status_notice = tui_auto_clean(
+                    t3_home, st, tr, claude_home=claude_home, pi_home=pi_home, on_diag=add_diag,
+                )
                 auto_job = read_auto_job()
-                continue
-            if snap.owner_mismatch_error and action_key in ("std", "deep", "summaries", "custom"):
-                status_notice = ("warn", tr("notice_owner_mismatch", err=snap.owner_mismatch_error))
                 continue
 
             chosen: List[SessionRecord] = []
@@ -10567,78 +11198,106 @@ def run_interactive_menu(
             can_toggle_prune = False
             prune_block_reason: Optional[str] = None
             est_orphans = 0
+            extra_orphans = 0
             skipped_busy_summaries = 0
+            only_cleaned_mode = True
 
-            if action_key in ("std", "deep"):
-                chosen = list(snap.std_targets if action_key == "std" else snap.deep_targets)
-                if not chosen:
-                    status_notice = ("warn", tr("notice_no_std" if action_key == "std" else "notice_no_deep"))
+            if action_key == "clean":
+                if not snap.has_any_enabled_scope:
+                    status_notice = ("warn", tr("notice_enable_provider"))
                     continue
-            elif action_key == "summaries":
-                if snap.prunable_orphan_cnt == 0 and (snap.busy_orphan_cnt > 0 or snap.unverified_orphan_cnt > 0):
-                    # agy and probes change more often than T3 itself; re-probe before refusing.
-                    try:
-                        paint_stage(tr("stage_refresh"))
-                        reload_plan()
-                    except KeyboardInterrupt:
-                        session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
-                        fatal_rc = 130
-                        break
-                    except ContractError as exc:
-                        fail_contract(exc)
-                        fatal_rc = 2
-                        break
-                    except Exception as exc:
-                        add_diag(format_diag(exc))
-                        status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
+                chosen = list(snap.clean_targets)
+                if not chosen:
+                    if not snap.index_orphan_authorized:
+                        if snap.owner_mismatch_error and prefs["antigravity"].enabled:
+                            status_notice = ("warn", tr("notice_owner_mismatch", err=snap.owner_mismatch_error))
+                        else:
+                            status_notice = ("warn", tr("notice_no_clean"))
                         continue
-                    finally:
-                        _flush_tty_input()
+                    # Index-only flow when Antigravity "index" scope is enabled and no sessions are eligible.
+                    if snap.prunable_orphan_cnt == 0 and (snap.busy_orphan_cnt > 0 or snap.unverified_orphan_cnt > 0):
+                        try:
+                            paint_stage(tr("stage_refresh"))
+                            reload_plan()
+                        except KeyboardInterrupt:
+                            session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
+                            fatal_rc = 130
+                            break
+                        except ContractError as exc:
+                            fail_contract(exc)
+                            fatal_rc = 2
+                            break
+                        except Exception as exc:
+                            add_diag(format_diag(exc))
+                            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
+                            continue
+                        finally:
+                            _flush_tty_input()
                     if snap.owner_mismatch_error:
                         status_notice = ("warn", tr("notice_owner_mismatch", err=snap.owner_mismatch_error))
                         continue
-                if snap.orphan_summary_cnt == 0:
-                    if snap.summaries_read_errors:
-                        status_notice = ("warn", tr("notice_idx_read_err", err=snap.summaries_read_errors[0]))
-                    else:
-                        status_notice = ("warn", tr("notice_idx_clean"))
-                    continue
-                if snap.prunable_orphan_cnt == 0:
-                    if snap.busy_orphan_cnt > 0:
-                        status_notice = ("warn", tr("notice_idx_busy"))
-                    elif snap.unverified_orphan_cnt > 0:
-                        status_notice = ("warn", tr("notice_idx_unverified", err=snap.profiles_unverified_reason or ""))
-                    elif snap.staging_leftovers:
-                        status_notice = ("warn", tr("notice_idx_staging"))
-                    else:
-                        status_notice = ("warn", tr("notice_idx_staging_err", err=snap.staging_errors[0] if snap.staging_errors else ""))
-                    continue
-                est_orphans = snap.prunable_orphan_cnt
-                skipped_busy_summaries = snap.busy_orphan_cnt
-                do_prune_summaries = True
+                    if snap.orphan_summary_cnt == 0:
+                        if snap.summaries_read_errors:
+                            status_notice = ("warn", tr("notice_idx_read_err", err=snap.summaries_read_errors[0]))
+                        else:
+                            status_notice = ("warn", tr("notice_no_clean"))
+                        continue
+                    if snap.prunable_orphan_cnt == 0:
+                        if snap.busy_orphan_cnt > 0:
+                            status_notice = ("warn", tr("notice_idx_busy"))
+                        elif snap.unverified_orphan_cnt > 0:
+                            status_notice = ("warn", tr("notice_idx_unverified", err=snap.profiles_unverified_reason or ""))
+                        elif snap.staging_leftovers:
+                            status_notice = ("warn", tr("notice_idx_staging"))
+                        else:
+                            status_notice = ("warn", tr("notice_idx_staging_err", err=snap.staging_errors[0] if snap.staging_errors else ""))
+                        continue
+                    est_orphans = snap.prunable_orphan_cnt
+                    skipped_busy_summaries = snap.busy_orphan_cnt
+                    do_prune_summaries = True
+                    only_cleaned_mode = False
+                else:
+                    # Sessions chosen: if Antigravity "index" scope is enabled, authorize include_orphans!
+                    only_cleaned_mode = not snap.index_orphan_authorized
+
+            if action_key == "custom" and not any(p.enabled for p in prefs.values()):
+                status_notice = ("warn", tr("notice_enable_provider"))
+                continue
+            if action_key == "custom" and not snap.all_sessions:
+                if snap.owner_mismatch_error and prefs["antigravity"].enabled:
+                    status_notice = ("warn", tr("notice_owner_mismatch", err=snap.owner_mismatch_error))
+                else:
+                    status_notice = ("warn", tr("v_details_empty"))
+                continue
 
             sel_state: dict = {}
             confirmed, confirmed_prune = False, False
-            while True:  # cancelling a manual selection reopens the picker as it was left
+            while True:
                 sel_prune = True
                 if action_key == "custom":
                     res = tui_per_session_selector(reports, snap, args, st, tr, sel_state)
                     if res is None:
                         break
                     chosen, sel_prune = res
-                if action_key != "summaries":
+                    only_cleaned_mode = True
+                if chosen:
                     can_toggle_prune, est_orphans, prune_block_reason = can_prune_summaries_now(
-                        reports, snap, chosen, only_cleaned=True
+                        reports, snap, chosen, only_cleaned=only_cleaned_mode,
                     )
+                    if not only_cleaned_mode:
+                        matched_cnt = estimate_pruned_summaries(reports, chosen, only_cleaned=True, allowed_acps=snap.ready_acps)
+                        extra_orphans = max(0, est_orphans - matched_cnt)
+                    else:
+                        extra_orphans = 0
                     skipped_busy_summaries = estimate_pruned_summaries(
-                        reports, chosen, only_cleaned=True, allowed_acps=snap.busy_acps
+                        reports, chosen, only_cleaned=only_cleaned_mode, allowed_acps=snap.busy_acps,
                     )
                     do_prune_summaries = sel_prune and can_toggle_prune
-                # -y applies only to CLI --apply mode and never bypasses TUI confirmation.
                 confirmed, confirmed_prune = tui_confirm_cleanup(
                     chosen,
                     prune_summaries=do_prune_summaries,
                     orphan_summary_count=est_orphans,
+                    extra_orphan_count=extra_orphans,
                     can_toggle_prune=can_toggle_prune,
                     prune_block_reason=prune_block_reason,
                     prune_unverified_reason=snap.profiles_unverified_reason,
@@ -10646,7 +11305,7 @@ def run_interactive_menu(
                     t3_home=t3_home,
                     min_age_hours=args.min_age,
                     from_custom=action_key == "custom",
-                    show_profile=sum(1 for r in reports if r.provider != "claude" or claude_scope != "off") > 1,
+                    show_profile=len([r for r in reports if prefs.get(r.provider, TuiProviderPref(False, set())).enabled]) > 1,
                     st=st,
                     tr=tr,
                 )
@@ -10659,7 +11318,7 @@ def run_interactive_menu(
                     status_notice = ("muted", tr("notice_cancelled"))
                 continue
 
-            show_res, fatal_rc = run_and_refresh(chosen, confirmed_prune, action_key != "summaries")
+            show_res, fatal_rc = run_and_refresh(chosen, confirmed_prune, only_cleaned_mode)
             if fatal_rc is not None:
                 break
             if show_res is not None:
@@ -11321,8 +11980,6 @@ def load_auto_settings(config_dir: Path) -> AutoSettings:
         agy = provs["antigravity"]
         cld = provs["claude"]
         pi_c = provs["pi"]
-        if pi_c["enabled"]:
-            raise ValueError("pi scheduled cleanup is not supported yet")
         if cld["enabled"] and not (cld["deleted"] or cld["superseded"]):
             raise ValueError("claude enabled with empty scope")
         if cld["enabled"]:
@@ -11403,7 +12060,9 @@ def _auto_cmd_opt(command: Sequence[str], flag: str) -> Optional[str]:
     return None
 
 
-def _auto_command(t3_home: Path, *, claude_home: Optional[Path] = None) -> List[str]:
+def _auto_command(
+    t3_home: Path, *, claude_home: Optional[Path] = None, pi_home: Optional[Path] = None
+) -> List[str]:
     # A virtualenv may be deleted later; its base interpreter stays. Before 3.11 _base_executable can still point into it.
     python = getattr(sys, "_base_executable", None) or sys.executable
     base_python = os.path.join(sys.base_prefix, "bin", "python3")
@@ -11412,6 +12071,8 @@ def _auto_command(t3_home: Path, *, claude_home: Optional[Path] = None) -> List[
     cmd = [python, os.path.abspath(__file__), "--schedule", "run", "--t3-home", str(t3_home.resolve())]
     if claude_home is not None:
         cmd.extend(["--claude-home", str(claude_home.resolve())])
+    if pi_home is not None:
+        cmd.extend(["--pi-home", str(pi_home.resolve())])
     return cmd
 
 
@@ -11528,24 +12189,41 @@ def _stop_auto_job() -> None:
 
 
 def enable_auto_clean(
-    settings: AutoSettings, t3_home: Path, tr: Translator, *, claude_home: Optional[Path] = None
+    settings: AutoSettings,
+    t3_home: Path,
+    tr: Translator,
+    *,
+    claude_home: Optional[Path] = None,
+    pi_home: Optional[Path] = None,
 ) -> None:
-    """Save the settings and (re)register the job; a failure restores the previous job and settings."""
+    """Save v2 schedule settings and (re)register the job; a failure restores the previous job and settings."""
     if (Path(__file__).resolve().parent / ".git").exists():
         raise RuntimeError(tr("auto_err_git"))
     scope_err = settings.validate_scopes()
     if scope_err is not None:
         raise ValueError(scope_err)
-    if not settings.is_v1_lossless():
-        raise ContractError(
-            "Refusing to downgrade v2 schedule settings to v1 format because disabled provider/scope choices would be lost.",
-            diag=format_diag(code="settings"),
-        )
     verify_t3_contract(t3_home / "userdata")
+    existing_job = read_auto_job()
     pinned_claude: Optional[Path] = None
     if settings.claude != "off" or claude_home is not None:
-        pinned_claude, _ = resolve_claude_home(t3_home, claude_home)
-    command = _auto_command(t3_home, claude_home=pinned_claude)
+        eff_claude = claude_home
+        if eff_claude is None and not os.environ.get("CLAUDE_CONFIG_DIR", "").strip():
+            prev_c = _auto_cmd_opt(existing_job.command, "--claude-home")
+            if prev_c:
+                eff_claude = Path(prev_c)
+        pinned_claude, _ = resolve_claude_home(t3_home, eff_claude)
+    pinned_pi: Optional[Path] = None
+    if settings.pi_enabled or pi_home is not None:
+        eff_pi = pi_home
+        if eff_pi is None and not os.environ.get("PI_CODING_AGENT_DIR", "").strip():
+            prev_p = _auto_cmd_opt(existing_job.command, "--pi-home")
+            if prev_p:
+                eff_pi = Path(prev_p)
+        resolved_pi, pi_err, _ = resolve_pi_home(t3_home, eff_pi)
+        if pi_err is not None:
+            raise ContractError(pi_err, diag=format_diag(code="pi_config"))
+        pinned_pi = resolved_pi.resolve() if resolved_pi.exists() else resolved_pi
+    command = _auto_command(t3_home, claude_home=pinned_claude, pi_home=pinned_pi)
     if any(CTRL_CHAR_RE.search(a) for a in command + list(_auto_env().values())):
         raise RuntimeError(tr("auto_err_path"))
     was_active, detail = _auto_job_active()
@@ -11560,7 +12238,7 @@ def enable_auto_clean(
         for path, data in zip(files, _auto_job_contents(settings, command)):
             path.parent.mkdir(parents=True, exist_ok=True)
             _replace_file(path, data)
-        _write_auto_json("schedule.json", settings.to_v1_dict())
+        _write_auto_json("schedule.json", settings.to_v2_dict())
         _start_auto_job()
     except BaseException as exc:
         lost = ""
@@ -11627,7 +12305,12 @@ def _auto_last_error_line(config_dir: Path, tr: Translator) -> Optional[str]:
 
 
 def run_auto_clean(
-    t3_home: Path, st: Style, tr: Translator, *, claude_home: Optional[Path] = None
+    t3_home: Path,
+    st: Style,
+    tr: Translator,
+    *,
+    claude_home: Optional[Path] = None,
+    pi_home: Optional[Path] = None,
 ) -> int:
     """Entry point of the scheduled job (--schedule run); only the saved settings decide what it cleans."""
 
@@ -11658,8 +12341,8 @@ def run_auto_clean(
                 min_age_hours=min_age, skip_lsof=False, state=state, state_db=state_db,
             )
             reports.extend(agy_reports)
-        claude_issue_diag = ""
-        claude_safety_refused = False
+        other_issue_diag = ""
+        other_safety_refused = False
         if cfg.claude != "off":
             try:
                 c_rep, _ = build_claude_plan(
@@ -11669,32 +12352,61 @@ def run_auto_clean(
                 )
                 if c_rep is not None:
                     if c_rep.owner_mismatch_error:
-                        claude_issue_diag = format_diag(code="owner")
-                        claude_safety_refused = True
-                        if not agy_reports:
-                            last["state"], code, new_diag = "refused", 2, claude_issue_diag
-                            return code
+                        other_issue_diag = other_issue_diag or format_diag(code="owner")
+                        other_safety_refused = True
                     else:
-                        if c_rep.probe_failed:
-                            claude_issue_diag = format_diag(code="claude_probe")
+                        if c_rep.probe_failed and not other_issue_diag:
+                            other_issue_diag = format_diag(code="claude_probe")
                         reports.append(c_rep)
             except Exception as exc:
-                claude_issue_diag = format_diag(exc)
+                other_issue_diag = other_issue_diag or format_diag(exc)
                 if isinstance(exc, ContractError):
-                    claude_safety_refused = True
-                if not agy_reports:
-                    last["state"] = "refused" if isinstance(exc, ContractError) else "error"
-                    code, new_diag = (2 if isinstance(exc, ContractError) else 1), claude_issue_diag
-                    return code
+                    other_safety_refused = True
+        if cfg.pi_enabled:
+            if pi_home is None:
+                # Scheduled job lacks pinned --pi-home: fail-closed refuse Pi!
+                other_issue_diag = other_issue_diag or format_diag(code="pi_home_missing")
+                other_safety_refused = True
+            else:
+                try:
+                    p_rep, _ = build_pi_plan(
+                        t3_home, state_db=state_db, pi_home=pi_home, pi_scope="deleted",
+                        min_age_hours=max(24.0, min_age), skip_lsof=False,
+                        strict_circuit_breaker=True, tr=tr,
+                    )
+                    if p_rep is not None:
+                        if p_rep.owner_mismatch_error or p_rep.scan_error:
+                            other_issue_diag = other_issue_diag or (p_rep.scan_diag or format_diag(code="owner" if p_rep.owner_mismatch_error else "pi_scan"))
+                            other_safety_refused = True
+                        elif p_rep.probe_failed:
+                            other_issue_diag = other_issue_diag or format_diag(code="pi_probe")
+                            other_safety_refused = True
+                        else:
+                            reports.append(p_rep)
+                except Exception as exc:
+                    other_issue_diag = other_issue_diag or (getattr(exc, "diag", "") or format_diag(exc))
+                    if isinstance(exc, ContractError):
+                        other_safety_refused = True
         if any(rep.owner_mismatch_error or rep.lsof_error for rep in agy_reports):
             last["state"], code = "refused", 2
             new_diag = format_diag(code="owner" if any(rep.owner_mismatch_error for rep in agy_reports) else "probe")
             return code
+        if not reports and other_safety_refused:
+            last["state"], code, new_diag = "refused", 2, other_issue_diag
+            return code
+        if not reports and other_issue_diag:
+            last["state"], code, new_diag = "error", 1, other_issue_diag
+            return code
         idx_mode = "auto_min_rows" if (cfg.antigravity_enabled and cfg.index) else "none"
+        home_ovs: Dict[str, Path] = {}
+        if claude_home is not None:
+            home_ovs["claude"] = claude_home
+        if pi_home is not None:
+            home_ovs["pi"] = pi_home
         out = _run_cleanup(
             t3_home, [s for rep in reports for s in rep.sessions if s.selected],
             index_prune_mode=idx_mode, skip_lsof=False,
-            min_age_hours=min_age, claude_home=claude_home, st=st, tr=tr,
+            min_age_hours=min_age, home_overrides=home_ovs, st=st, tr=tr,
         )
         code = out.exit_code
         last.update(sessions=out.cleaned_count, bytes=out.cleaned_bytes, rows=out.pruned_rows)
@@ -11703,16 +12415,16 @@ def run_auto_clean(
             "",
         )
         if out.lock_busy:
-            last["state"], new_diag = "busy", claude_issue_diag
-        elif code == 0 and claude_safety_refused:
-            # Mixed run where another provider completed while Claude hit a fail-closed safety refusal: exit non-zero.
-            last["state"], code, new_diag = "refused", 1, claude_issue_diag
+            last["state"], new_diag = "busy", other_issue_diag
+        elif code == 0 and other_safety_refused:
+            # Mixed run where another provider completed while Claude or Pi hit a fail-closed safety refusal: exit non-zero.
+            last["state"], code, new_diag = "refused", 1, other_issue_diag
         elif code == 0 and (out.contract_diag or schema_diag):
             last["state"], new_diag = "contract", out.contract_diag or schema_diag
-        elif code == 0 and (claude_issue_diag or any(rep.staging_blocked or (rep.index is not None and rep.index.summaries_read_error) for rep in reports)):
-            last["state"] = "attention"  # blocks index pruning or Claude until the user inspects it
+        elif code == 0 and (other_issue_diag or any(rep.staging_blocked or (rep.index is not None and rep.index.summaries_read_error) for rep in reports)):
+            last["state"] = "attention"  # blocks index pruning or Claude/Pi until the user inspects it
             new_diag = (
-                claude_issue_diag
+                other_issue_diag
                 or next((r.index.summaries_read_diag for r in reports if r.index is not None and r.index.summaries_read_diag), "")
                 or format_diag(code="staging" if any(r.staging_blocked for r in reports) else "idx_read")
             )
@@ -11724,7 +12436,7 @@ def run_auto_clean(
             state = {2: "refused", 130: "interrupted"}.get(code, out.failed_stage or "error")
             last["state"] = state
             if state == "interrupted":
-                new_diag = out.error_diag or out.contract_diag or out.probe_diag or claude_issue_diag
+                new_diag = out.error_diag or out.contract_diag or out.probe_diag or other_issue_diag
             else:
                 new_diag = out.error_diag or format_diag(code=state)
     except KeyboardInterrupt:
@@ -11794,7 +12506,12 @@ def _linger_enabled() -> bool:
 
 
 def _auto_warnings(
-    job: AutoJob, t3_home: Path, tr: Translator, *, claude_home: Optional[Path] = None
+    job: AutoJob,
+    t3_home: Path,
+    tr: Translator,
+    *,
+    claude_home: Optional[Path] = None,
+    pi_home: Optional[Path] = None,
 ) -> List[str]:
     out = [tr("auto_warn_unknown", err=sanitize_message_text(job.detail))] if job.state == "unknown" else []
     if job.state == "off":
@@ -11818,16 +12535,29 @@ def _auto_warnings(
                 out.append(tr("auto_warn_claude_home", path=escape_display_path(job_claude_home)))
         except (OSError, RuntimeError):
             out.append(tr("auto_warn_claude_home", path=escape_display_path(job_claude_home)))
+    job_pi_home = _auto_cmd_opt(job.command, "--pi-home")
+    if cfg is not None and cfg.pi_enabled and not job_pi_home:
+        out.append(tr("auto_warn_pi_home_missing"))
+    elif job_pi_home and ((cfg is not None and cfg.pi_enabled) or pi_home is not None):
+        expected_pi, pi_err, _ = resolve_pi_home(t3_home, pi_home)
+        if pi_err is not None or job_pi_home != str(expected_pi.resolve() if expected_pi.exists() else expected_pi):
+            out.append(tr("auto_warn_pi_home", path=escape_display_path(job_pi_home)))
     if platform_family() == "linux" and not _linger_enabled():
         out.append(tr("auto_warn_linger"))
     return out
 
 
 def run_schedule_command(
-    action: str, t3_home: Path, st: Style, tr: Translator, *, claude_home: Optional[Path] = None
+    action: str,
+    t3_home: Path,
+    st: Style,
+    tr: Translator,
+    *,
+    claude_home: Optional[Path] = None,
+    pi_home: Optional[Path] = None,
 ) -> int:
     if action == "run":
-        return run_auto_clean(t3_home, st, tr, claude_home=claude_home)
+        return run_auto_clean(t3_home, st, tr, claude_home=claude_home, pi_home=pi_home)
     job_cfg_dir = read_auto_job().config_dir
     target_cfg_dir = _auto_config_dir()
     settings = _auto_settings_or_none(job_cfg_dir)
@@ -11852,7 +12582,7 @@ def run_schedule_command(
                     if loaded_existing is None:
                         loaded_existing = parsed
             settings = loaded_existing or AutoSettings()
-            enable_auto_clean(settings, t3_home, tr, claude_home=claude_home)
+            enable_auto_clean(settings, t3_home, tr, claude_home=claude_home, pi_home=pi_home)
             print(f"{st.green('✓')} {tr('auto_saved', when=_auto_when(settings, tr))}")
             for key in ("auto_note_trash", "auto_note_usage"):
                 print(f"  {st.subtle(tr(key))}")
@@ -11879,14 +12609,19 @@ def run_schedule_command(
             ]
         if settings.claude != "off":
             scope.append(f"{tr('auto_claude')}: {tr(CLAUDE_SCOPE_KEYS[settings.claude][0])}")
+        if settings.pi_enabled and settings.pi_deleted:
+            scope.append(f"{tr('auto_pi')}: {tr('pi_scope_deleted')}")
         cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_24")
         print("  " + tr("auto_scope", what=" · ".join(scope) + f" ({cooldown})"))
     job_t3_home = _auto_cmd_opt(job.command, "--t3-home") or (job.command[5] if len(job.command) > 5 else "")
     job_claude_home = _auto_cmd_opt(job.command, "--claude-home")
+    job_pi_home = _auto_cmd_opt(job.command, "--pi-home")
     if job_t3_home:
         print("  " + tr("auto_home", path=escape_display_path(job_t3_home)))
     if job_claude_home:
         print("  " + tr("auto_claude_home", path=escape_display_path(job_claude_home)))
+    if job_pi_home:
+        print("  " + tr("auto_pi_home", path=escape_display_path(job_pi_home)))
     if job.command and settings and job.state == "on":
         print("  " + tr("auto_next", t=_auto_next_run(settings)))
     print("  " + _auto_last_line(job.config_dir, tr))
@@ -11895,24 +12630,61 @@ def run_schedule_command(
         print("  " + st.yellow(err_line))
     warn_t3 = t3_home if action == "on" or not job_t3_home else Path(job_t3_home)
     warn_claude = claude_home if (action == "on" or claude_home is not None or not job_claude_home) else Path(job_claude_home)
-    for warn in _auto_warnings(job, warn_t3, tr, claude_home=warn_claude):
+    warn_pi = pi_home if (action == "on" or pi_home is not None or not job_pi_home) else Path(job_pi_home)
+    for warn in _auto_warnings(job, warn_t3, tr, claude_home=warn_claude, pi_home=warn_pi):
         print(f"  {st.yellow('⚠ ' + warn)}")
     return 0
 
 
+def _auto_settings_to_prefs(s: AutoSettings) -> Dict[str, TuiProviderPref]:
+    agy_s = {k for k, on in (("deleted", s.antigravity_deleted), ("superseded", s.superseded), ("unknown", s.unknown), ("index", s.index)) if on}
+    cld_s = {k for k, on in (("deleted", bool(s.claude_deleted)), ("superseded", bool(s.claude_superseded))) if on}
+    if s.claude != "off":
+        cld_s = set(_claude_str_to_scopes(s.claude))
+    elif not cld_s:
+        cld_s = {"superseded"}
+    pi_s = {"deleted"} if s.pi_deleted else set()
+    return {
+        "antigravity": TuiProviderPref(s.antigravity_enabled, agy_s),
+        "claude": TuiProviderPref(s.claude != "off", cld_s),
+        "pi": TuiProviderPref(s.pi_enabled, pi_s),
+    }
+
+
+def _apply_prefs_to_auto_settings(draft: AutoSettings, prefs: Dict[str, TuiProviderPref]) -> None:
+    ap = prefs["antigravity"]
+    draft.antigravity_enabled = ap.enabled
+    draft.antigravity_deleted = "deleted" in ap.scopes
+    draft.superseded = "superseded" in ap.scopes
+    draft.unknown = "unknown" in ap.scopes
+    draft.index = "index" in ap.scopes
+    cp = prefs["claude"]
+    draft.claude_deleted = "deleted" in cp.scopes
+    draft.claude_superseded = "superseded" in cp.scopes
+    draft.claude = _claude_scopes_to_str(frozenset(cp.scopes)) if cp.enabled else "off"
+    pp = prefs["pi"]
+    draft.pi_enabled = pp.enabled
+    draft.pi_deleted = "deleted" in pp.scopes
+
+
 def tui_auto_clean(
-    t3_home: Path, st: Style, tr: Translator, *,
+    t3_home: Path,
+    st: Style,
+    tr: Translator,
+    *,
     claude_home: Optional[Path] = None,
+    pi_home: Optional[Path] = None,
     on_diag: Optional[Callable[[str], None]] = None,
 ) -> Optional[Tuple[str, str]]:
-    """Settings page; returns a notice for the home page after a change, else None."""
+    """Settings page reusing parallel Provider rows & shared scope drawer (zero disk scan)."""
     job = read_auto_job()
     loaded = _auto_settings_or_none(job.config_dir)
     saved = loaded or AutoSettings()
     draft = AutoSettings(**vars(saved))
+    draft_prefs = _auto_settings_to_prefs(draft)
     cursor, error = 0, ""
 
-    def step(key: str, delta: int) -> None:
+    def step_global(key: str, delta: int) -> None:
         if key == "mode":
             draft.mode = "interval" if draft.mode == "daily" else "daily"
         elif key == "time":
@@ -11920,16 +12692,13 @@ def tui_auto_clean(
             draft.time = f"{total // 60:02d}:{total % 60:02d}"
         elif key == "every":
             draft.every = AUTO_INTERVALS[(AUTO_INTERVALS.index(draft.every) + delta) % len(AUTO_INTERVALS)]
-        elif key == "claude":
-            # Clamp at both ends so pressing left on 'off' never wraps straight to 'all'.
-            idx = CLAUDE_SCOPE_ORDER.index(draft.claude)
-            draft.claude = CLAUDE_SCOPE_ORDER[max(0, min(len(CLAUDE_SCOPE_ORDER) - 1, idx + delta))]
-        else:
-            setattr(draft, key, not getattr(draft, key))
+        elif key == "ignore_cooldown":
+            draft.ignore_cooldown = not draft.ignore_cooldown
 
     while True:
+        _apply_prefs_to_auto_settings(draft, draft_prefs)
         daily = draft.mode == "daily"
-        rows = [
+        global_rows = [
             ("mode", tr("auto_mode"), tr("auto_mode_daily" if daily else "auto_mode_interval"), "" if daily else tr("auto_mode_interval_desc")),
             ("time", tr("auto_time"), draft.time, tr("auto_time_desc")) if daily
             else ("every", tr("auto_gap"), tr("auto_every", h=draft.every), ""),
@@ -11937,23 +12706,22 @@ def tui_auto_clean(
                 "ignore_cooldown", tr("auto_cooldown"), tr("auto_cooldown_0" if draft.ignore_cooldown else "auto_cooldown_24"),
                 tr("auto_cooldown_0_desc" if draft.ignore_cooldown else "auto_cooldown_24_desc"),
             ),
-            ("superseded", tr("m_super"), tr("on" if draft.superseded else "off"), tr("auto_super_desc")),
-            ("unknown", tr("m_unknown"), tr("on" if draft.unknown else "off"), tr("auto_unknown_desc")),
-            ("index", tr("m_index"), tr("on" if draft.index else "off"), tr("auto_index_desc")),
-            ("claude", tr("auto_claude"), tr(CLAUDE_SCOPE_KEYS[draft.claude][0]), tr(CLAUDE_SCOPE_KEYS[draft.claude][1])),
         ]
+        prov_keys = [f"prov:{sp.key}" for sp in PROVIDER_SPECS]
         buttons = [("save", tr("auto_save_on" if job.state in ("off", "idle") else "auto_save"))]
         if job.state != "off":
             buttons.append(("stop", tr("auto_turn_off")))
-        keys = [r[0] for r in rows] + [b[0] for b in buttons]
+        keys = [r[0] for r in global_rows] + prov_keys + [b[0] for b in buttons]
         cursor = min(cursor, len(keys) - 1)
+        cur_key = keys[cursor]
+        on_provider = cur_key.startswith("prov:")
         width = term_width()
         inner_w = width - 6
         body_w = inner_w - 4
 
-        state = {"off": st.subtle, "on": st.green}.get(job.state, st.yellow)(("" if job.state == "off" else "● ") + _auto_state_text(job, tr))
+        state_lbl = {"off": st.subtle, "on": st.green}.get(job.state, st.yellow)(("" if job.state == "off" else "● ") + _auto_state_text(job, tr))
         if draft != saved:
-            state = st.yellow(tr("auto_dirty"))
+            state_lbl = st.yellow(tr("auto_dirty"))
         info = [_auto_last_line(job.config_dir, tr)]
         err_line = _auto_last_error_line(job.config_dir, tr)
         if err_line:
@@ -11962,27 +12730,39 @@ def tui_auto_clean(
             info += [tr("auto_note_trash"), tr("auto_note_usage")]
         elif job.state == "on" and job.command and loaded:
             info.insert(0, tr("auto_next", t=_auto_next_run(saved)))
-        warns = [error] if error else _auto_warnings(job, t3_home, tr, claude_home=claude_home)
-        head = ["", box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("act_auto").rstrip("…")), state)]
+        warns = [error] if error else _auto_warnings(job, t3_home, tr, claude_home=claude_home, pi_home=pi_home)
+        head = ["", box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("act_auto").rstrip("…")), state_lbl)]
         head += [box_row(st, st.subtle(wl), inner_w) for ln in info for wl in wrap_display_lines(ln, body_w)]
         warn_lines = [wl for w in warns for wl in wrap_display_lines("⚠ " + w, body_w)]
-        name_w = max(display_width(r[1]) for r in rows)
-        val_w = max(display_width(r[2]) for r in rows) + 4
+
+        name_w = max(display_width(r[1]) for r in global_rows)
+        val_w = max(display_width(r[2]) for r in global_rows) + 4
         tail = [box_bottom(st, inner_w), ""]
-        for i, (_key, name, val, desc) in enumerate(rows):
+        for i, (_key, name, val, desc) in enumerate(global_rows):
             cur = i == cursor
             shown = f"‹ {val} ›" if cur else f"  {val}"
             left = f" {(st.accent_bold if cur else st.soft)(('❯ ' if cur else '  ') + pad_right(name, name_w))}   {(st.hi if cur else st.soft)(pad_right(shown, val_w))}"
             line = left + "  " + st.subtle(truncate_width(desc, max(8, width - 12 - display_width(left))))
             tail.append("    " + (row_bar(st, line, width - 8) if cur else line.rstrip()))
+        tail.append("    " + st.border("─" * (inner_w - 2)))
+        for pidx, sp in enumerate(PROVIDER_SPECS):
+            slot = len(global_rows) + pidx
+            cur = slot == cursor
+            row_txt = _format_provider_row_content(
+                sp, draft_prefs[sp.key], body_w - 2, st, tr, focused=cur, auto_mode=True,
+            )
+            line = f" {st.accent_bold('❯ ') if cur else '  '}{row_txt}"
+            tail.append("    " + (row_bar(st, line, width - 8) if cur else line.rstrip()))
         tail.append("")
-        for i, (_key, label) in enumerate(buttons, len(rows)):
+        btn_base = len(global_rows) + len(PROVIDER_SPECS)
+        for i, (_key, label) in enumerate(buttons, btn_base):
             tail.append("    " + row_bar(st, st.accent_bold(f" ❯ {label}"), width - 8) if i == cursor else f"       {st.subtle(label)}")
         tail.append("")
-        tail += format_footer_lines(
-            st, [("↑↓", tr("k_move")), ("←→", tr("k_change")), ("Enter", tr("k_confirm")), ("l", tr("k_lang")), ("Esc", tr("k_back"))],
-            width, margin="     ",
-        )
+        if on_provider:
+            fp = [("↑↓", tr("k_move")), ("Space", tr("k_prov_toggle")), ("Enter", tr("k_prov_scope")), ("l", tr("k_lang")), ("Esc", tr("k_back"))]
+        else:
+            fp = [("↑↓", tr("k_move")), ("←→", tr("k_change")), ("Enter", tr("k_confirm")), ("l", tr("k_lang")), ("Esc", tr("k_back"))]
+        tail += format_footer_lines(st, fp, width, margin="     ")
         rows_left = _term_size()[1] - len(drop_blanks(head + tail, len(head + tail)))
         if warn_lines and rows_left < 1:
             del head[max(2, len(head) - (1 - rows_left)) :]
@@ -11997,20 +12777,38 @@ def tui_auto_clean(
             return None
         if k == "l":
             tr.toggle_and_save()
-        elif k in ("up", "k"):
+            continue
+        if k in ("up", "k"):
             cursor = (cursor - 1) % len(keys)
-        elif k in ("down", "j"):
+            continue
+        if k in ("down", "j"):
             cursor = (cursor + 1) % len(keys)
-        elif k in ("left", "right", "space", "enter"):
-            key = keys[cursor]
-            if key not in ("save", "stop"):
-                step(key, -1 if k == "left" else 1)
+            continue
+        if on_provider:
+            pkey = cur_key.split(":", 1)[1]
+            sp = get_provider_spec(pkey)
+            pref = draft_prefs[pkey]
+            if k in ("space", "left", "right"):
+                pref.enabled = not pref.enabled
+                error = ""
+            elif k == "enter":
+                tui_provider_scope_drawer(sp, pref, auto_mode=True, st=st, tr=tr)
+                error = ""
+            continue
+        if k in ("left", "right", "space", "enter"):
+            if cur_key not in ("save", "stop"):
+                step_global(cur_key, -1 if k == "left" else 1)
+                error = ""
             elif k == "enter":
                 try:
-                    if key == "stop":
+                    if cur_key == "stop":
                         disable_auto_clean()
                         return "info", tr("auto_stopped")
-                    enable_auto_clean(draft, t3_home, tr, claude_home=claude_home)
+                    _apply_prefs_to_auto_settings(draft, draft_prefs)
+                    if draft.validate_scopes() is not None:
+                        error = tr("auto_err_no_scope")
+                        continue
+                    enable_auto_clean(draft, t3_home, tr, claude_home=claude_home, pi_home=pi_home)
                     return "info", tr("auto_saved", when=_auto_when(draft, tr))
                 except (ContractError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                     error = tr("auto_err", err=sanitize_message_text(str(exc)))
@@ -13720,10 +14518,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--update cannot be combined with -n/--dry-run, --apply, or -i/--interactive.")
     if args.schedule is not None and (
         args.update or args.ssh is not None or args.dry_run or args.apply or args.interactive or args.yes
-        or args.enable is not None or args.disable is not None or args.pi is not None or args.pi_home is not None
+        or args.enable is not None or args.disable is not None or args.pi is not None
         or args.claude is not None or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
     ):
-        parser.error("--schedule can only be combined with --t3-home, --claude-home, --lang and --no-color.")
+        parser.error("--schedule can only be combined with --t3-home, --claude-home, --pi-home, --lang and --no-color.")
     if args.ssh is not None and args.update:
         parser.error("--ssh cannot be combined with --update.")
     if args.ssh is None and args.remote_python is not None:
@@ -13766,39 +14564,69 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     if args.schedule is not None:
-        return run_schedule_command(args.schedule, t3_home, st, tr, claude_home=claude_home)
+        return run_schedule_command(args.schedule, t3_home, st, tr, claude_home=claude_home, pi_home=pi_home)
 
     probe_index = is_tui or args.prune_summaries or (not args.skip_lsof) or args.include_superseded or args.include_unknown
 
+    init_tui_prefs: Optional[Dict[str, TuiProviderPref]] = None
+    loaded_tui_provs: Set[str] = set()
     try:
         if is_tui:
             state_db, state = _open_verified_t3_state(t3_home / "userdata")
+            agy_acc = access_map["antigravity"]
+            cld_acc = access_map["claude"]
+            pi_acc = access_map["pi"]
+            has_claude_hint = (not cld_acc.explicit_disable) and (_state_has_claude(state) or (claude_home is not None))
+            saved_provs = load_saved_tui_providers(allow_legacy_claude=has_claude_hint)
+
+            agy_scopes_def = {"deleted", "index"}
+            if args.include_superseded:
+                agy_scopes_def.add("superseded")
+            if args.include_unknown:
+                agy_scopes_def.add("unknown")
+            if agy_acc.explicit_disable:
+                agy_pref = TuiProviderPref(False, agy_scopes_def)
+            elif "antigravity" in saved_provs and not (args.include_superseded or args.include_unknown):
+                agy_pref = TuiProviderPref(saved_provs["antigravity"].enabled, set(saved_provs["antigravity"].scopes))
+            else:
+                agy_pref = TuiProviderPref(True, agy_scopes_def)
+
             agy_reports: List[ProfileReport] = []
-            if access_map["antigravity"].scan:
+            if agy_pref.enabled:
+                tui_agy_acc = ProviderAccess(
+                    scan=True, apply=False, explicit_disable=False,
+                    scopes=frozenset({"deleted", "superseded", "unknown", "index"}),
+                )
                 agy_reports = ANTIGRAVITY_SPEC.scan(
-                    t3_home, state, state_db, access_map["antigravity"],
+                    t3_home, state, state_db, tui_agy_acc,
                     min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
                     probe_index=probe_index, tr=tr,
                 )
-            claude_access = access_map["claude"]
-            has_claude_hint = (not claude_access.explicit_disable) and (_state_has_claude(state) or (claude_home is not None))
-            if claude_access.explicit_disable:
-                init_tui_scope = "off"
-            elif claude_access.apply:
-                init_tui_scope = _claude_scopes_to_str(claude_access.scopes)
-            elif has_claude_hint:
-                saved_scope = load_saved_tui_claude_scope()
-                if saved_scope is not None:
-                    init_tui_scope = saved_scope
-                elif not agy_reports:
-                    init_tui_scope = "forks"
-                else:
-                    init_tui_scope = "off"
+                loaded_tui_provs.add("antigravity")
+
+            if cld_acc.explicit_disable:
+                cld_pref = TuiProviderPref(False, {"superseded"})
+            elif cld_acc.apply:
+                cld_pref = TuiProviderPref(True, set(cld_acc.scopes) or {"superseded"})
+            elif "claude" in saved_provs:
+                cld_pref = TuiProviderPref(saved_provs["claude"].enabled, set(saved_provs["claude"].scopes))
+            elif has_claude_hint and not agy_reports:
+                cld_pref = TuiProviderPref(True, {"superseded"})
             else:
-                init_tui_scope = "off"
-            scan_claude = init_tui_scope != "off"
+                cld_pref = TuiProviderPref(False, {"superseded"})
+
+            if pi_acc.explicit_disable:
+                pi_pref = TuiProviderPref(False, {"deleted"})
+            elif pi_acc.apply:
+                pi_pref = TuiProviderPref(True, {"deleted"})
+            elif "pi" in saved_provs:
+                pi_pref = TuiProviderPref(saved_provs["pi"].enabled, set(saved_provs["pi"].scopes))
+            else:
+                pi_pref = TuiProviderPref(False, {"deleted"})
+
+            init_tui_prefs = {"antigravity": agy_pref, "claude": cld_pref, "pi": pi_pref}
             reports = list(agy_reports)
-            if scan_claude:
+            if cld_pref.enabled:
                 tui_claude_access = ProviderAccess(
                     scan=True, apply=False, explicit_disable=False,
                     scopes=frozenset({"deleted", "superseded"}), home_override=claude_home,
@@ -13810,6 +14638,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         probe_index=probe_index, tr=tr,
                     )
                 )
+                loaded_tui_provs.add("claude")
+            if pi_pref.enabled:
+                tui_pi_access = ProviderAccess(
+                    scan=True, apply=False, explicit_disable=False,
+                    scopes=frozenset({"deleted"}), home_override=pi_home,
+                )
+                reports.extend(
+                    PI_SPEC.scan(
+                        t3_home, state, state_db, tui_pi_access,
+                        min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
+                        probe_index=probe_index, tr=tr,
+                    )
+                )
+                loaded_tui_provs.add("pi")
         else:
             state, reports = scan_providers(
                 t3_home, access_map,
@@ -13817,18 +14659,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 probe_index=probe_index, tr=tr,
             )
             has_claude_hint = _state_has_claude(state) or (claude_home is not None)
-            init_tui_scope = "off"
-            scan_claude = access_map["claude"].scan
     except Exception as exc:
         return _print_cli_err(exc, st, tr)
 
     if is_tui:
         return run_interactive_menu(
             t3_home, reports, args, st, tr,
-            init_claude_scope=init_tui_scope,
             claude_hint_available=has_claude_hint,
-            claude_loaded=scan_claude,
             access_map=access_map,
+            init_provider_prefs=init_tui_prefs,
+            loaded_providers=loaded_tui_provs,
         )
 
     print_report(reports, args, st, tr, t3_home, access_map=access_map)

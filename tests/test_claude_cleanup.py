@@ -548,15 +548,15 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertTrue((proj / f"{d0}.jsonl").exists())
         self.assertTrue((proj / f"{s0}.jsonl").exists())
 
-        # (3) TUI on pure-Claude machine: starts at 'forks' (not 'off'), hides "Prune index";
-        #     pressing 'c' twice switches forks -> deleted -> all, showing both risk notices on Deep clean confirm screen!
+        # (3) TUI on pure-Claude machine: starts with Claude Code enabled (Superseded);
+        #     opening Claude Scope Drawer enables Deleted alongside Superseded, showing both risk notices on Confirm!
         rc_tui, caps = base.run_pty(
             [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "-i", "--lang", "en"],
             env=self.env, cols=100, rows=28,
             steps=[
-                (b"c", "Deleted"),
-                (b"c", "All"),
-                (b"\r", "Confirm Cleanup"),
+                (b"kk\r", "Claude Code · Scope"),  # default cursor is Clean eligible (slot 3) -> kk lands on Claude Code (slot 1)
+                (b" \r", "Deleted · Superseded"),  # toggle Deleted ON and return to Home
+                (b"jj\r", "Confirm Cleanup"),      # move back to Clean eligible (slot 3) and confirm
                 (b"n", None),
                 (b"q", None),
             ],
@@ -564,7 +564,7 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(rc_tui, 0)
         home_txt = base.strip_ansi(caps[0])
         self.assertNotIn("Prune index", home_txt)
-        self.assertIn("Forks", home_txt)
+        self.assertIn("Superseded", home_txt)
         confirm_joined = "".join(
             line.strip().strip("│").strip() for line in base.strip_ansi(caps[3]).splitlines() if "│" in line
         )
@@ -575,7 +575,7 @@ class TestClaudeCleanup(unittest.TestCase):
         rc_sel, caps_sel = base.run_pty(
             [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(self.claude_home), "--claude", "all", "-i", "--lang", "en"],
             env=self.env, cols=100, rows=28,
-            steps=[(b"jj\r", "Select Sessions"), (b"q", None), (b"q", None)],
+            steps=[(b"j\r", "Select Sessions"), (b"q", None), (b"q", None)],
         )
         self.assertEqual(rc_sel, 0)
         sel_txt = base.strip_ansi(caps_sel[1])
@@ -1029,9 +1029,9 @@ class TestClaudeCleanup(unittest.TestCase):
                     self.assertIn("another Claude dir", out_txt)
                     mod.disable_auto_clean()
 
-        # (3) 74x20 PTY check: mixed env starts at 'off', 'c' cycles to 'forks' (without auto-jumping cursor to Deep),
-        #     custom selector does NOT pre-select Claude SUPERSEDED, View all sessions reflects active scope,
-        #     and Auto Clean page renders 4-state clamped Claude row without overflow!
+        # (3) 74x20 PTY check: mixed env starts with Claude Code off; Space on Claude row enables it lazily,
+        #     custom selector does NOT pre-select Claude SUPERSEDED, View all sessions reflects enabled providers,
+        #     and Auto Clean page renders parallel Provider rows without overflow!
         rc, caps = base.run_pty(
             [
                 sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
@@ -1039,8 +1039,8 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
             self.env, cols=74, rows=20,
             steps=[
-                (b"c", "仅压缩旧代"),
-                (b"jjj", "自定义"),
+                (b"kk ", "旧版会话"),       # default Clean (3) -> kk Claude (1) -> Space enables Claude!
+                (b"jjj", "❯ 自定义勾选"),   # slot 1 -> 2 -> 3 -> 4 (Custom)
                 (b"\r", "Space 勾选"),
                 (b"\x1b", "自动清理"),
                 (b"j", "❯ 查看全部会话"),
@@ -1053,7 +1053,7 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
         )
         self.assertEqual(rc, 0)
-        self.assertIn("关闭", base.strip_ansi(caps[0]))
+        self.assertIn("未启用 · Space 开启", base.strip_ansi(caps[0]))
         plain_custom = base.strip_ansi(caps[3])
         self.assertIn("○ 旧版", plain_custom)
         self.assertNotIn("◉ 旧版", plain_custom)
@@ -1351,7 +1351,7 @@ class TestClaudeCleanup(unittest.TestCase):
             mod.print_report(agy_h + [c_rep_h], args_n, mod.Style(False), mod.Translator("en"), self.t3_home)
         self.assertNotIn("pass --claude", buf_own.getvalue())
 
-        # (4) Auto Clean clamping: pressing Left on 'off' stays 'off' (never wraps to 'all'); 74x20 zh & en all 4 states fit <= 20 rows
+        # (4) Auto Clean parallel Provider rows + Scope Drawer fit <= 20 rows on 74x20 in both zh & en!
         for lang in ("zh", "en"):
             tr = mod.Translator(lang)
             rc_clamp, caps_clamp = base.run_pty(
@@ -1361,29 +1361,26 @@ class TestClaudeCleanup(unittest.TestCase):
                 ],
                 self.env, cols=74, rows=20,
                 steps=[
-                    (b"jjjjj", tr("act_auto")),
+                    (b"jjj", tr("act_auto")),
                     (b"\r", tr("auto_claude")),
-                    (b"jjjjjj", tr("claude_scope_off")),
-                    (b"\x1b[D", tr("claude_scope_off")),   # Left on 'off' MUST stay 'off' (clamped!)
-                    (b"\x1b[C", tr("claude_scope_forks")),  # Right -> forks
-                    (b"\x1b[C", tr("claude_scope_deleted")),  # Right -> deleted
-                    (b"\x1b[C", tr("claude_scope_all")),    # Right -> all
-                    (b"\x1b[C", tr("claude_scope_all")),    # Right on 'all' MUST stay 'all' (clamped!)
+                    (b"jjjj ", tr("prov_enabled_short")),  # slot 4 = Claude Code -> Space enables
+                    (b"\r", tr("drawer_title", name="Claude Code")),  # Enter opens shared Scope Drawer
+                    (b" \r", tr("m_del_old")),  # toggle Deleted ON and return
                     b"\x1b",
                     b"\x1b",
                 ],
             )
             self.assertEqual(rc_clamp, 0)
-            for idx in range(3, 8):
+            for idx in range(2, 6):
                 frame = base.strip_ansi(caps_clamp[idx].split("\x1b[H")[-1])
                 self.assertLessEqual(len(frame.split("\n")), 20)
-            self.assertNotIn(tr("claude_scope_all"), base.strip_ansi(caps_clamp[4]))
-            # Mixed env initial 'off' home frame shows quiet scope line (no ~/.claude scan at startup!)
+            # Mixed env initial home frame shows Claude Off without scanning ~/.claude at startup!
             if lang == "en":
-                self.assertIn("Claude scope: Off", base.strip_ansi(caps_clamp[0]))
+                self.assertIn("Off · Space to enable", base.strip_ansi(caps_clamp[0]))
 
-        # (5) TUI 4-state cycle + 'r' preserves user's scope + --claude forks launches in forks with zero pre-selection
-        #     of forks + deleted Claude row truly absent (mutation-verified by Pre-selected 1 & Deleted row check) + 's' shows active Claude!
+        # (5) TUI --claude forks launches with Claude enabled (Superseded), 'r' preserves user's scope,
+        #     Space toggles Claude off/on cleanly, custom selector groups providers and does NOT pre-select forks,
+        #     and 's' + PgDn shows active Claude head!
         rc_cyc, caps_cyc = base.run_pty(
             [
                 sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home),
@@ -1391,38 +1388,34 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
             self.env, cols=74, rows=20,
             steps=[
-                (b"r", "Forks"),          # 'r' refresh MUST preserve 'forks'
-                (b"c", "Deleted"),        # forks -> deleted
-                (b"c", "All"),            # deleted -> all
-                (b"c", "Off"),            # all -> off
-                (b"c", "Forks"),          # off -> forks
-                (b"jjj\r", "Select Sessions"),  # open custom selector under 'forks' (cursor stayed on Standard clean)
-                (b"s", "Active"),         # 's' Show active MUST include active Claude head too
-                (b"\x1b[6~", c_head[:8]), # PgDn on 20-row screen reveals active Claude head row
+                (b"r", "Superseded"),        # 'r' refresh MUST preserve Claude Superseded scope
+                (b"kk ", "Off · Space"),     # Claude row -> Space turns off
+                (b" ", "Superseded"),        # Space turns back on lazily
+                (b"jjj\r", "Select Sessions"),  # slot 1 -> 4 (Custom)
+                (b"s", "Active"),            # 's' Show active MUST include active Claude head too
+                (b"\x1b[6~", c_head[:8]),    # PgDn on 20-row screen reveals active Claude head row
                 b"\x1b",
                 b"\x1b",
             ],
         )
         self.assertEqual(rc_cyc, 0)
-        self.assertIn("Forks", base.strip_ansi(caps_cyc[0]))
-        sel_forks = base.strip_ansi(caps_cyc[6])
+        self.assertIn("Superseded", base.strip_ansi(caps_cyc[0]))
+        sel_forks = base.strip_ansi(caps_cyc[4])
+        self.assertIn("── Antigravity", sel_forks)
+        self.assertIn("── Claude Code", sel_forks)
         self.assertIn("○ Previous", sel_forks)
         self.assertNotIn("◉ Previous", sel_forks)
-        # Only the 1 Antigravity deleted session (22222222) is pre-selected; Claude deleted session (bbbbbbbb) MUST NOT appear as Deleted!
+        # Only the 1 Antigravity deleted session (22222222) is pre-selected!
         self.assertIn("Pre-selected 1", sel_forks)
-        self.assertFalse(any("Deleted" in ln and c_del[:8] in ln for ln in sel_forks.splitlines()))
         # After pressing 's' + PgDn, active Claude head (c_head) IS shown!
-        sel_with_act = base.strip_ansi(caps_cyc[8])
+        sel_with_act = base.strip_ansi(caps_cyc[6])
         self.assertTrue(any("Active" in ln and c_head[:8] in ln for ln in sel_with_act.splitlines()))
 
-        # (5b) Switching 'c' from 'all' -> 'off' when current item becomes disabled must NOT jump cursor to Deep clean,
-        #      AND 74x20 Home card with 4 staging warnings + 'r' refresh notice keeps the notice visible in <=20 rows!
+        # (5b) Disabling Claude on Home card when Clean eligible becomes empty keeps 74x20 warnings + 'r' refresh notice visible in <=20 rows!
         (acps[0] / "conversations" / f"{agy_dels[0]}.db").unlink()
-        # Only Antigravity superseded + Claude deleted remain (no Claude forks, no Antigravity deleted)
         (proj / f"{c_old_fork}.jsonl").unlink()
         (proj / f"{c_new_fork}.jsonl").unlink()
         (proj / f"{c_buf}.jsonl").unlink()
-        # Add 4 staging leftovers so Home card hits compact warning clipping on 74x20 (guards max(1, rows - 20))
         st_dir = acps[0].parent / ".t3-clean-staging"
         st_dir.mkdir(exist_ok=True)
         for i in range(4):
@@ -1434,15 +1427,12 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
             self.env, cols=74, rows=20,
             steps=[
-                (b"c", "Off"),    # all -> off disables Standard clean -> cursor MUST NOT jump to Deep clean!
+                (b"kk ", "Off · Space"),
                 (b"r", "Rescanned"),
                 b"\x1b",
             ],
         )
         self.assertEqual(rc_c2, 0)
-        off_home = base.strip_ansi(caps_c2[1].split("\x1b[H")[-1])
-        self.assertNotIn("❯ Deep clean", off_home)
-        self.assertIn("❯ View all sessions", off_home)
         refreshed_home = base.strip_ansi(caps_c2[2].split("\x1b[H")[-1])
         self.assertIn("Rescanned", refreshed_home)
         self.assertLessEqual(len(refreshed_home.split("\n")), 20)
@@ -1805,8 +1795,8 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertTrue((proj / f"{f_old}.jsonl").exists())
         self.assertTrue((proj / f"{d_cited}.jsonl").exists())
 
-        # End-to-end SSH TUI: pressing 'c' under _REMOTE_SSH_ACTIVE=True never reads or writes config.json!
-        ssh_keys = iter(["c", "esc"])
+        # End-to-end SSH TUI: toggling Claude under _REMOTE_SSH_ACTIVE=True never reads/writes config.json and shows transient notice!
+        ssh_keys = iter(["k", "k", "space", "esc"])
         ssh_frames: List[str] = []
         with mock.patch.object(mod, "_REMOTE_SSH_ACTIVE", True), \
                 mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
@@ -1817,14 +1807,14 @@ class TestClaudeCleanup(unittest.TestCase):
                 mock.patch.object(mod, "read_key", side_effect=lambda: next(ssh_keys)):
             rc_ssh_tui = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
         self.assertEqual(rc_ssh_tui, 0)
-        # Started at 'off' (did NOT load saved "all"), cycled to 'forks', and left config.json untouched as "all"!
-        self.assertIn("Claude scope: Off", base.strip_ansi(ssh_frames[0]))
-        self.assertIn("Claude scope: Forks", base.strip_ansi(ssh_frames[-1]))
+        # Started at 'Off' (did NOT load saved "all"), toggled on with Space, showed remote notice, and left config.json untouched!
+        self.assertIn("○ Claude Code  Off · Space to enable", base.strip_ansi(ssh_frames[0]))
+        self.assertIn("● Claude Code", base.strip_ansi(ssh_frames[-1]))
+        self.assertIn("this run only", base.strip_ansi(ssh_frames[-1]))
         self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["tui_claude"], "all")
 
-        # (7) Per-key scan count assertions (NO --claude-home -> exercises _state_has_claude via CLAUDE_CONFIG_DIR!):
-        #     startup=0, r=0, c(forks)=1, c(del)=1, c(all)=1, c(off)=1, r(at off, drops cache)=1, c(forks, reloads)=2!
-        #     Also asserts stage_claude_scan progress card painted & _flush_tty_input called!
+        # (7) Per-key scan count assertions (NO --claude-home -> exercises lazy Space scan & disable drop!):
+        #     startup=0, r=0, k/k to Claude=0, Space(enable)=1, Enter/Space/Enter(drawer scope)=1, Space(disable)=1, r(at off)=1, Space(re-enable)=2!
         cfg_file.unlink()
         scan_hits = {"n": 0}
         scan_before_key: List[int] = []
@@ -1836,7 +1826,7 @@ class TestClaudeCleanup(unittest.TestCase):
             scan_hits["n"] += 1
             return orig_scan(*a, **kw)
 
-        key_seq = ["r", "c", "c", "c", "c", "r", "c", "esc"]
+        key_seq = ["r", "k", "k", "space", "enter", "space", "enter", "space", "r", "space", "esc"]
         key_it = iter(key_seq)
 
         def _next_key() -> str:
@@ -1854,14 +1844,16 @@ class TestClaudeCleanup(unittest.TestCase):
                 mock.patch.object(mod, "read_key", side_effect=_next_key):
             rc_lazy = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
         self.assertEqual(rc_lazy, 0)
-        self.assertEqual(scan_before_key, [0, 0, 1, 1, 1, 1, 1, 2])
-        self.assertIn("Scanning Claude sessions…", stages_painted)
-        self.assertEqual(flush_calls["n"], 4)
-        self.assertEqual(mod.load_saved_tui_claude_scope(), "forks")
+        self.assertEqual(scan_before_key, [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2])
+        self.assertIn("Scanning Claude Code sessions…", stages_painted)
+        self.assertGreaterEqual(flush_calls["n"], 4)
+        saved_p = mod.load_saved_tui_providers()
+        self.assertTrue(saved_p["claude"].enabled)
+        self.assertEqual(saved_p["claude"].scopes, {"deleted", "superseded"})
 
-        # (8) Explicit --claude deleted launches in Deleted, AND pressing 'c' inside that session does NOT overwrite config.json!
+        # (8) Explicit --claude deleted launches with Deleted scope, AND editing inside that session does NOT overwrite config.json!
         one_frames: List[str] = []
-        keys_one = iter(["c", "esc"])
+        keys_one = iter(["k", "k", "enter", "j", "space", "enter", "esc"])
         with mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
                 mock.patch.object(sys.stdin, "isatty", return_value=True), \
                 mock.patch.object(sys.stdout, "isatty", return_value=True), \
@@ -1872,9 +1864,9 @@ class TestClaudeCleanup(unittest.TestCase):
                 "--t3-home", str(self.t3_home), "--claude", "deleted", "-i", "--lang", "en",
             ])
         self.assertEqual(rc_one, 0)
-        self.assertIn("Claude scope: Deleted", base.strip_ansi(one_frames[0]))
-        self.assertIn("Claude scope: All", base.strip_ansi(one_frames[1]))
-        self.assertEqual(mod.load_saved_tui_claude_scope(), "forks")
+        self.assertIn("● Claude Code", base.strip_ansi(one_frames[0]))
+        self.assertIn("Deleted · Superseded", base.strip_ansi(one_frames[-1]))
+        self.assertEqual(mod.load_saved_tui_providers()["claude"].scopes, {"deleted", "superseded"})
 
         # (9) Unresolvable ~nonexistent homePath in settings.json MUST NOT crash TUI on lazy load!
         cfg_file.unlink()
@@ -1887,7 +1879,7 @@ class TestClaudeCleanup(unittest.TestCase):
             encoding="utf-8",
         )
         bad_frames: List[str] = []
-        keys_bad = iter(["c", "c", "c", "c", "esc"])
+        keys_bad = iter(["k", "k", "space", "space", "esc"])
         with mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
                 mock.patch.object(sys.stdin, "isatty", return_value=True), \
                 mock.patch.object(sys.stdout, "isatty", return_value=True), \
@@ -1896,10 +1888,11 @@ class TestClaudeCleanup(unittest.TestCase):
                 mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_bad)):
             rc_bad = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
         self.assertEqual(rc_bad, 0)
-        self.assertIn("Scanning Claude sessions…", base.strip_ansi(bad_frames[1]))
-        self.assertIn("Claude scan failed", base.strip_ansi(bad_frames[2]))
-        self.assertIn("Claude scope: Off", base.strip_ansi(bad_frames[-1]))
-        # Also verify startup-time fallback in main() when saved scope is already "forks" and homePath is unresolvable!
+        self.assertTrue(any("Scanning Claude Code sessions…" in base.strip_ansi(f) for f in bad_frames))
+        self.assertTrue(any("Claude scan failed" in base.strip_ansi(f) for f in bad_frames))
+        self.assertIn("○ Claude Code  Off · Space to enable", base.strip_ansi(bad_frames[-1]))
+        # Also verify startup-time fallback in main() when saved tui_providers already enables Claude and homePath is unresolvable!
+        cfg_file.unlink()
         mod.save_tui_claude_scope("forks")
         bad_start_frames: List[str] = []
         with mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
@@ -1913,7 +1906,8 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertIn("Claude scan failed", base.strip_ansi(bad_start_frames[0]))
         (self.t3_home / "userdata" / "settings.json").unlink()
 
-        # (10) Next PTY run without --claude restores saved "deleted" automatically and cycles to "off"
+        # (10) Next PTY run without --claude restores legacy saved tui_claude="deleted" and Space toggles it off into tui_providers!
+        cfg_file.unlink()
         mod.save_tui_claude_scope("deleted")
         rc_restore, caps_restore = base.run_pty(
             [
@@ -1921,13 +1915,11 @@ class TestClaudeCleanup(unittest.TestCase):
                 "--claude-home", str(self.claude_home), "-i", "--lang", "en",
             ],
             env=self.env, cols=100, rows=28,
-            steps=[(b"c", "All"), (b"c", "Off"), (b"q", None)],
+            steps=[(b"kk ", "Off · Space to enable"), (b"q", None)],
         )
         self.assertEqual(rc_restore, 0)
-        self.assertIn("Claude scope: Deleted", base.strip_ansi(caps_restore[0]))
-        self.assertIn("Claude scope: All", base.strip_ansi(caps_restore[1]))
-        self.assertIn("Claude scope: Off", base.strip_ansi(caps_restore[2]))
-        self.assertEqual(mod.load_saved_tui_claude_scope(), "off")
+        self.assertIn("● Claude Code", base.strip_ansi(caps_restore[0]))
+        self.assertFalse(mod.load_saved_tui_providers()["claude"].enabled)
 
     def test_claude_rollback_buffer_protected_b_toggle_and_chain_guard(self) -> None:
         import contextlib

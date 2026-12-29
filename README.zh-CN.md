@@ -2,7 +2,7 @@
 
 # T3 Session Cleaner
 
-**安全预览、交互筛选并清理 T3 Code 残留的 Antigravity 与 Claude Code 会话数据，支持本机与远程 SSH**（macOS & Linux）。
+**安全预览、交互筛选并清理 T3 Code 残留的 Antigravity、Claude Code 与 Pi 会话数据，支持本机与远程 SSH**（macOS & Linux）。
 
 [![Release](https://img.shields.io/badge/release-v0.8.1-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
 [![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#快速开始)
@@ -37,36 +37,36 @@ chmod +x ~/.local/bin/t3-session-cleaner
 
 ### 交互式 TUI
 
-在终端直接执行 `t3-session-cleaner` 即可打开主面板，用于查看空间占比、执行标准/彻底清理、清理失效索引，或逐条勾选会话（终端窗口至少 74×20，配色自动适应深色或浅色背景）：
+在终端直接执行 `t3-session-cleaner` 即可打开多 Provider 并列主面板，按需启停 **Antigravity**、**Claude Code**、**Pi** 并分别配置清理范围，执行统一「清理可清项」或逐条勾选会话（终端窗口至少 74×20，配色自动适应深色或浅色背景）：
 
 <p align="center">
   <img src="./assets/tui-select-zh.png" alt="t3-session-cleaner 自定义会话勾选视图" width="760" />
 </p>
 
-- **标准清理** — 清理超过 24 小时冷静期的已删对话（Antigravity 含其子代理产物；当 TUI 的 Claude 范围为「仅已删对话」或「全部」时一并涵盖 T3 产生的已删 Claude Code 线程及其历史 attempt）。
-- **彻底清理** — 清理全部已删对话（忽略冷静期；若 Claude 存活探测失败，24 小时内已删 Claude 会话仍受保护）以及**旧版会话**（Antigravity 撤回、`/clear`、恢复失败旧段；当 TUI 的 Claude 范围为「仅压缩旧代」或「全部」时包含 Claude 后台压缩旧链，默认保留最近 1 代作回滚缓冲、2 代链根文件除外，固定遵守 24 小时下限）。
-- **清理索引** — 在目标 Profile 无活跃 Antigravity（`agy`）会话时移除 `conversation_summaries.db` 失效记录（并同步清理 `jetbox_summaries_proto.pb` 对应缓存），无需退出 T3 Code。
-- **未关联会话** — 磁盘上无对应 T3 线程记录的会话，默认绝不自动清理（可在「自定义勾选…」或 CLI `--include-unknown` 中手动挑选，也可在「自动清理…」中主动开启；若对应 Profile 的 `conversation_summaries.db` 读取失败则会暂禁清理）。
-- **Claude 范围（`c`）** — 同时存在 Antigravity 与 Claude 的环境下，TUI 默认 `关闭`（完全跳过 `~/.claude` 扫描，面板仅展示 Antigravity；纯 Claude 机器默认 `仅压缩旧代`）。在主面板按 `c` 可实时循环切换 `关闭 → 仅压缩旧代 → 仅已删对话 → 全部`（首次开启时按需加载 `~/.claude`，并实时联动更新主面板总容量、占比条、分类统计与「查看全部会话」；选择仅持久化到本机 `config.json` 供 TUI 记忆，绝不影响 CLI `--apply`、自动清理或远程 `--ssh`；传入 `--claude forks|deleted|all` 仅作用于该次会话且按 `c` 也不覆写配置）。已删 Claude 会话的预览体积为预估上限，最终复检若发现伴生目录仍被其他会话引用会自动保留。
+- **并列 Provider 行与范围抽屉** — 主面板内每个 Provider 独占一行（首次无保存偏好时默认仅开启 `Antigravity`，`Claude Code` 与 `Pi` 默认关闭，纯 Claude 环境下自动开启 Claude；停用的 Provider 完全跳过磁盘扫描）。光标移至任意 Provider 行按 `Space` 可实时启停（首次启用时按需扫描），按 `Enter` 打开专属**范围抽屉**：
+  - **Antigravity**：`已删对话`（超过 24 小时冷静期，含子代理产物）、`旧版会话`（撤回、`/clear`、恢复失败旧段）、`未关联会话`（磁盘上无 T3 线程记录的会话；若 `conversation_summaries.db` 读取失败则暂禁）、`失效索引`（无活跃 `agy` 时清理 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb` 既有失效行）。
+  - **Claude Code**：`已删对话`（T3 产生的已删 Claude 线程及其历史 attempt）与 `压缩旧代`（活跃线程后台压缩旧链，固定 24 小时下限，默认保留最近 1 代作回滚缓冲）。
+  - **Pi**：`已删对话`（T3 产生的已删 Pi `.jsonl` 会话及伴生 `-blobs/`，固定 24 小时下限）。旧版 Pi 会话作为 T3 回滚目标永久受保护。
+- **清理可清项** — 按全部已启用 Provider 的当前范围并集一键执行清理（Antigravity 开启 `失效索引` 时一并清理既有失效索引，或仅清理失效索引）。你的 Provider 启停与范围偏好仅保存在本机 `config.json`（`tui_providers`）供 TUI 记忆，绝不影响 CLI `--apply`、自动清理或远程 `--ssh`；传入 CLI Provider 参数仅覆盖当次会话，不覆写 `config.json`。
+- **自定义勾选…** — 跨全部已启用 Provider 逐条挑选会话（可手动选择冷静期内对话、未关联 Antigravity 会话，或按 `b` 展开 Claude 回滚缓冲）。已删 Claude 会话的预览体积为预估上限，最终复检若发现伴生目录仍被其他会话引用会自动保留。
 
 | 按键 | 功能 |
 | --- | --- |
 | `↑` / `↓` 或 `j` / `k` | 移动光标 / 滚动（长列表可用 `PgUp` / `PgDn` 翻页） |
-| `Space` | 勾选 / 取消会话（自定义勾选页） |
+| `Space` | 启停 Provider（主面板）· 勾选范围（范围抽屉）· 勾选会话（自定义勾选页） |
+| `Enter` | 打开 Provider 范围抽屉 / 确认 / 打开视图（确认页可按 `y` 快捷确认） |
 | `a` / `n` / `s` / `b` | 全选已删（含冷静期内）/ 清空 / 显示活跃 / 显示回滚缓冲（自定义勾选页） |
-| `c` | 在主面板切换 Claude 清理范围（关闭 / 仅压缩旧代 / 仅已删对话 / 全部） |
-| `p` | 开关 `conversation_summaries.db` 索引同步（需无活跃 `agy`） |
-| `Enter` | 确认 / 打开视图（确认页可按 `y` 快捷确认） |
-| `r` | 原地重新扫描磁盘与运行状态 |
+| `p` | 开关本次清理的 `conversation_summaries.db` 索引同步（确认页 / 勾选页，需无活跃 `agy`） |
+| `r` | 原地重新扫描已启用 Provider 与运行状态 |
 | `l` | 实时切换中 / 英文界面 |
 | `Esc` / `q` / `Ctrl-C` | 返回 / 退出（从自定义勾选的确认页返回时保留勾选） |
 
 ### 自动清理
 
-在主面板打开「自动清理…」，选好时间并开启，之后会在后台按时清理，无需再打开本工具：
+在主面板打开「自动清理…」，选好时间并通过相同的**范围抽屉**配置各 Provider 范围后开启，之后会在后台按时清理，无需再打开本工具：
 
 - **运行时间** — 每天固定时间（默认 12:00），或从 0 点起每 1 / 3 / 6 / 12 小时一次。
-- **清理范围** — 始终清理已删 Antigravity 对话，默认保留 24 小时冷静期，也可选择无视；旧版会话（仅 Antigravity）、未关联会话与 **Claude Code**（`关闭` / `仅压缩旧代` / `仅已删对话` / `全部`，与 Antigravity 旧版会话完全独立）默认不开启，可分别设置（Claude 非关闭时会固化当前 Claude 数据目录；压缩旧代固定受 24 小时下限保护）。失效索引默认一并清理，对应 Profile 的 `agy` 正在运行时跳过，留到下次。
+- **清理范围** — **Antigravity**、**Claude Code**、**Pi** 各自独立启停并配置范围（写入 `schedule.json` v2 格式；注意若回退至旧版 v0.8.1，其对 v2 `schedule.json` 会按 Fail-Closed 拒跑）。默认仅开启 Antigravity `已删对话` + `失效索引` 并保留 24 小时冷静期（可选择无视冷静期，但 Claude 压缩旧代与 Pi 固定遵守 24 小时下限）。开启 Claude 或 Pi 时会将解析后的数据目录（`--claude-home` / `--pi-home`）固化到定时任务；对应 Profile 的 `agy` 正在运行时跳过索引清理，留到下次。
 - **安全检查不变** — 与手动清理使用同一套保护；整体检查未通过时完全不清理，个别项目未通过时只跳过该项。`--schedule status` 会显示上次结果及原因类别。没有可清理的内容时，不会往废纸篓放空包。
 - **仍需自行清空废纸篓** — 文件只是移入废纸篓，清空后才释放空间。
 
@@ -81,14 +81,18 @@ t3-session-cleaner --schedule off      # 关闭并保留设置
 ### 命令行模式
 
 ```bash
-t3-session-cleaner -n                                        # 只读预览（含 Claude 残留提示）
+t3-session-cleaner -n                                        # 只读预览（含 Claude / Pi 残留提示）
 t3-session-cleaner -n -v                                     # 预览并展开全部活跃保护会话
 t3-session-cleaner --apply                                   # 清理超过 24h 冷静期的已删 Antigravity 会话（移入废纸篓）
 t3-session-cleaner --apply --claude forks                    # 同时仅清理 Claude 压缩旧代（保留已删 Claude 对话）
 t3-session-cleaner --apply --claude all                      # 同时清理 T3 产生的 Claude 已删对话与压缩旧代
+t3-session-cleaner --apply --pi deleted                      # 同时清理 T3 产生的已删 Pi 会话（>24h）
+t3-session-cleaner --disable antigravity --pi deleted -n     # 仅预览 Pi（完全跳过 Antigravity 扫描）
+t3-session-cleaner --enable claude,pi -n                     # 显式启用指定 Provider 参与预览 / TUI
 t3-session-cleaner --apply --min-age 0 --include-superseded  # CLI 彻底清理 Antigravity（含冷静期内与旧版会话）
 t3-session-cleaner --apply --prune-summaries                 # 同步清理失效索引（需无活跃 agy 会话）
 t3-session-cleaner --claude-home ~/.claude -n                # 显式指定 Claude Code 数据目录
+t3-session-cleaner --pi-home ~/.pi/agent -n                  # 显式指定 Pi agent 数据目录
 t3-session-cleaner --update                                  # 拉取最新 GitHub Release 并校验 SHA-256
 t3-session-cleaner --lang zh -n                              # 单次指定显示语言
 ```
@@ -105,6 +109,7 @@ t3-session-cleaner --ssh user@192.168.1.10 -n                    # 远端只读�
 t3-session-cleaner --ssh ssh://user@192.168.1.10:2222 --apply    # 通过 URI 指定端口
 t3-session-cleaner --ssh gpu-box --t3-home '~/custom-t3' -n      # 远端 '~' 请加单引号，避免被本机提前展开
 t3-session-cleaner --ssh gpu-box --claude-home '~/custom-claude' -n
+t3-session-cleaner --ssh gpu-box --pi-home '~/custom-pi-agent' -n
 t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 ```
 
@@ -114,7 +119,8 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 
 ## 安全机制与还原
 
-- **最小管理范围** — Antigravity 侧仅管理 `conversations/`、`brain/`、`annotations/` 及（无活跃 `agy` 时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录；Claude Code 侧仅处理同时具备 T3 数据库证据与纯 `t3-code` 入口标记的会话（`projects/`、`session-env/`、`file-history/`），**完全忽略原生 Claude Code / Desktop 会话**，不做 Claude 未关联清理。
+- **最小管理范围** — Antigravity 侧仅管理 `conversations/`、`brain/`、`annotations/` 及（无活跃 `agy` 时）`conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，绝不触碰 `implicit/` 等其他目录；Claude Code 侧仅处理同时具备 T3 数据库证据与纯 `t3-code` 入口标记的会话（`projects/`、`session-env/`、`file-history/`），**完全忽略原生 Claude Code / Desktop 会话**，不做 Claude 未关联清理；**Pi** 侧仅处理 T3 产生的已删会话（`sessions/<slug>/<TS>_<UUID>.jsonl` 及仅含 `.txt` 溢出文件的伴生 `<UUID>-blobs/`），**完全忽略原生 Pi CLI 会话、`pi-subagents` 子代理目录与旧版回滚目标**。
+- **Pi Fail-Closed 纯度与回滚保护** — 以规范文件路径（而非 UUID）作为会话主键，校验所有绑定的 `provider_sessions` 均已停止且所有绑定线程均已删除，将 JSONL 内每一条用户轮次与 T3 `provider_turns` 对账（末条对齐、零容差已完成时间区间，拒删导入会话或被原生 `pi` 续聊过的会话），以待删集合补集做收敛引用闭包保护（`parentSession` 与结构化 `spillPath`），对 `max(deleted_at, mtime, ctime)`（含伴生 `-blobs/` 目录自身时间戳）强制执行 24 小时下限并结合活跃 `pi` 进程工作目录检查；若 T3 为 Pi 配置了自定义会话目录或脱敏环境变量且未显式传入 `--pi-home`，默认按 Fail-Closed 拒扫。
 - **Claude 压缩旧链保护** — 仅当旧会话同时被同一活跃线程的 `run_attempts` 记录且沿当前活跃 head 的 `forkedFrom` 连续可达时才视作压缩旧代；`forkedFrom` 只扩大保护集绝不扩大删除集。`forks` 范围仅清理活跃线程的压缩旧代，不触碰已删 Claude 线程及其历史 attempt（注意 Claude Code 自身仍可能按其保留策略清理过旧会话）。默认保留最近 1 代作为回滚缓冲（无父代的 2 代链根文件除外；回滚缓冲在主面板与 `-n` 中归入「受保护」，在「自定义勾选」默认隐藏、仅按专属 `b` 开关后以独立 `缓冲` 徽章展示供手动选择，绝不进标准/彻底/CLI/自动清理，且禁止在未清理同一对话更早旧代前单独删缓冲以防断链），旧代仅移走 `.jsonl` 而完整保留伴生目录（防破坏活跃会话引用的 `tool-results`；已移走 `.jsonl` 的旧代伴生目录后续不会自动回收），固定保留 24 小时冷却下限（存活探测失败时，24 小时内的已删 Claude 会话同样受此下限保护，即使传 `--min-age 0`）；已删 Claude 线程及其历史 attempt 在移走前会递归扫描全部保留 `.jsonl`（含嵌套 `subagents/*.jsonl`），若伴生目录仍被引用或扫描不完整则自动保留；落盘前全文件校验防止误删被原生 Claude Code 手动恢复接管过的会话。若 T3 配置了多个不同的 Claude 实例目录，当前仅扫描首个目录并给出提示。
 - **默认保守保护** — 自动保护活跃/已归档对话、嵌套子代理与 `/swarm` worker、进行中的上下文交接/传输与待执行任务、正在占用的文件，外加默认 **24 小时冷静期**。`agy` 运行时（或无法确认时），24 小时内动过的旧版会话与未关联会话一律保留，即使已选择无视冷静期。
 - **保留可读原标题** — 当 T3 将已删对话标题清洗为 `"Deleted thread"` 时，自动回退读取 `nativeMetadata.title` 或 `conversation_summaries.db` 中的原标题，方便清理前核对。
@@ -168,8 +174,8 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 **相关路径**
 
-- 管理数据目录：`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）与解析后的 Claude Code 目录（优先级 `--claude-home` > T3 `settings.json` `homePath` > `CLAUDE_CONFIG_DIR` > `~/.claude`；仅限 `projects/`、`session-env/`、`file-history/` 中 T3 产生的会话）
-- 偏好配置：`~/.config/t3-session-cleaner/config.json`（显示语言首次按系统 locale 自动判断，另保存本机 TUI 的 Claude 范围选择——其中的 Claude 范围不供 CLI `--apply` 与自动清理读取，`--ssh` 远端不读写该文件）
+- 管理数据目录：`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/`（仅限 `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb`）、解析后的 Claude Code 目录（优先级 `--claude-home` > T3 `settings.json` `homePath` > `CLAUDE_CONFIG_DIR` > `~/.claude`；仅限 `projects/`、`session-env/`、`file-history/` 中 T3 产生的会话）以及解析后的 Pi agent 目录（优先级 `--pi-home` > T3 Pi 实例配置 > `PI_CODING_AGENT_DIR` > `~/.pi/agent`；仅限 `sessions/` 中 T3 产生的已删会话）
+- 偏好配置：`~/.config/t3-session-cleaner/config.json`（显示语言首次按系统 locale 自动判断，另保存本机 TUI 的 `tui_providers` 启停与范围偏好——不供 CLI `--apply` 与自动清理读取，`--ssh` 远端不读写该文件）
 - 自动清理：同目录下的 `schedule.json`（设置）与 `schedule-last.json`（上次结果：时间、状态、数量与大小，以及最近一次故障的白名单诊断行：版本、异常类型、代码位置与表列提示，不含路径、标题与 UUID；出错时也会打印一行「报障请复制」，可直接复制反馈）；任务文件为 `~/Library/LaunchAgents/t3-session-cleaner.auto.plist`（macOS）或 `~/.config/systemd/user/t3-session-cleaner-auto.{service,timer}`（Linux）
 - Linux 废纸篓目录：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区校验属主与私有 `0700` 权限后原子移动；跨分区仅用 `gio trash`，或将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）
 

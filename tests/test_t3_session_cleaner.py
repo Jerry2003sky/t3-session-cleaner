@@ -662,11 +662,11 @@ class TestT3SessionCleaner(unittest.TestCase):
             rows=26,
             steps=[
                 resize_to_74,
-                b"\x1b[B\x1b[B\x1b[B\r",
+                b"\x1b[B\r",
                 b"n",
                 b"\x1b[1;5A\x1b[3~\x1b[<64;5;5M\xe4\xbd\xa0",
                 b"\x1b",
-                b"\x1b[A\x1b[A\x1b[A\r",
+                b"\x1b[A\r",
                 b"l",
                 b"\x1b",
                 (b"r", "Rescanned"),
@@ -1910,39 +1910,41 @@ class TestT3SessionCleaner(unittest.TestCase):
         acps, del_ids = make_fixture(t, del_sizes=(4096,), del_age_hours=2.0, orphan_ids=pre_orphans)
         target_db = acps[0] / "conversations" / f"{del_ids[0]}.db"
 
+        # Cooldown session is picked manually in Custom (syncing ONLY its 1 row), then Clean eligible prunes the 2 pre-existing orphans!
         rc, caps = run_pty(
             [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
             self.env,
             cols=92,
             rows=26,
             steps=[
-                (b"\r", "同步清理对应的 1 条 summaries.db 索引"),
-                (b"y", "2 条     可清理"),
-                (b"\r", "备份后清理 summaries.db 约 2 条失效索引"),
+                (b"j\r", "自定义勾选"),
+                (b" \r", "同步清理对应的 1 条 summaries.db 索引"),
+                (b"y", "2 条索引"),
+                (b"k\r", "备份后清理 summaries.db 约 2 条失效索引"),
                 (b"y", "已干净"),
                 b"q",
             ],
         )
         self.assertEqual(rc, 0)
         home0 = strip_ansi(caps[0].split("\x1b[H")[-1])
-        self.assertIn("已删（含冷静期）、旧版及索引", home0)
+        self.assertIn("清理可清项", home0)
         self.assertBoxAligned(caps[0], 92, "deep-home-zh")
 
-        conf = strip_ansi(caps[1].split("\x1b[H")[-1])
+        conf = strip_ansi(caps[2].split("\x1b[H")[-1])
         self.assertIn("同步清理对应的 1 条 summaries.db 索引", conf)
-        self.assertBoxAligned(caps[1], 92, "deep-confirm-zh")
+        self.assertBoxAligned(caps[2], 92, "deep-confirm-zh")
 
-        home_mid = strip_ansi(caps[2].split("\x1b[H")[-1])
+        home_mid = strip_ansi(caps[3].split("\x1b[H")[-1])
         self.assertIn("无残留文件", home_mid)
-        self.assertIn("2 条     可清理", home_mid)
+        self.assertIn("2 条索引", home_mid)
         self.assertIn("并同步清理 1 条索引", home_mid)
-        self.assertBoxAligned(caps[2], 92, "deep-mid-zh")
+        self.assertBoxAligned(caps[3], 92, "deep-mid-zh")
 
-        home_end = strip_ansi(caps[4].split("\x1b[H")[-1])
+        home_end = strip_ansi(caps[5].split("\x1b[H")[-1])
         self.assertIn("已干净", home_end)
-        self.assertBoxAligned(caps[4], 92, "deep-end-zh")
+        self.assertBoxAligned(caps[5], 92, "deep-end-zh")
 
-        exit_out = strip_ansi(caps[5] + caps[6])
+        exit_out = strip_ansi(caps[6] + caps[7])
         self.assertIn("t3-session-cleaner-2", exit_out)
         self.assertIn("t3-session-cleaner-summaries-backup-", exit_out)
 
@@ -1979,10 +1981,11 @@ class TestT3SessionCleaner(unittest.TestCase):
             steps=[
                 (b"\r", "Also remove 1 matching summaries.db"),
                 (b"p", "Skip 1 matching summaries.db"),
-                (b"y", "1      Ready"),
-                (b"\r", "Also remove 1 matching summaries.db"),
+                (b"y", "1 idx"),
+                (b"j\r", "Select Sessions"),
+                (b" \r", "Also remove 1 matching summaries.db"),
                 (b"y", "removed 1 index"),
-                (b"\r", "Back up and prune ~1 stale index"),
+                (b"k\r", "Back up and prune ~1 stale index"),
                 (b"y", "Pruned 1 stale index"),
                 b"q",
             ],
@@ -1990,12 +1993,12 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Also remove 1 matching summaries.db", strip_ansi(caps[1].split("\x1b[H")[-1]))
         self.assertIn("Skip 1 matching summaries.db", strip_ansi(caps[2].split("\x1b[H")[-1]))
-        self.assertIn("1      Ready", strip_ansi(caps[3].split("\x1b[H")[-1]))
-        self.assertIn("Also remove 1 matching summaries.db", strip_ansi(caps[4].split("\x1b[H")[-1]))
-        home_after_deep = strip_ansi(caps[5].split("\x1b[H")[-1])
-        self.assertIn("1      Ready", home_after_deep)
-        self.assertIn("removed 1 index", home_after_deep)
-        self.assertIn("Pruned 1 stale index", strip_ansi(caps[7].split("\x1b[H")[-1]))
+        self.assertIn("1 idx", strip_ansi(caps[3].split("\x1b[H")[-1]))
+        self.assertIn("Also remove 1 matching summaries.db", strip_ansi(caps[5].split("\x1b[H")[-1]))
+        home_after_custom = strip_ansi(caps[6].split("\x1b[H")[-1])
+        self.assertIn("1 idx", home_after_custom)
+        self.assertIn("removed 1 index", home_after_custom)
+        self.assertIn("Pruned 1 stale index", strip_ansi(caps[8].split("\x1b[H")[-1]))
 
         self.assertFalse((acp / "conversations" / f"{del_old[0]}.db").exists())
         self.assertFalse(f_cd.exists())
@@ -2004,7 +2007,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         sc.close()
 
     def test_tui_busy_skips_summaries_then_refresh_and_error_result_screen(self):
-        # Part A: T3 busy skips index sync; pressing 'r' after T3 exits unlocks Prune index
+        # Part A: T3 busy skips index sync; pressing 'r' after T3 exits unlocks Clean eligible (index-only)
         t = self.root / "t_tui_busy"
         acps, del_ids = make_fixture(t, del_sizes=(4096,), del_age_hours=2.0)
         sdb = acps[0] / "conversation_summaries.db"
@@ -2026,11 +2029,13 @@ class TestT3SessionCleaner(unittest.TestCase):
                 cols=92,
                 rows=26,
                 steps=[
-                    (b"\r", "agy running: 1 matching index row(s) kept"),
-                    (b"y", "1  agy running"),
+                    # Default cursor starts on Select manually (slot 4) because session is in cooldown & index is busy
+                    (b"\r", "Select Sessions"),
+                    (b" \r", "agy running: 1 matching index row(s) kept"),
+                    (b"y", "agy running"),
                     stop_holder,
-                    (b"r", "1      Ready"),
-                    (b"\x1b[A\x1b[A\r", "Back up and prune ~1 stale index"),
+                    (b"r", "1 idx"),
+                    (b"k\r", "Back up and prune ~1 stale index"),
                     (b"y", "Pruned 1 stale index"),
                     b"q",
                 ],
@@ -2043,10 +2048,10 @@ class TestT3SessionCleaner(unittest.TestCase):
             holder.stderr.close()
 
         self.assertEqual(rc, 0)
-        self.assertIn("agy running: 1 matching index row(s) kept", strip_ansi(caps[1].split("\x1b[H")[-1]))
-        self.assertIn("1  agy running", strip_ansi(caps[2].split("\x1b[H")[-1]))
-        self.assertIn("1      Ready", strip_ansi(caps[4].split("\x1b[H")[-1]))
-        self.assertIn("Pruned 1 stale index", strip_ansi(caps[6].split("\x1b[H")[-1]))
+        self.assertIn("agy running: 1 matching index row(s) kept", strip_ansi(caps[2].split("\x1b[H")[-1]))
+        self.assertIn("agy running", strip_ansi(caps[3].split("\x1b[H")[-1]))
+        self.assertIn("1 idx", strip_ansi(caps[5].split("\x1b[H")[-1]))
+        self.assertIn("Pruned 1 stale index", strip_ansi(caps[7].split("\x1b[H")[-1]))
         self.assertFalse((acps[0] / "conversations" / f"{del_ids[0]}.db").exists())
         sc = sqlite3.connect(acps[0] / "conversation_summaries.db")
         self.assertEqual(sc.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0], 1)
@@ -2155,14 +2160,14 @@ class TestT3SessionCleaner(unittest.TestCase):
             cols=92,
             rows=26,
             steps=[
-                (b"\x1b[B\x1b[B\x1b[B\x1b[B\r", "All Local Sessions"),
+                (b"\x1b[B\x1b[B\r", "All Local Sessions"),
                 ctrl_c,  # Sub-page: back to Main Menu
                 ctrl_c,  # Main Menu: quit
             ],
         )
         self.assertEqual(rc, 0)
         self.assertIn("All Local Sessions", strip_ansi(caps[1]))
-        self.assertIn("Standard clean", strip_ansi(caps[2].split("\x1b[H")[-1]))
+        self.assertIn("Clean eligible", strip_ansi(caps[2].split("\x1b[H")[-1]))
         self.assertIn("Exited without changing any files.", strip_ansi("".join(caps)))
         self.assertNotIn("Traceback", "".join(caps))
 
@@ -3432,7 +3437,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             rc_pty, caps = run_pty(
                 [str(SCRIPT), "--t3-home", str(t_nl), "--lang", "zh", "--no-color", "-i"],
                 env={**self.env, "T3_CLEAN_PROC_ROOT": str(fake_proc)},
-                steps=[(b"\x1b[A\x1b[A\r", "无法确认"), (b"q", None)],
+                steps=[(b"\x1b[A\r", "无法确认"), (b"q", None)],
             )
             self.assertEqual(rc_pty, 0)
             full_tui = "\n".join(strip_ansi(c) for c in caps)
@@ -3485,7 +3490,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 rc_pty, caps = run_pty(
                     [str(SCRIPT), "--t3-home", str(t_proc), "--lang", lang, "--no-color", "-i"],
                     env={**self.env, "T3_CLEAN_PROC_ROOT": str(missing_proc)},
-                    steps=[(b"\x1b[A\x1b[A\r", exp_notice), (b"q", None)],
+                    steps=[(b"\x1b[A\r", exp_notice), (b"q", None)],
                 )
                 self.assertEqual(rc_pty, 0)
                 full = "\n".join(strip_ansi(c) for c in caps)
@@ -4218,7 +4223,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         rc, caps = run_pty(
             [str(SCRIPT), "--t3-home", str(t_tui), "--skip-lsof", "--lang", "en", "-i"],
             env=self.env,
-            steps=[(b"jjjj\r", "All Local Sessions"), (b"q", None), (b"q", None)],
+            steps=[(b"jj\r", "All Local Sessions"), (b"q", None), (b"q", None)],
         )
         self.assertEqual(rc, 0)
         details_frame = caps[1]
@@ -4411,15 +4416,21 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(len(blocked), 1)
         self.assertIn("active", blocked[0][1])
 
-        # Revert that active promotion and verify TUI Deep clean moves superseded + its subagents & syncs only cleaned rows.
+        # Revert that active promotion and verify TUI Scope Drawer (Superseded ON, Index OFF) moves superseded + its subagents & syncs only cleaned rows.
         conn = sqlite3.connect(t_sup / "userdata" / "statev2.sqlite")
         conn.execute("DELETE FROM orchestration_v2_projection_subagents")
         conn.commit()
         conn.close()
         rc_tui, caps_tui = run_pty(
-            [str(SCRIPT), "--t3-home", str(t_sup), "--skip-lsof", "--lang", "en", "-i"],
+            [str(SCRIPT), "--t3-home", str(t_sup), "--skip-lsof", "--min-age", "0", "--lang", "en", "-i"],
             env=self.env,
-            steps=[(b"j\r", "Confirm Cleanup"), (b"y", "Deep clean"), (b"q", None)],
+            steps=[
+                (b"kkk\r", "Antigravity · Scope"),  # open Antigravity drawer
+                (b"j jj \r", "Clean eligible"),     # Superseded ON (j space), Stale index OFF (jj space), return
+                (b"jjj\r", "Confirm Cleanup"),      # move to Clean eligible and confirm
+                (b"y", "Clean eligible"),
+                (b"q", None),
+            ],
         )
         self.assertEqual(rc_tui, 0, "\n".join(strip_ansi(c) for c in caps_tui))
         for moved_uid in (u_del, u_shared_del, u_sup, u_sup_sub_idx, u_sup_sub_json, u_sup_nested, u_sup_swarm):
@@ -4461,7 +4472,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         rc_nodb, caps_nodb = run_pty(
             [str(SCRIPT), "--t3-home", str(t_nodb), "--skip-lsof", "--lang", "en", "-i"],
             env=self.env,
-            steps=[(b"jjj\r", "Select Sessions"), (b"q", None), (b"q", None)],
+            steps=[(b"j\r", "Select Sessions"), (b"q", None), (b"q", None)],
         )
         self.assertEqual(rc_nodb, 0)
         sel_text = strip_ansi(caps_nodb[1])
@@ -4894,13 +4905,15 @@ class TestT3SessionCleaner(unittest.TestCase):
             return strip_ansi(buf.decode("utf-8", errors="replace"))
 
         try:
-            pty_drain(expect="Standard clean", timeout=5.0)
+            pty_drain(expect="Clean eligible", timeout=5.0)
             os.write(master, b"\r")
             pty_drain(expect="Confirm Cleanup", timeout=4.0)
             os.write(master, b"y")
             pty_drain(expect="Moved 1 session(s)", timeout=5.0)
-            # After Standard clean finishes, cursor moves to Deep clean; confirm it and SIGINT during 2nd trash.
+            # After Clean eligible finishes, cursor lands on Select manually (slot 4); pick cooldown session and SIGINT during 2nd trash.
             os.write(master, b"\r")
+            pty_drain(expect="Select Sessions", timeout=4.0)
+            os.write(master, b" \r")
             pty_drain(expect="Confirm Cleanup", timeout=4.0)
             os.write(master, b"y")
             deadline = time.time() + 5.0
@@ -5090,15 +5103,15 @@ class TestT3SessionCleaner(unittest.TestCase):
             cols=100,
             rows=26,
             steps=[
-                # Cursor starts on 'View all sessions' (index 4); move up to Standard clean (index 0) and press Enter -> blocked!
-                (b"kkkk\r", disabled, True),
-                # Move down to Custom (index 3) and press Enter -> blocked!
+                # Cursor starts on Antigravity Provider row (slot 0) when Clean & Custom are disabled; move down 3 to Clean eligible (slot 3) -> blocked!
                 (b"jjj\r", disabled, True),
+                # Move down 1 to Select manually (slot 4) and press Enter -> blocked!
+                (b"j\r", disabled, True),
                 (b"q", None),
             ],
         )
         self.assertEqual(rc_tui, 0, "\n".join(strip_ansi(c) for c in caps_tui))
-        for index, label in enumerate(("Standard clean", "Select manually"), 1):
+        for index, label in enumerate(("Clean eligible", "Select manually"), 1):
             frame = strip_ansi(caps_tui[index].split("\x1b[H")[-1])
             self.assertIn("❯ " + label, frame)
             self.assertIn("".join(disabled.split()), "".join(frame.split()))
@@ -7556,7 +7569,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             env=self.env,
             cols=100,
             rows=26,
-            steps=[(b"jjj\r", "Select Sessions"), (b"n", None), (b"q", None), (b"q", None)],
+            steps=[(b"j\r", "Select Sessions"), (b"n", None), (b"q", None), (b"q", None)],
         )
         self.assertEqual(rc_tui, 0)
         home_txt = strip_ansi(caps_tui[0])
@@ -9590,8 +9603,8 @@ class TestT3SessionCleaner(unittest.TestCase):
 
             card_zh = "\n".join(mod._render_home_card(snap, 92, mod.make_style(True), mod.Translator("zh")))
             card_en = "\n".join(mod._render_home_card(snap, 92, mod.make_style(True), mod.Translator("en")))
-            self.assertIn("1 可清理 · 1 占用", card_zh)
-            self.assertIn("1 ready · 1 busy", card_en)
+            self.assertIn("1 条索引", card_zh)
+            self.assertIn("1 idx", card_en)
 
             out = mod._run_cleanup(t_mp, [], prune_summaries=True, skip_lsof=False, st=mod.Style(False), tr=mod.Translator("en"))
             self.assertEqual((out.exit_code, out.pruned_rows), (0, 1), out.stderr_lines)
@@ -9626,8 +9639,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                 cols=92,
                 rows=26,
                 steps=[
-                    # Initial cursor lands on View details (idx 4) when top 3 items are disabled; move up 2 to Prune index (idx 2).
-                    (b"\x1b[A\x1b[A", "agy running"),
+                    # Initial cursor lands on Select manually (slot 4) when Clean eligible is blocked; move up 1 to Clean eligible (slot 3).
+                    (b"\x1b[A", "agy running"),
                     stop_agy,
                     (b"\r", "Back up and prune ~1 stale index"),
                     (b"y", "Pruned 1 stale index"),
@@ -9746,17 +9759,16 @@ class TestT3SessionCleaner(unittest.TestCase):
                 (dict(busy_orphan_cnt=0, unverified_orphan_cnt=128), "idx_unverified"),
                 (dict(busy_orphan_cnt=0, staging_leftovers=[Path("/x/.t3-clean-staging/a")]), "idx_staging"),
                 (dict(owner_mismatch_error="uid 0"), "idx_owner"),
-                (dict(busy_orphan_cnt=0, prunable_orphan_cnt=128), "idx_ready"),
-                (dict(busy_orphan_cnt=0, orphan_summary_cnt=0), "idx_clean"),
-                (dict(busy_orphan_cnt=345, prunable_orphan_cnt=12000, orphan_summary_cnt=12345), None),
+                (dict(busy_orphan_cnt=0, prunable_orphan_cnt=128), "prov_idx_only_stat"),
+                (dict(busy_orphan_cnt=0, orphan_summary_cnt=0), "prov_clean_short"),
             ):
                 card = mod._render_home_card(dataclasses.replace(snap_narrow, **state), inner_w, mod.make_style(True), tr_n)
                 self.assertEqual({mod.display_width(ln) for ln in card if ln}, {inner_w + 4}, (lang, key))
-                exp = tr_n(key) if key else tr_n("idx_partial_busy", ready=12000, busy=345)
+                exp = tr_n(key, n=128) if key == "prov_idx_only_stat" else tr_n(key)
                 self.assertTrue(any(exp in ln for ln in card), (lang, key, card))
             mixed = dataclasses.replace(snap_narrow, busy_orphan_cnt=0, prunable_orphan_cnt=5, unverified_orphan_cnt=123)
-            idx_line = next(ln for ln in mod._render_home_card(mixed, inner_w, mod.make_style(True), tr_n) if tr_n("idx_ready") in ln)
-            self.assertIn(tr_n("rows_cnt", n=5), idx_line)
+            idx_line = next(ln for ln in mod._render_home_card(mixed, inner_w, mod.make_style(True), tr_n) if "Antigravity" in ln)
+            self.assertIn(tr_n("prov_idx_only_stat", n=5), idx_line)
             self.assertNotIn("128", idx_line)
 
         painted: list = []
@@ -9845,7 +9857,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 cols=92,
                 rows=26,
                 steps=[
-                    (b"\x1b[A\x1b[A", "Unverified"),
+                    (b"\x1b[A", "Unverified"),
                     recover_probe,
                     (b"\r", "Back up and prune ~1 stale index"),
                     (b"y", "Pruned 1 stale index"),
@@ -9865,8 +9877,8 @@ class TestT3SessionCleaner(unittest.TestCase):
             cols=92,
             rows=26,
             steps=[
-                # Enter custom picker from home (std=0, deep=1, summaries=2, custom=3)
-                (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"),
+                # Enter custom picker from home (Clean eligible = slot 3, Custom = slot 4)
+                (b"\x1b[B\r", "自定义勾选"),
                 # Clear selection, press Enter with 0 items -> stays on picker with inline notice
                 (b"n\r", "未选中任何项目"),
                 # Show active (s), move down 1 to Deleted 2, select it (Space) -> Enter to confirm
@@ -9877,9 +9889,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                 (b"\r", "返回勾选页"),
                 (b"\r", "自定义勾选"),
                 # Esc from picker -> back to home, then Enter custom again -> default pre-selection restored
-                (b"\x1b", "标准清理"),
+                (b"\x1b", "清理可清项"),
                 (b"\r", "默认预选 2 项"),
-                (b"\x1b", "标准清理"),
+                (b"\x1b", "清理可清项"),
                 b"q",
             ],
         )
@@ -9926,10 +9938,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         old_ts = time.time() - 72 * 3600
         os.utime(sup_f, (old_ts, old_ts))
 
-        for lang, exp_deep, exp_cd, exp_pre, exp_idx_body, exp_idx_ok, bad_idx in (
+        for lang, exp_clean, exp_cd, exp_pre, exp_idx_body, exp_idx_ok, bad_idx in (
             (
                 "zh",
-                "含冷静期",
+                "清理可清项",
                 "其中 1 项仍在冷静期内（<24h）",
                 "默认预选 1 项",
                 "备份后清理 summaries.db 约 1 条失效索引",
@@ -9938,7 +9950,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             ),
             (
                 "en",
-                "cooldown",
+                "Clean eligible",
                 "1 of these still in cooldown (<24h)",
                 "Pre-selected 1",
                 "Back up and prune ~1 stale index entries in summaries.db",
@@ -9952,52 +9964,43 @@ class TestT3SessionCleaner(unittest.TestCase):
                 cols=74,
                 rows=24,
                 steps=[
-                    # Initial cursor lands on Deep clean (idx 1) since std has 0 items -> Enter to confirm
-                    (b"\r", exp_cd),
-                    # Cancel deep confirm -> returns to home
-                    (b"\x1b", exp_deep),
-                    # Move down 1 to Prune index (idx 2) -> Enter to index-only confirm
-                    (b"\x1b[B\r", exp_idx_body),
-                    # Cancel index-only confirm -> returns to home
-                    (b"\x1b", exp_deep),
-                    # Move down 1 to Custom (idx 3) -> Enter to picker (default pre-selects superseded!)
+                    # Initial cursor lands on Clean eligible (slot 3, superseded + orphan index); Enter -> confirm shows extra orphan!
+                    (b"\r", "失效索引" if lang == "zh" else "stale index"),
+                    (b"\x1b", exp_clean),
+                    # Move down 1 to Custom (slot 4) -> Enter to picker (default pre-selects superseded!)
                     (b"\x1b[B\r", exp_pre),
                     # Select cooldown session (row 0 is DELETED cooldown, Space toggles it ON) -> Enter to confirm
                     (b" \r", exp_cd),
-                    # Cancel custom confirm -> returns to picker, then Esc -> home, then q -> quit
+                    # Cancel custom confirm -> returns to picker, then Esc -> home, then disable Superseded in drawer -> index-only confirm!
                     (b"\x1b", "22222222"),
-                    (b"\x1b", exp_deep),
+                    (b"\x1b", exp_clean),
+                    (b"kkkk\r", "Antigravity"),
+                    (b"j \r", exp_clean),
+                    (b"jjj\r", exp_idx_body),
+                    (b"\x1b", exp_clean),
                     b"q",
                 ],
             )
             self.assertEqual(rc, 0, f"[{lang}]")
-            home = strip_ansi(caps[0].split("\x1b[H")[-1])
-            deep_lines = [ln for ln in home.splitlines() if ln.startswith(("     ❯ 彻底清理", "     ❯ Deep clean"))]
-            self.assertEqual(len(deep_lines), 1, deep_lines)
-            self.assertIn(exp_deep, deep_lines[0])
-            self.assertNotIn("…", deep_lines[0], f"[{lang}] deep clean desc truncated at 74 cols: {deep_lines[0]!r}")
             self.assertBoxAligned(caps[0], 74, f"home-74-{lang}")
+            self.assertBoxAligned(caps[1], 74, f"clean-conf-74-{lang}")
 
-            deep_conf = strip_ansi(caps[1].split("\x1b[H")[-1])
-            self.assertIn(exp_cd, deep_conf)
-            self.assertBoxAligned(caps[1], 74, f"deep-conf-74-{lang}")
+            picker = strip_ansi(caps[3].split("\x1b[H")[-1])
+            self.assertIn(exp_pre, picker)
+            self.assertNotIn("标准清理", picker)
+            self.assertNotIn("Standard clean", picker)
+            self.assertBoxAligned(caps[3], 74, f"picker-74-{lang}")
 
-            idx_conf = strip_ansi(caps[3].split("\x1b[H")[-1])
+            custom_conf = strip_ansi(caps[4].split("\x1b[H")[-1])
+            self.assertIn(exp_cd, custom_conf)
+            self.assertBoxAligned(caps[4], 74, f"custom-conf-74-{lang}")
+
+            idx_conf = strip_ansi(caps[9].split("\x1b[H")[-1])
             self.assertIn(exp_idx_body, idx_conf)
             self.assertIn(exp_idx_ok, idx_conf)
             for forbidden in bad_idx:
                 self.assertNotIn(forbidden, idx_conf, f"[{lang}] index-only confirm leaked {forbidden!r}")
-            self.assertBoxAligned(caps[3], 74, f"idx-conf-74-{lang}")
-
-            picker = strip_ansi(caps[5].split("\x1b[H")[-1])
-            self.assertIn(exp_pre, picker)
-            self.assertNotIn("标准清理", picker)
-            self.assertNotIn("Standard clean", picker)
-            self.assertBoxAligned(caps[5], 74, f"picker-74-{lang}")
-
-            custom_conf = strip_ansi(caps[6].split("\x1b[H")[-1])
-            self.assertIn(exp_cd, custom_conf)
-            self.assertBoxAligned(caps[6], 74, f"custom-conf-74-{lang}")
+            self.assertBoxAligned(caps[9], 74, f"idx-conf-74-{lang}")
 
     def test_tui_split_csi_arrow_does_not_trigger_select_all_and_esc_returns(self):
         t = self.root / "t_tui_split_csi"
@@ -10015,12 +10018,12 @@ class TestT3SessionCleaner(unittest.TestCase):
             rows=26,
             steps=[
                 # Enter custom picker, clear selection (0 selected), move down to item 2
-                (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"),
+                (b"\x1b[B\r", "自定义勾选"),
                 (b"n\x1b[B", "已选 0 项"),
                 # Send split ESC[ + 80ms + A: must move cursor up (to Deleted 1), NOT trigger 'a' (select all)
                 send_split_up,
                 # Standalone Esc must return immediately to home menu
-                (b"\x1b", "标准清理"),
+                (b"\x1b", "清理可清项"),
                 b"q",
             ],
         )
@@ -10030,7 +10033,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         cursor_lines = [ln for ln in after_split.splitlines() if "❯" in ln]
         self.assertTrue(any("Deleted 1" in ln for ln in cursor_lines), cursor_lines)
         home_after_esc = strip_ansi(caps[4].split("\x1b[H")[-1])
-        self.assertIn("标准清理", home_after_esc)
+        self.assertIn("清理可清项", home_after_esc)
 
     @staticmethod
     def _frame(capture: str) -> list:
@@ -10107,7 +10110,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         restored = self._frame(caps[8])
         self.assertEqual(restored, self._frame(caps[2]), "page state must survive a too-small window")
         self.assertIn("窗口过小（92×19）", strip_ansi(caps[9]))
-        self.assertIn("标准清理", strip_ansi(caps[13]))
+        self.assertIn("清理可清项", strip_ansi(caps[13]))
         self.assertTrue(target.exists())
 
     def test_tui_unknown_window_size_still_usable(self):
@@ -10118,7 +10121,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.env, cols=0, rows=0, steps=[(b"\r", "确认执行清理"), (b"\x1b", "已取消操作"), b"q"],
         )
         self.assertEqual(rc, 0)
-        self.assertIn("标准清理", strip_ansi(caps[0]))
+        self.assertIn("清理可清项", strip_ansi(caps[0]))
 
     def test_tui_index_only_confirm_counts_ready_and_busy_rows_separately(self):
         t = self.root / "t_tui_idx_mixed"
@@ -10148,7 +10151,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             agy.wait(timeout=3)
             agy.stdout.close()
         self.assertEqual(rc, 0)
-        self.assertIn("2 条 · 3 占用", strip_ansi(caps[0]))
+        self.assertIn("2 条索引", strip_ansi(caps[0]))
         self.assertIn("另有 3 条因 agy 运行中暂保留", strip_ansi(caps[1]))
 
     def test_tui_pages_fit_minimum_window_and_warnings_fold(self):
@@ -10176,7 +10179,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                         (b"\r", page_hint),
                         (b"\x1b[6~", "↑ +"),
                         (b"\x1b", more),
-                        (b"\x1b[B\x1b[B\x1b[B\r", page_hint),
+                        (b"\x1b[B\r", page_hint),
                         b"s",
                         (b"\x1b", more),
                         (b"\x1b[B\r", page_hint if rows == 20 else "22222222"),
@@ -10197,7 +10200,8 @@ class TestT3SessionCleaner(unittest.TestCase):
                 pointers = [[i for i, ln in enumerate(self._frame(caps[k])) if "❯" in ln] for k in (1, 2)]
                 self.assertEqual(pointers[0], pointers[1], f"{label}: paging must not shift the buttons")
                 picker = "\n".join(self._frame(caps[4]))
-                self.assertIn(f"22222222-2222-2222-2222-000000000016 · Profile {profile}", picker)
+                exp_prof = profile if cols >= 84 else profile[:8]
+                self.assertIn(f"22222222-2222-2222-2222-000000000016 · Antigravity · {exp_prof}", picker)
                 self.assertGreater(picker.count("超长标题"), 12)  # two detail lines, not just the truncated row
                 self.assertIn("…", picker)
 
@@ -10205,10 +10209,10 @@ class TestT3SessionCleaner(unittest.TestCase):
             mod.build_plan(t, include_superseded=False, include_unknown=False, min_age_hours=24, skip_lsof=True)[1]
         )
         st, tr = mod.make_style(True), mod.Translator("en")
-        base = len(mod._render_home_card(snap, 68, st, tr, room=1)) - 1
+        base_h = len(mod._render_home_card(snap, 68, st, tr, room=1))
         for room, shown, more in ((1, 1, None), (2, 1, 3), (5, 1, 3)):
-            card = "\n".join(mod._render_home_card(snap, 68, st, tr, room=base + room))
-            self.assertLessEqual(card.count("\n") + 1, base + room)
+            card = "\n".join(mod._render_home_card(snap, 68, st, tr, room=base_h + room))
+            self.assertLessEqual(card.count("\n") + 1, base_h + room)
             self.assertEqual(card.count("Leftover staging item"), shown, card)
             self.assertEqual("more warning" in card, more is not None, card)
             if more:
@@ -10225,7 +10229,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 cols=92,
                 rows=26,
                 steps=[
-                    (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"),
+                    (b"\x1b[B\r", "自定义勾选"),
                     (b"n\rx", "未选中任何项目"),
                     (b"x", "未选中任何项目"),  # unknown keys keep the notice
                     (b"\x1b[B \r", "即将清理 1 个会话"),
@@ -10254,7 +10258,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         rc, caps = run_pty(
             cmd, env, cols=92, rows=26,
-            steps=[(light, "标准清理"), (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), dark, b"x", b"\x1b", b"q"],
+            steps=[(light, "清理可清项"), (b"\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), dark, b"x", b"\x1b", b"q"],
         )
         self.assertEqual(rc, 0)
         self.assertEqual(caps[0].count(ask), 1)
@@ -10275,8 +10279,8 @@ class TestT3SessionCleaner(unittest.TestCase):
         rc, caps = run_pty(
             cmd, env, cols=92, rows=26,
             steps=[
-                (b"\x1b[B\x1b[B\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), split_reply, (b"\x1b[B", "已选 0 项"), b"\x1b",
-                (b"\x1b[A\x1b[A\x1b[A\r", "确认执行清理"), b"\x1b]11;" + b"x" * 300 + b"y\x07", (b"\x1b", "已取消操作"), b"q",
+                (b"\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), split_reply, (b"\x1b[B", "已选 0 项"), b"\x1b",
+                (b"\x1b[A\r", "确认执行清理"), b"\x1b]11;" + b"x" * 300 + b"y\x07", (b"\x1b", "已取消操作"), b"q",
             ],
         )
         self.assertEqual(rc, 0)
@@ -10307,7 +10311,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "en"],
                 env, cols=cols, rows=26,
                 steps=[
-                    (b"\x1b[B\x1b[B\x1b[B\r", "Select Sessions"), (b"\r", "Confirm"), (b"\x1b", "Select Sessions"),
+                    (b"\x1b[B\r", "Select Sessions"), (b"\r", "Confirm"), (b"\x1b", "Select Sessions"),
                     (b"\x1b", "Quit"), (b"\x1b[B\r", "long title"), (b"\x1b", "Quit"), b"q",
                 ],
             )
@@ -10320,11 +10324,11 @@ class TestT3SessionCleaner(unittest.TestCase):
                     right = border.pop()
                     bands = [ln for ln in raw if band_on in ln]
                     self.assertEqual(len(bands), int(has_band))
-                    for ln in bands:  # as wide as the menu divider, with the pointer one cell in
+                    for ln in bands:
                         self.assertRegex(strip_ansi(ln), r"^     ❯ ")
                         self.assertEqual((disp_w(ln.split(band_on)[0]), disp_w(ln)), (4, right - 2))
                     if page == "menu":
-                        self.assertIn("    " + "─" * (right - 6), [strip_ansi(ln) for ln in raw])
+                        self.assertIn("  │" + "─" * (right - 4) + "│", [strip_ansi(ln) for ln in raw])
                     if page in ("picker", "view"):
                         titled = [disp_w(ln.rstrip()) for ln in raw if "long title" in ln and band_on not in ln]
                         self.assertTrue(titled)
@@ -10337,7 +10341,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self._insert_superseded(t, acps[1], "44444444-4444-4444-4444-000000000001", 2000)
 
         rc, caps = run_pty(
-            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "zh"],
+            [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--include-superseded", "--lang", "zh"],
             self.env,
             cols=92,
             rows=26,
@@ -10346,7 +10350,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 (b"\x1b", "已取消操作。"),
                 b"xz",
                 b"\x1b[B",
-                (b"\x1b[B\x1b[B\r", "自定义勾选"),
+                (b"\r", "自定义勾选"),
                 b"\x1b[B\x1b[Bs",
                 b"\x1b[Fs",
                 b"\x1b",
@@ -10355,12 +10359,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         home = "\n".join(self._frame(caps[0]))
-        self.assertIn("彻底清理可释放 4.9 KB · 50%", home)  # deleted 3000 B + superseded 2000 B of 10000 B
-        # Counts and sizes share the same right-aligned columns in the card and the menu.
-        rows = [ln for ln in self._frame(caps[0]) if ("旧版会话" in ln and "│" in ln) or "彻底清理  " in ln]
-        self.assertEqual(len(rows), 2, home)
-        ends = [disp_w(ln[: ln.rindex(" KB") + 3]) for ln in rows]
-        self.assertEqual(ends[0], ends[1], rows)
+        self.assertIn("可释放 4.9 KB · 50%", home)  # deleted 3000 B + superseded 2000 B of 10000 B
         for cap in caps[2:4]:  # neutral style, and unknown keys keep the notice
             cancelled = "\n".join(self._frame(cap))
             self.assertIn("已取消操作。", cancelled)

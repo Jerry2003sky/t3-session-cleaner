@@ -1312,13 +1312,15 @@ class TestPiCleanup(unittest.TestCase):
         self.assertFalse(p_orig.exists())
         self.assertTrue((bdir / "sessions" / "--s--" / p_orig.name).exists())
 
-        # (5) CLI: --schedule --pi-home rejected; mixed Pi schema refusal preserves Antigravity report & exits 1;
+        # (5) CLI: --schedule accepts --pi-home (refuses only git checkout with rc=1, not arg error rc=2);
+        #     mixed Pi schema refusal preserves Antigravity report & exits 1;
         #     Pi-only refusal exits 2; Pi-only --apply with probe failure exits 2 (not 0 "Nothing to clean")!
         r_sched = subprocess.run(
             [sys.executable, str(SCRIPT), "--schedule", "on", "--t3-home", str(self.t3_home), "--pi-home", str(self.pi_home)],
             env=self.env, capture_output=True, text=True,
         )
-        self.assertEqual(r_sched.returncode, 2)
+        self.assertNotEqual(r_sched.returncode, 2, r_sched.stderr)
+        self.assertIn("Git", r_sched.stdout + r_sched.stderr)
 
         t_mix = self.tmp / "t_mix"
         base.make_fixture(t_mix, del_sizes=(512,))
@@ -1371,6 +1373,222 @@ class TestPiCleanup(unittest.TestCase):
             ])
         self.assertEqual(rc_hint, 0, buf_hint.getvalue())
         self.assertIn("--pi deleted --min-age 48", buf_hint.getvalue())
+
+    def test_phase3_parallel_tui_providers_drawer_persistence_ssh_and_pi_clean(self):
+        """Verify parallel 3-provider Home card at 74x20/80x24/100x36, Scope Drawer, lazy scan, persistence, SSH top bar, and Pi cleanup."""
+        t3 = self.tmp / "t3_p3"
+        pi_h = self.tmp / "pi_p3"
+        cl_h = self.tmp / "cl_p3"
+        pi_h.mkdir()
+        cl_h.mkdir()
+        db = _make_pi_t3_db(t3)
+
+        # Antigravity profile with 1 active + 1 old deleted session
+        prof = "aaaa1111bbbb2222"
+        acp = t3 / "userdata" / "providers" / "antigravity" / prof / "antigravity-acp"
+        (acp / "conversations").mkdir(parents=True)
+        u_ag_act = "11111111-1111-4111-8111-000000000001"
+        u_ag_del = "22222222-2222-4222-8222-000000000001"
+        old_ts = time.time() - 72 * 3600
+        for uid, sz in ((u_ag_act, 1024), (u_ag_del, 2048)):
+            p = acp / "conversations" / f"{uid}.db"
+            p.write_bytes(b"a" * sz)
+            os.utime(p, (old_ts, old_ts))
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)",
+            ("t-ag-act", "AG Active", "antigravity", "antigravity", None, None, json.dumps({})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+            ("t-ag-act", "antigravity", "pt:ag-act", None, json.dumps({"driver": "antigravity", "nativeThreadRef": {"driver": "antigravity", "nativeId": u_ag_act}})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)",
+            ("t-ag-del", "AG Deleted", "antigravity", "antigravity", None, _iso_utc(old_ts), json.dumps({})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+            ("t-ag-del", "antigravity", "pt:ag-del", None, json.dumps({"driver": "antigravity", "nativeThreadRef": {"driver": "antigravity", "nativeId": u_ag_del}})),
+        )
+
+        # Claude sessions: 1 active + 1 old deleted (pure t3-code entrypoint)
+        u_cl_act = "33333333-3333-4333-8333-000000000001"
+        u_cl_del = "44444444-4444-4444-8444-000000000001"
+        cl_proj = cl_h / "projects" / "-tmp-demo"
+        cl_proj.mkdir(parents=True)
+        for uid in (u_cl_act, u_cl_del):
+            fp = cl_proj / f"{uid}.jsonl"
+            fp.write_text(json.dumps({"entrypoint": "t3-code", "sessionId": uid, "type": "user", "message": {"role": "user", "content": "hi"}}) + "\n", encoding="utf-8")
+            os.utime(fp, (old_ts, old_ts))
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)",
+            ("t-cl-act", "CL Active", "claudeAgent", "claudeAgent", None, None, json.dumps({})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+            ("t-cl-act", "claudeAgent", "pt:cl-act", None, json.dumps({"driver": "claudeAgent", "nativeThreadRef": {"driver": "claudeAgent", "nativeId": u_cl_act}})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)",
+            ("t-cl-del", "CL Deleted", "claudeAgent", "claudeAgent", None, _iso_utc(old_ts), json.dumps({})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+            ("t-cl-del", "claudeAgent", "pt:cl-del", None, json.dumps({"driver": "claudeAgent", "nativeThreadRef": {"driver": "claudeAgent", "nativeId": u_cl_del}})),
+        )
+        conn.commit()
+        conn.close()
+
+        # Pi sessions: 1 active + 1 old deleted + 1 superseded rollback target
+        u_pi_act = "55555555-5555-4555-8555-000000000001"
+        u_pi_del = "66666666-6666-4666-8666-000000000001"
+        u_pi_sup = "77777777-7777-4777-8777-000000000001"
+        p_act = _write_pi_session(pi_h, "--p3--", u_pi_act, header_ts=_iso_utc(old_ts - 600), mtime=old_ts, entries=[{"type": "message", "id": "a1", "timestamp": _iso_utc(old_ts - 500), "message": {"role": "user", "content": "act"}}])
+        p_del = _write_pi_session(pi_h, "--p3--", u_pi_del, header_ts=_iso_utc(old_ts - 600), mtime=old_ts, entries=[{"type": "message", "id": "d1", "timestamp": _iso_utc(old_ts - 500), "message": {"role": "user", "content": "del" * 200}}])
+        p_sup = _write_pi_session(pi_h, "--p3--", u_pi_sup, header_ts=_iso_utc(old_ts - 600), mtime=old_ts, entries=[{"type": "message", "id": "s1", "timestamp": _iso_utc(old_ts - 500), "message": {"role": "user", "content": "sup"}}])
+        _add_pi_thread(db, tid="t-pi-act", title="Pi Active", jsonl_path=p_act, head_id="a1", turns=[("ta", "completed", _iso_utc(old_ts - 500), _iso_utc(old_ts - 500), "a1")])
+        _add_pi_thread(db, tid="t-pi-del", title="Pi Deleted", jsonl_path=p_del, head_id="d1", deleted_at=_iso_utc(old_ts), turns=[("td", "completed", _iso_utc(old_ts - 500), _iso_utc(old_ts - 500), "d1")])
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?,?,?)",
+            ("t-pi-act", "pi", "pt:t-pi-act", "completed", json.dumps({"driver": "pi", "nativeThreadRef": {"driver": "pi", "nativeId": str(p_sup)}})),
+        )
+        conn.commit()
+        conn.close()
+
+        def assert_aligned(cap: str, max_cols: int, max_rows: int, label: str) -> List[str]:
+            frame = cap.split("\x1b[H")[-1]
+            lines = [base.strip_ansi(ln.replace("\r", "")) for ln in frame.split("\n")]
+            while lines and not lines[-1].strip():
+                lines.pop()
+            box_lines = [ln for ln in lines if ln.strip().startswith(("╭", "│", "╰"))]
+            self.assertTrue(box_lines, f"[{label}] No box lines")
+            widths = {base.disp_w(ln) for ln in box_lines}
+            self.assertEqual(len(widths), 1, f"[{label}] Misaligned widths {widths}:\n" + "\n".join(box_lines))
+            self.assertLessEqual(next(iter(widths)), max_cols, f"[{label}] Exceeds {max_cols}")
+            self.assertLessEqual(len(lines), max_rows, f"[{label}] Exceeds {max_rows} rows ({len(lines)})")
+            for ln in lines:
+                if ln.strip():
+                    self.assertLessEqual(base.disp_w(ln), max_cols, f"[{label}] Overflow: {ln!r}")
+            return lines
+
+        # (1) Bilingual 74x20, 80x24, 100x36: parallel Provider rows, divider preservation, Space lazy-scan, Scope Drawer
+        for lang, clean_lbl, pi_note, empty_lbl, pi_total_hint, cl_total_hint in (
+            ("zh", "清理可清项", "旧版为 T3 回滚目标永久受保护", "未选范围", "5 项", "7 项"),
+            ("en", "Clean eligible", "Superseded Pi files are protected rollback targets", "No scope", "5", "7"),
+        ):
+            for cols, rows in ((74, 20), (80, 24), (100, 36)):
+                cfg_file = self.cfg_home / "t3-session-cleaner" / "config.json"
+                if cfg_file.exists():
+                    cfg_file.unlink()
+                rc, caps = base.run_pty(
+                    [
+                        str(SCRIPT), "--t3-home", str(t3), "--claude-home", str(cl_h),
+                        "--pi-home", str(pi_h), "--skip-lsof", "--lang", lang,
+                    ],
+                    self.env,
+                    cols=cols,
+                    rows=rows,
+                    steps=[
+                        # Default cursor is Clean eligible (slot 3); move up 1 to Pi (slot 2) and Space to lazy-scan Pi (total 2 -> 5)!
+                        (b"k ", pi_total_hint),
+                        # Enter on Pi -> Scope Drawer shows rollback note; toggle Deleted off + Enter -> Home shows empty scope
+                        (b"\r", pi_note),
+                        (b" \r", empty_lbl),
+                        # Re-open Pi drawer, toggle Deleted back ON + Enter
+                        (b"\r", pi_note),
+                        (b" \r", clean_lbl),
+                        # Move up to Claude (slot 1), Space to enable (total 5 -> 7), Enter -> Scope Drawer, Esc cancels cleanly
+                        (b"k ", cl_total_hint),
+                        (b"\r", "Claude Code"),
+                        (b"\x1b", clean_lbl),
+                        # Move up to Antigravity (slot 0), Enter -> Scope Drawer with 4 scopes, Esc returns
+                        (b"k\r", "Antigravity"),
+                        (b"\x1b", clean_lbl),
+                        b"q",
+                    ],
+                )
+                self.assertEqual(rc, 0, f"[{lang}-{cols}x{rows}]")
+                home_lines = assert_aligned(caps[0], cols, rows, f"home-{lang}-{cols}x{rows}")
+                self.assertTrue(any("│─" in ln for ln in home_lines), f"[{lang}-{cols}x{rows}] missing box_divider")
+                self.assertIn("Antigravity", "\n".join(home_lines))
+                self.assertIn("Claude Code", "\n".join(home_lines))
+                self.assertIn("Pi", "\n".join(home_lines))
+                # Verify Pi & Claude Scope Drawers also fit cleanly
+                assert_aligned(caps[2], cols, rows, f"pi-drawer-{lang}-{cols}x{rows}")
+                assert_aligned(caps[7], cols, rows, f"cl-drawer-{lang}-{cols}x{rows}")
+                assert_aligned(caps[9], cols, rows, f"ag-drawer-{lang}-{cols}x{rows}")
+                saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved["tui_providers"]["pi"], {"enabled": True, "deleted": True})
+                self.assertTrue(saved["tui_providers"]["claude"]["enabled"])
+
+        # (2) Per-provider corrupt fallback in config.json (valid sibling preserved, corrupt/extra-key sibling dropped)
+        cfg_file = self.cfg_home / "t3-session-cleaner" / "config.json"
+        cfg_file.write_text(json.dumps({
+            "lang": "en",
+            "tui_providers": {
+                "antigravity": "corrupted-value",
+                "claude": {"enabled": True, "deleted": True, "superseded": False},
+                "pi": {"enabled": True, "deleted": True, "superseded": True},
+            },
+        }), encoding="utf-8")
+        loaded = mod.load_saved_tui_providers()
+        self.assertNotIn("antigravity", loaded)
+        self.assertNotIn("pi", loaded)
+        self.assertTrue(loaded["claude"].enabled)
+        self.assertEqual(loaded["claude"].scopes, {"deleted"})
+
+        # (3) SSH mode at 74x20: [SSH: user@box · ...] merged into box_top (zero extra rows) & Space does NOT persist config.json
+        cfg_file.unlink()
+        ssh_painted: List[str] = []
+        ssh_keys = iter(["up", "space", "q"])
+        args_ssh = mod.build_arg_parser().parse_args(["--t3-home", str(t3), "--pi-home", str(pi_h), "--skip-lsof", "--lang", "en"])
+        with mock.patch.object(mod, "_REMOTE_SSH_ACTIVE", True), \
+                mock.patch.object(mod, "_REMOTE_SSH_TARGET", "user@gpu-box"), \
+                mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: ssh_painted.append("\n".join(buf))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(ssh_keys)):
+            _, ag_reps_ssh = mod.build_plan(t3, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True)
+            rc_ssh = mod.run_interactive_menu(
+                t3, ag_reps_ssh, args_ssh, mod.Style(False), mod.Translator("en"),
+            )
+        self.assertEqual(rc_ssh, 0)
+        ssh_lines = assert_aligned(ssh_painted[0], 74, 20, "ssh-74x20")
+        top_line = next(ln for ln in ssh_lines if ln.strip().startswith("╭"))
+        self.assertIn("SSH: user@gpu-box", top_line)
+        self.assertNotIn("Auto clean", "\n".join(ssh_lines))
+        self.assertIn("Remote session: provider changes apply to this run only.", ssh_painted[-1])
+        self.assertFalse(cfg_file.exists(), "SSH session must not persist local config.json")
+
+        # (4) TUI Clean eligible executes Pi cleanup end-to-end (leaving Antigravity & Pi active/superseded untouched)
+        cfg_file.unlink(missing_ok=True)
+        future_now = time.time() + 72 * 3600
+        # Keys: cursor starts on Clean eligible (slot 3) -> up*3 to Antigravity (0), Space off -> down*2 to Pi (2), Space on
+        # -> down to Clean eligible (3), Enter -> Confirm -> y -> Clean -> q
+        keys = iter(["up", "up", "up", "space", "down", "down", "space", "down", "enter", "y", "q"])
+        painted: List[str] = []
+        args_clean = mod.build_arg_parser().parse_args(["--t3-home", str(t3), "--pi-home", str(pi_h), "--skip-lsof", "--lang", "en"])
+        with mock.patch.object(mod.time, "time", return_value=future_now), \
+                mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: painted.append("\n".join(buf))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys)):
+            _, ag_reps = mod.build_plan(t3, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True)
+            rc_clean = mod.run_interactive_menu(
+                t3, ag_reps, args_clean, mod.Style(False), mod.Translator("en"),
+            )
+        self.assertEqual(rc_clean, 0)
+        self.assertFalse(p_del.exists(), "Deleted Pi session must be moved to Trash")
+        self.assertTrue(p_act.exists(), "Active Pi session must remain untouched")
+        self.assertTrue(p_sup.exists(), "Superseded Pi rollback target must remain untouched")
+        self.assertTrue((acp / "conversations" / f"{u_ag_del}.db").exists(), "Disabled Antigravity session must remain untouched")
 
 
 if __name__ == "__main__":
