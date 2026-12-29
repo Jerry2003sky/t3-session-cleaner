@@ -8517,6 +8517,174 @@ class TestT3SessionCleaner(unittest.TestCase):
         by_id = {s.uuid: s for s in reps[0].sessions}
         self.assertEqual(by_id[u_worker].category, "DELETED")
 
+    def test_run_attempts_strict_driver_attribution_and_breaker_separation(self):
+        # (1) Claude/Codex run_attempts, unmapped custom instances, substring names, and conflicting drivers
+        #     must never grant Antigravity deletion/superseded or empty-shell index prune authority.
+        t = self.root / "t_strict_attr"
+        acps, _ = make_fixture(t, del_sizes=())
+        acp = acps[0]
+        db = t / "userdata" / "statev2.sqlite"
+        old_iso = iso_utc_ago(72.0)
+
+        u_claude_live_att = "eeeeeeee-1111-1111-1111-000000000001"
+        u_claude_del_att = "eeeeeeee-1111-1111-1111-000000000002"
+        u_codex_del_att = "eeeeeeee-1111-1111-1111-000000000003"
+        u_ambig_live_att = "eeeeeeee-1111-1111-1111-000000000004"
+        u_ambig_del_att = "eeeeeeee-1111-1111-1111-000000000005"
+        u_conflict_del = "eeeeeeee-1111-1111-1111-000000000006"
+        u_substr_del = "eeeeeeee-1111-1111-1111-000000000007"
+        u_settings_mapped = "eeeeeeee-1111-1111-1111-000000000008"
+        u_settings_conflict = "eeeeeeee-1111-1111-1111-000000000009"
+
+        (t / "userdata" / "settings.json").write_text(
+            json.dumps({
+                "providerInstances": {
+                    "custom-agy": {"driver": "antigravity", "enabled": True},
+                    "conflict-inst": {"driver": "codex", "enabled": True},
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-c-live", "Claude Live", "claudeAgent", "claudeAgent", None, None),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-c-live", "claudeAgent", json.dumps({"nativeThreadId": u_claude_live_att})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-c-del", "Claude Del", "claudeAgent", "claudeAgent", None, old_iso),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-c-del", "claudeAgent", json.dumps({"nativeThreadId": u_claude_del_att})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-x-del", "Codex Del", "codex", "codex", None, old_iso),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-x-del", "codex", json.dumps({"driver": "codex", "nativeThreadId": u_codex_del_att})),
+        )
+        # Multi-provider live thread: t-act has Antigravity provider_threads, but mystery-inst has no mapping.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-act", "mystery-inst", json.dumps({"nativeThreadId": u_ambig_live_att})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-ambig-del", "Ambig Del", "mystery-inst", "mystery-inst", None, old_iso),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-ambig-del", "mystery-inst", json.dumps({"nativeThreadId": u_ambig_del_att})),
+        )
+        # Conflicting top driver vs nativeThreadRef.driver must protect only.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "t-ambig-del",
+                "antigravity",
+                "pt:conflict",
+                json.dumps({
+                    "driver": "antigravity",
+                    "nativeThreadRef": {"driver": "claudeAgent", "nativeId": u_conflict_del},
+                }),
+            ),
+        )
+        # Substring 'antigravity' in unmapped custom instance name must not grant deletion authority.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-ambig-del", "my-antigravity-clone", json.dumps({"nativeThreadId": u_substr_del})),
+        )
+        # Explicit settings.json providerInstances mapping resolves custom instance cleanly.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-ambig-del", "custom-agy", json.dumps({"nativeThreadId": u_settings_mapped})),
+        )
+        # Explicit row driver conflicting with settings.json providerInstances mapping protects only.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
+            ("t-ambig-del", "conflict-inst", json.dumps({"driver": "antigravity", "nativeThreadId": u_settings_conflict})),
+        )
+        conn.commit()
+        conn.close()
+
+        # Create empty-shell summary rows (absent from disk) for ambiguous/conflicting/Claude UUIDs.
+        sdb = acp / "conversation_summaries.db"
+        sconn = sqlite3.connect(sdb)
+        sconn.execute("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER)")
+        for uid in (u_ambig_live_att, u_ambig_del_att, u_conflict_del, u_substr_del, u_settings_conflict):
+            sconn.execute("INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, step_count) VALUES (?, '', 0)", (uid,))
+        sconn.commit()
+        sconn.close()
+
+        # Also materialize disk sessions for all test UUIDs on a second pass to verify --include-unknown protection.
+        state, reps = mod.build_plan(t, include_superseded=True, include_unknown=True, min_age_hours=24, skip_lsof=True)
+        self.assertNotIn(u_claude_live_att, state.superseded_uuids)
+        self.assertNotIn(u_claude_del_att, state.deleted_uuids)
+        self.assertIn(u_claude_del_att, state.claude_deleted_uuids)
+        self.assertNotIn(u_codex_del_att, state.deleted_uuids)
+        self.assertIn(u_settings_mapped, state.deleted_uuids)
+        for protected_u in (u_ambig_live_att, u_ambig_del_att, u_conflict_del, u_substr_del, u_settings_conflict):
+            self.assertIn(protected_u, state.active_uuids)
+            self.assertNotIn(protected_u, state.deleted_uuids)
+            self.assertNotIn(protected_u, state.superseded_uuids)
+            self.assertNotIn(protected_u, reps[0].orphan_summary_ids)
+
+        old_ts = time.time() - 72 * 3600
+        for uid in (u_ambig_live_att, u_ambig_del_att, u_conflict_del, u_substr_del, u_settings_mapped, u_settings_conflict):
+            f = acp / "conversations" / f"{uid}.db"
+            f.write_bytes(b"Z" * 1024)
+            os.utime(f, (old_ts, old_ts))
+        _, reps2 = mod.build_plan(t, include_superseded=True, include_unknown=True, min_age_hours=24, skip_lsof=True)
+        by_id = {s.uuid: s for s in reps2[0].sessions}
+        self.assertEqual(by_id[u_settings_mapped].category, "DELETED")
+        for protected_u in (u_ambig_live_att, u_ambig_del_att, u_conflict_del, u_substr_del, u_settings_conflict):
+            self.assertEqual(by_id[protected_u].category, "ACTIVE")
+            self.assertFalse(by_id[protected_u].selected)
+
+        # (2) Wide-protection-only UUIDs (live Claude, ambiguous driver, outbox) must NEVER disarm Antigravity circuit breaker.
+        t_cb = self.root / "t_breaker_sep"
+        acps_cb, _ = make_fixture(t_cb, del_sizes=())
+        acp_cb = acps_cb[0]
+        db_cb = t_cb / "userdata" / "statev2.sqlite"
+        u_claude_live = "ffffffff-1111-1111-1111-000000000001"
+        u_outbox = "ffffffff-1111-1111-1111-000000000002"
+        c_cb = sqlite3.connect(db_cb)
+        c_cb.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET provider_thread_id=?, payload_json=? WHERE thread_id=?",
+            ("drifted:no-uuid", json.dumps({"driver": "antigravity", "renamedRef": "opaque"}), "t-act"),
+        )
+        c_cb.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            ("t-c-only", "Claude Live", "claudeAgent", "claudeAgent", None, None),
+        )
+        c_cb.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "t-c-only",
+                "claudeAgent",
+                "pt:c-only",
+                json.dumps({"driver": "claudeAgent", "nativeThreadRef": {"driver": "claudeAgent", "nativeId": u_claude_live}}),
+            ),
+        )
+        c_cb.execute(
+            "INSERT INTO orchestration_v2_effect_outbox VALUES (?,?,?)",
+            ("t-act", "pending", json.dumps({"nativeId": u_outbox})),
+        )
+        c_cb.commit()
+        c_cb.close()
+        for uid in (u_claude_live, u_outbox):
+            (acp_cb / "conversations" / f"{uid}.db").write_bytes(b"C" * 1024)
+        with self.assertRaises(mod.ContractError):
+            mod.build_plan(t_cb, include_superseded=True, include_unknown=False, min_age_hours=0, skip_lsof=True)
+
     def test_load_t3_state_uses_consistent_readonly_snapshot(self):
         t = self.root / "t_snapshot"
         make_fixture(t, del_sizes=())

@@ -1108,6 +1108,7 @@ class T3State:
     deleted_timestamps: Dict[str, Optional[float]]
     superseded_uuids: Dict[str, Tuple[str, str]]
     has_live_antigravity_threads: bool
+    antigravity_breaker_uuids: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     claude_active_heads: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
     claude_active_subagents: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     claude_pending_uuids: Dict[str, Tuple[str, str]] = field(default_factory=dict)
@@ -1436,6 +1437,131 @@ def parse_json_safe(raw: Optional[str]) -> dict:
         return {}
 
 
+_BUILTIN_INSTANCE_DRIVERS: Dict[str, str] = {
+    "antigravity": "antigravity",
+    "claudeagent": "claude",
+    "claude": "claude",
+    "pi": "pi",
+}
+
+
+def _canonical_driver(raw: Optional[str]) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    d = raw.strip().lower()
+    if not d:
+        return None
+    return _BUILTIN_INSTANCE_DRIVERS.get(d, d)
+
+
+def _load_settings_instance_drivers(userdata_dir: Optional[Path]) -> Dict[str, str]:
+    """Read explicit providerInstances -> canonical driver mappings from T3 userdata/settings.json."""
+    if userdata_dir is None:
+        return {}
+    settings_path = userdata_dir / "settings.json"
+    try:
+        raw = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    instances = raw.get("providerInstances")
+    if not isinstance(instances, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for inst_id, inst in instances.items():
+        if not isinstance(inst_id, str) or not inst_id.strip() or not isinstance(inst, dict):
+            continue
+        drv = _canonical_driver(inst.get("driver"))
+        if drv is not None:
+            out[inst_id.strip()] = drv
+    return out
+
+
+def _clean_instance_id(raw: Optional[object]) -> Optional[str]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            return s
+    return None
+
+
+def _resolve_row_driver(
+    tid: str,
+    provider_col: Optional[str],
+    payload: dict,
+    native_ref: Optional[object] = None,
+    *,
+    settings_drivers: Optional[Dict[str, str]] = None,
+    thread_inst_drivers: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> Tuple[Optional[str], bool]:
+    """Resolve canonical row driver strictly for deletion authority; returns (driver, is_conflict)."""
+    s_map = settings_drivers or {}
+    t_map = thread_inst_drivers or {}
+
+    top_drv = _canonical_driver(payload.get("driver"))
+    ref_drv = _canonical_driver(native_ref.get("driver")) if isinstance(native_ref, dict) else None
+    explicit_drvs = {d for d in (top_drv, ref_drv) if d is not None}
+    if len(explicit_drvs) > 1:
+        return None, True
+
+    pinst = _clean_instance_id(payload.get("providerInstanceId"))
+    col_p = _clean_instance_id(provider_col)
+    inst_keys: List[str] = []
+    for k in (pinst, col_p):
+        if k and k not in inst_keys:
+            inst_keys.append(k)
+
+    settings_drvs = {s_map[k] for k in inst_keys if k in s_map}
+    if len(settings_drvs) > 1:
+        return None, True
+    if explicit_drvs and settings_drvs and explicit_drvs != settings_drvs:
+        return None, True
+
+    if explicit_drvs:
+        drv = next(iter(explicit_drvs))
+        for k in inst_keys:
+            if k not in s_map:
+                builtin = _BUILTIN_INSTANCE_DRIVERS.get(k.lower())
+                if builtin is not None and builtin != drv:
+                    return None, True
+            known_t = t_map.get((tid, k))
+            if known_t and ("" in known_t or known_t != {drv}):
+                return None, True
+        return drv, False
+
+    def _resolve_inst(k: str) -> Tuple[Optional[str], bool]:
+        cands: Set[str] = set()
+        if k in s_map:
+            cands.add(s_map[k])
+        else:
+            builtin = _BUILTIN_INSTANCE_DRIVERS.get(k.lower())
+            if builtin is not None:
+                cands.add(builtin)
+        known_t = t_map.get((tid, k))
+        if known_t:
+            if "" in known_t:
+                return None, True
+            cands.update(known_t)
+        if len(cands) > 1:
+            return None, True
+        if len(cands) == 1:
+            return next(iter(cands)), False
+        return None, False
+
+    if pinst and col_p and pinst != col_p:
+        r1, c1 = _resolve_inst(pinst)
+        r2, c2 = _resolve_inst(col_p)
+        if c1 or c2:
+            return None, True
+        if r1 is not None and r2 is not None and r1 == r2:
+            return r1, False
+        return None, True
+    if inst_keys:
+        return _resolve_inst(inst_keys[0])
+    return None, False
+
+
 def is_antigravity_provider(provider: Optional[str], instance_id: Optional[str] = None) -> bool:
     return (provider or "").lower() == "antigravity" or "antigravity" in (instance_id or "").lower()
 
@@ -1455,22 +1581,6 @@ def _explicit_driver(payload: dict, native_ref: Optional[object] = None) -> Opti
         if isinstance(ref_driver, str) and ref_driver.strip():
             return ref_driver.strip().lower()
     return None
-
-
-def _is_antigravity_row(provider: Optional[str], payload: dict, native_ref: Optional[object] = None) -> bool:
-    """Prefer explicit driver fields so custom instanceIds do not misclassify in either direction."""
-    driver = _explicit_driver(payload, native_ref)
-    if driver is not None:
-        return driver == "antigravity"
-    return is_antigravity_provider(provider, payload.get("providerInstanceId"))
-
-
-def _is_claude_row(provider: Optional[str], payload: dict, native_ref: Optional[object] = None) -> bool:
-    """Prefer explicit driver fields when classifying Claude provider rows."""
-    driver = _explicit_driver(payload, native_ref)
-    if driver is not None:
-        return driver in ("claudeagent", "claude")
-    return is_claude_provider(provider, payload.get("providerInstanceId"))
 
 
 def format_bytes(num: int) -> str:
@@ -1689,10 +1799,15 @@ def is_later_ts(cand: Optional[float], current: Optional[float]) -> bool:
     return cand > current
 
 
-def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
+def _load_t3_state_conn(
+    conn: sqlite3.Connection,
+    settings_drivers: Optional[Dict[str, str]] = None,
+) -> T3State:
+    s_drivers = settings_drivers or {}
     live_threads: Dict[str, Tuple[str, Optional[str]]] = {}
     deleted_threads: Dict[str, Tuple[str, str]] = {}
     active_uuids: Dict[str, Tuple[str, str]] = {}
+    antigravity_breaker_uuids: Dict[str, Tuple[str, str]] = {}
     deleted_uuids: Dict[str, Tuple[str, str]] = {}
     deleted_timestamps: Dict[str, Optional[float]] = {}
     superseded_uuids: Dict[str, Tuple[str, str]] = {}
@@ -1704,6 +1819,20 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
     claude_deleted_uuids: Dict[str, Tuple[str, str]] = {}
     claude_deleted_timestamps: Dict[str, Optional[float]] = {}
     has_live_claude = False
+    # Same-thread confirmed instance -> canonical driver(s); "" sentinel marks a conflict.
+    thread_inst_drivers: Dict[Tuple[str, str], Set[str]] = {}
+
+    def record_thread_inst(
+        tid: str, provider_col: Optional[str], payload: dict, drv: Optional[str], conflict: bool, has_explicit: bool
+    ) -> None:
+        if not conflict and (not has_explicit or drv is None):
+            return
+        for raw_k in (payload.get("providerInstanceId"), provider_col):
+            k = _clean_instance_id(raw_k)
+            if not k:
+                continue
+            bucket = thread_inst_drivers.setdefault((tid, k), set())
+            bucket.add("" if conflict else (drv or ""))
 
     def mark(bucket: Dict[str, Tuple[str, str]], u: str, detail: str, title: str) -> None:
         if is_uuid(u) and u not in bucket:
@@ -1758,24 +1887,43 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
         payload = parse_json_safe(pjson)
         native_ref = payload.get("nativeThreadRef")
         native_id = native_ref.get("nativeId") if isinstance(native_ref, dict) else None
-        is_agy = _is_antigravity_row(provider, payload, native_ref)
-        is_claude = _is_claude_row(provider, payload, native_ref)
+        has_explicit = _explicit_driver(payload, native_ref) is not None
+        drv, conflict = _resolve_row_driver(
+            tid, provider, payload, native_ref, settings_drivers=s_drivers,
+        )
+        record_thread_inst(tid, provider, payload, drv, conflict, has_explicit)
+        is_agy = (not conflict) and (drv == "antigravity")
+        is_claude = (not conflict) and (drv == "claude")
         if tid in live_threads:
             title, archived_at = live_threads[tid]
             tag = "@note_archived" if archived_at else "@note_active"
-            if _explicit_driver(payload, native_ref) is not None:
+            if has_explicit:
                 live_threads_with_driver.add(tid)
             if is_agy or (provider or "").lower() == "antigravity":
                 has_live_agy = True
-            if is_claude:
+            if is_claude or (provider or "").lower() in ("claudeagent", "claude"):
                 has_live_claude = True
-                if is_uuid(native_id) and native_id not in claude_active_heads:
-                    claude_active_heads[native_id] = (tag, title, tid)
+            if is_claude and is_uuid(native_id) and native_id not in claude_active_heads:
+                claude_active_heads[native_id] = (tag, title, tid)
+            elif conflict and is_uuid(native_id):
+                mark(claude_pending_uuids, native_id, tag, title)
             mark(active_uuids, native_id, tag, title)
+            if is_agy:
+                mark(antigravity_breaker_uuids, native_id, tag, title)
             for u in extract_uuids((ptid or "") + " " + (pjson or ""), exclude=[tid]):
                 mark(active_uuids, u, tag, title)
-        elif tid in deleted_threads and (is_agy or is_claude):
+                if is_agy:
+                    mark(antigravity_breaker_uuids, u, tag, title)
+        elif tid in deleted_threads:
             title, deleted_at = deleted_threads[tid]
+            if conflict or drv is None:
+                mark(active_uuids, native_id, "@note_active", title)
+                mark(claude_pending_uuids, native_id, "@note_active", title)
+                if m := re.search(r"native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", ptid or ""):
+                    mark(active_uuids, m.group(1), "@note_active", title)
+                continue
+            if not (is_agy or is_claude):
+                continue
             if not title:
                 native_meta = payload.get("nativeMetadata")
                 meta_title = native_meta.get("title") if isinstance(native_meta, dict) else None
@@ -1791,14 +1939,19 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
                     mark_deleted(m.group(1), detail, title, deleted_at)
             if is_claude and is_uuid(native_id):
                 mark_claude_deleted(native_id, detail, title, deleted_at)
+        else:
+            # Orphan provider_threads row with no matching thread row: protect only.
+            mark(active_uuids, native_id, "@note_active", "")
+            mark(claude_pending_uuids, native_id, "@note_active", "")
 
     if not has_live_agy or not has_live_claude:
         for tid, (dprov, pinst) in live_thread_hints.items():
             if tid in live_threads_with_driver:
                 continue
-            if not has_live_agy and is_antigravity_provider(dprov, pinst):
+            mapped = s_drivers.get(_clean_instance_id(pinst) or "") or s_drivers.get(_clean_instance_id(dprov) or "")
+            if not has_live_agy and (mapped == "antigravity" or (mapped is None and is_antigravity_provider(dprov, pinst))):
                 has_live_agy = True
-            if not has_live_claude and is_claude_provider(dprov, pinst):
+            if not has_live_claude and (mapped == "claude" or (mapped is None and is_claude_provider(dprov, pinst))):
                 has_live_claude = True
 
     for tid, recovered_title in recovered_deleted_titles.items():
@@ -1811,8 +1964,13 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
         "SELECT thread_id, provider, payload_json FROM orchestration_v2_projection_subagents"
     ):
         payload = parse_json_safe(pjson)
-        is_agy = _is_antigravity_row(provider, payload)
-        is_claude = _is_claude_row(provider, payload)
+        has_explicit = _explicit_driver(payload) is not None
+        drv, conflict = _resolve_row_driver(
+            tid, provider, payload, None, settings_drivers=s_drivers,
+        )
+        record_thread_inst(tid, provider, payload, drv, conflict, has_explicit)
+        is_agy = (not conflict) and (drv == "antigravity")
+        is_claude = (not conflict) and (drv == "claude")
         if tid in live_threads:
             title, _ = live_threads[tid]
             for u in extract_uuids(pjson, exclude=[tid]):
@@ -1823,14 +1981,28 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
             if is_claude:
                 for key in ("childSessionId", "nativeThreadId"):
                     mark(claude_active_subagents, payload.get(key), "@note_subagent", title)
-        elif tid in deleted_threads and (is_agy or is_claude):
+            elif conflict or drv is None:
+                for key in ("childSessionId", "nativeThreadId"):
+                    mark(claude_pending_uuids, payload.get(key), "@note_subagent", title)
+        elif tid in deleted_threads:
             title, deleted_at = deleted_threads[tid]
+            if conflict or drv is None:
+                for key in ("childSessionId", "nativeThreadId"):
+                    mark(active_uuids, payload.get(key), "@note_subagent", title)
+                    mark(claude_pending_uuids, payload.get(key), "@note_subagent", title)
+                continue
+            if not (is_agy or is_claude):
+                continue
             for key in ("childSessionId", "nativeThreadId"):
                 if is_uuid(payload.get(key)):
                     if is_agy:
                         mark_deleted(payload[key], "@note_del_subagent", title, deleted_at)
                     if is_claude:
                         mark_claude_deleted(payload[key], "@note_del_subagent", title, deleted_at)
+        else:
+            for key in ("childSessionId", "nativeThreadId"):
+                mark(active_uuids, payload.get(key), "@note_subagent", "")
+                mark(claude_pending_uuids, payload.get(key), "@note_subagent", "")
 
     h_ph = ",".join("?" for _ in TERMINAL_HANDOFF_STATUSES)
     for tid, status, pjson in cur.execute(
@@ -1875,23 +2047,46 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
         native_tid = payload.get("nativeThreadId")
         if not is_uuid(native_tid):
             continue
-        is_claude = _is_claude_row(provider, payload)
+        drv, conflict = _resolve_row_driver(
+            tid, provider, payload, None,
+            settings_drivers=s_drivers, thread_inst_drivers=thread_inst_drivers,
+        )
+        is_agy = (not conflict) and (drv == "antigravity")
+        is_claude = (not conflict) and (drv == "claude")
         if tid in live_threads:
-            run_id = payload.get("runId")
-            if isinstance(run_id, str) and (tid, run_id) in active_native_subagent_runs:
-                mark(active_uuids, native_tid, "@note_subagent", live_threads[tid][0])
-            elif native_tid not in active_uuids:
-                mark(superseded_uuids, native_tid, "@note_super", live_threads[tid][0])
-            if is_claude and native_tid not in claude_active_heads:
-                entries = claude_live_attempts.setdefault(native_tid, [])
-                if not any(t0 == tid for t0, _ in entries):
-                    entries.append((tid, live_threads[tid][0]))
+            title = live_threads[tid][0]
+            if conflict or drv is None:
+                mark(active_uuids, native_tid, "@note_active", title)
+                mark(claude_pending_uuids, native_tid, "@note_active", title)
+            elif is_agy:
+                run_id = payload.get("runId")
+                if isinstance(run_id, str) and (tid, run_id) in active_native_subagent_runs:
+                    mark(active_uuids, native_tid, "@note_subagent", title)
+                elif native_tid not in active_uuids:
+                    mark(superseded_uuids, native_tid, "@note_super", title)
+            elif is_claude:
+                mark(active_uuids, native_tid, "@note_active", title)
+                if native_tid not in claude_active_heads:
+                    entries = claude_live_attempts.setdefault(native_tid, [])
+                    if not any(t0 == tid for t0, _ in entries):
+                        entries.append((tid, title))
+            else:
+                # Confirmed non-Antigravity/non-Claude live attempt: protect in wide set only.
+                mark(active_uuids, native_tid, "@note_active", title)
         elif tid in deleted_threads:
             title, deleted_at = deleted_threads[tid]
+            if conflict or drv is None:
+                mark(active_uuids, native_tid, "@note_active", title)
+                mark(claude_pending_uuids, native_tid, "@note_active", title)
+                continue
             detail = f"@note_deleted_on:{format_deleted_date(deleted_at)}"
-            mark_deleted(native_tid, detail, title, deleted_at)
-            if is_claude:
+            if is_agy:
+                mark_deleted(native_tid, detail, title, deleted_at)
+            elif is_claude:
                 mark_claude_deleted(native_tid, detail, title, deleted_at)
+        else:
+            mark(active_uuids, native_tid, "@note_active", "")
+            mark(claude_pending_uuids, native_tid, "@note_active", "")
 
     env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     mark(active_uuids, env_conv, "@note_cur_env", "")
@@ -1916,6 +2111,7 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
 
     return T3State(
         active_uuids, deleted_uuids, deleted_timestamps, superseded_uuids, has_live_agy,
+        antigravity_breaker_uuids=antigravity_breaker_uuids,
         claude_active_heads=claude_active_heads,
         claude_active_subagents=claude_active_subagents,
         claude_pending_uuids=claude_pending_uuids,
@@ -1927,11 +2123,12 @@ def _load_t3_state_conn(conn: sqlite3.Connection) -> T3State:
 
 
 def load_t3_state(db_path: Path) -> T3State:
+    settings_drivers = _load_settings_instance_drivers(db_path.parent)
     conn = open_readonly_sqlite(db_path)
     try:
         # Hold one read-only snapshot across all table queries while T3 may write concurrently.
         conn.execute("BEGIN")
-        return _load_t3_state_conn(conn)
+        return _load_t3_state_conn(conn, settings_drivers=settings_drivers)
     finally:
         conn.close()
 
@@ -1939,11 +2136,12 @@ def load_t3_state(db_path: Path) -> T3State:
 def _open_verified_t3_state(userdata_dir: Path) -> Tuple[Path, T3State]:
     """Verify T3 schema contract and load its state snapshot over one read-only connection."""
     db_path = _find_state_db(userdata_dir)
+    settings_drivers = _load_settings_instance_drivers(userdata_dir)
     conn = open_readonly_sqlite(db_path)
     try:
         conn.execute("BEGIN")
         _verify_t3_schema(conn, db_path)
-        return db_path, _load_t3_state_conn(conn)
+        return db_path, _load_t3_state_conn(conn, settings_drivers=settings_drivers)
     finally:
         conn.close()
 
@@ -4293,8 +4491,8 @@ def build_plan(
         min_age_secs = max(0.0, min_age_hours) * 3600.0
         reports: List[ProfileReport] = []
         total_disk_sessions = 0
-        # Env fallback and subagent-only hits must never satisfy the global whitelist breaker on their own.
-        t3_seeds = {u: v for u, v in state.active_uuids.items() if v[0] not in ("@note_cur_env", "@note_subagent")}
+        # Only confirmed live Antigravity provider_threads rows may satisfy the Antigravity whitelist breaker.
+        t3_seeds = dict(state.antigravity_breaker_uuids)
         active_match = False
 
         focused_data: List[dict] = []
