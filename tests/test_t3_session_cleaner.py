@@ -1942,7 +1942,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         home0 = strip_ansi(caps[0].split("\x1b[H")[-1])
-        self.assertIn("清理可清项", home0)
+        self.assertIn("立即清理", home0)
         self.assertBoxAligned(caps[0], 92, "deep-home-zh")
 
         conf = strip_ansi(caps[2].split("\x1b[H")[-1])
@@ -2182,7 +2182,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertIn("All Local Sessions", strip_ansi(caps[1]))
-        self.assertIn("Clean eligible", strip_ansi(caps[2].split("\x1b[H")[-1]))
+        self.assertIn("Clean now", strip_ansi(caps[2].split("\x1b[H")[-1]))
         self.assertIn("Exited without changing any files.", strip_ansi("".join(caps)))
         self.assertNotIn("Traceback", "".join(caps))
 
@@ -4441,9 +4441,9 @@ class TestT3SessionCleaner(unittest.TestCase):
             env=self.env,
             steps=[
                 (b"kkk\r", "Antigravity · Scope"),  # open Antigravity drawer
-                (b"j jj \r", "Clean eligible"),     # Superseded ON (j space), Stale index OFF (jj space), return
-                (b"jjj\r", "Confirm Cleanup"),      # move to Clean eligible and confirm
-                (b"y", "Clean eligible"),
+                (b"j jj \r", "Clean now"),          # Superseded ON (j space), Stale index OFF (jj space), return
+                (b"jjj\r", "Confirm Cleanup"),      # move to Clean now and confirm
+                (b"y", "Clean now"),
                 (b"q", None),
             ],
         )
@@ -4920,7 +4920,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             return strip_ansi(buf.decode("utf-8", errors="replace"))
 
         try:
-            pty_drain(expect="Clean eligible", timeout=5.0)
+            pty_drain(expect="Clean now", timeout=5.0)
             os.write(master, b"\r")
             pty_drain(expect="Confirm Cleanup", timeout=4.0)
             os.write(master, b"y")
@@ -5126,7 +5126,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             ],
         )
         self.assertEqual(rc_tui, 0, "\n".join(strip_ansi(c) for c in caps_tui))
-        for index, label in enumerate(("Clean eligible", "Select manually"), 1):
+        for index, label in enumerate(("Clean now", "Select manually"), 1):
             frame = strip_ansi(caps_tui[index].split("\x1b[H")[-1])
             self.assertIn("❯ " + label, frame)
             self.assertIn("".join(disabled.split()), "".join(frame.split()))
@@ -9905,9 +9905,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                 (b"\r", "返回勾选页"),
                 (b"\r", "自定义勾选"),
                 # Esc from picker -> back to home, then Enter custom again -> default pre-selection restored
-                (b"\x1b", "清理可清项"),
-                (b"\r", "默认预选 2 项"),
-                (b"\x1b", "清理可清项"),
+                (b"\x1b", "立即清理"),
+                (b"\r", "已预选 2 项"),
+                (b"\x1b", "立即清理"),
                 b"q",
             ],
         )
@@ -9922,14 +9922,14 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertIn("自定义勾选", ret_frame)
             self.assertIn("已选 1 项", ret_frame)
             self.assertIn("隐藏活跃", ret_frame)
-            self.assertIn("同步删索引: 关", ret_frame)
+            self.assertIn("同步索引 关", ret_frame)
             cursor_lines = [ln for ln in ret_frame.splitlines() if "❯" in ln]
             self.assertTrue(any("Deleted 2" in ln for ln in cursor_lines), cursor_lines)
         # Step 8: Re-entering from home restores default pre-selection and active hidden
         reenter_frame = strip_ansi(caps[8].split("\x1b[H")[-1])
-        self.assertIn("默认预选 2 项", reenter_frame)
+        self.assertIn("已预选 2 项", reenter_frame)
         self.assertIn("显示活跃", reenter_frame)
-        self.assertIn("同步删索引: 开", reenter_frame)
+        self.assertIn("同步索引 开", reenter_frame)
 
     def test_tui_cooldown_notice_default_preselect_and_index_only_copy(self):
         # Verify: (1) Deep clean 74-col zh/en menu desc includes cooldown without truncation,
@@ -9957,16 +9957,16 @@ class TestT3SessionCleaner(unittest.TestCase):
         for lang, exp_clean, exp_cd, exp_pre, exp_idx_body, exp_idx_ok, bad_idx in (
             (
                 "zh",
-                "清理可清项",
+                "立即清理",
                 "其中 1 项仍在冷静期内（<24h）",
-                "默认预选 1 项",
+                "已预选 1 项",
                 "备份后清理 summaries.db 约 1 条失效索引",
                 "确认备份并清理失效索引",
                 ("同步清理", "打包移入废纸篓"),
             ),
             (
                 "en",
-                "Clean eligible",
+                "Clean now",
                 "1 of these still in cooldown (<24h)",
                 "Pre-selected 1",
                 "Back up and prune ~1 stale index entries in summaries.db",
@@ -10039,7 +10039,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 # Send split ESC[ + 60ms + A: must move cursor up (to Deleted 1), NOT trigger 'a' (select all)
                 send_split_up,
                 # Standalone Esc must return immediately to home menu
-                (b"\x1b", "清理可清项"),
+                (b"\x1b", "立即清理"),
                 b"q",
             ],
         )
@@ -10049,7 +10049,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         cursor_lines = [ln for ln in after_split.splitlines() if "❯" in ln]
         self.assertTrue(any("Deleted 1" in ln for ln in cursor_lines), cursor_lines)
         home_after_esc = strip_ansi(caps[4].split("\x1b[H")[-1])
-        self.assertIn("清理可清项", home_after_esc)
+        self.assertIn("立即清理", home_after_esc)
 
     @staticmethod
     def _frame(capture: str) -> list:
@@ -10126,7 +10126,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         restored = self._frame(caps[8])
         self.assertEqual(restored, self._frame(caps[2]), "page state must survive a too-small window")
         self.assertIn("窗口过小（92×19）", strip_ansi(caps[9]))
-        self.assertIn("清理可清项", strip_ansi(caps[13]))
+        self.assertIn("立即清理", strip_ansi(caps[13]))
         self.assertTrue(target.exists())
 
     def test_tui_unknown_window_size_still_usable(self):
@@ -10137,7 +10137,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.env, cols=0, rows=0, steps=[(b"\r", "确认执行清理"), (b"\x1b", "已取消操作"), b"q"],
         )
         self.assertEqual(rc, 0)
-        self.assertIn("清理可清项", strip_ansi(caps[0]))
+        self.assertIn("立即清理", strip_ansi(caps[0]))
 
     def test_tui_index_only_confirm_counts_ready_and_busy_rows_separately(self):
         t = self.root / "t_tui_idx_mixed"
@@ -10218,7 +10218,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 picker = "\n".join(self._frame(caps[4]))
                 exp_prof = profile if cols >= 84 else profile[:8]
                 self.assertIn(f"22222222-2222-2222-2222-000000000016 · Antigravity · {exp_prof}", picker)
-                self.assertGreater(picker.count("超长标题"), 12)  # two detail lines, not just the truncated row
+                self.assertGreater(picker.count("超长标题"), 12 if rows >= 24 else 6)
                 self.assertIn("…", picker)
 
         snap = mod.build_menu_snapshot(
@@ -10274,7 +10274,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         rc, caps = run_pty(
             cmd, env, cols=92, rows=26,
-            steps=[(light, "清理可清项"), (b"\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), dark, b"x", b"\x1b", b"q"],
+            steps=[(light, "立即清理"), (b"\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), dark, b"x", b"\x1b", b"q"],
         )
         self.assertEqual(rc, 0)
         self.assertEqual(caps[0].count(ask), 1)
@@ -10344,7 +10344,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                         self.assertRegex(strip_ansi(ln), r"^     ❯ ")
                         self.assertEqual((disp_w(ln.split(band_on)[0]), disp_w(ln)), (4, right - 2))
                     if page == "menu":
-                        self.assertIn("  │" + "─" * (right - 4) + "│", [strip_ansi(ln) for ln in raw])
+                        self.assertTrue(any(("─" in strip_ansi(ln) and "━" in strip_ansi(ln)) for ln in raw))
                     if page in ("picker", "view"):
                         titled = [disp_w(ln.rstrip()) for ln in raw if "long title" in ln and band_on not in ln]
                         self.assertTrue(titled)

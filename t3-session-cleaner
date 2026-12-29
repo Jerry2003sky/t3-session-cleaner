@@ -232,7 +232,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "status_empty": "暂无本地会话",
         "bar_inactive": "非活跃 {pct}",
         "m_del_old": "已删对话",
-        "m_super": "旧版会话",
+        "m_super": "旧版",
         "m_unknown": "未关联",
         "m_index": "失效索引",
         "idx_busy": "agy 运行中",
@@ -289,7 +289,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_deleted": "保留压缩旧代",
         "auto_claude_desc_all": "已删对话与压缩旧代",
         "scope_claude_del_desc": "清理 T3 产生的已删 Claude 对话及历史 attempt",
-        "scope_claude_super_desc": "清理活跃线程压缩旧代（留近 1 代缓冲，固定 24h）",
+        "scope_claude_super_desc": "活跃线程压缩旧代（留近 1 代缓冲，固定 24h；勾选页按 b 查看缓冲）",
         "auto_dirty": "有未保存的修改",
         "auto_save_on": "开启自动清理",
         "auto_save": "保存修改",
@@ -342,6 +342,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_next": "下一步",
         "k_quick_y": "快捷确认",
         "k_toggle": "勾选",
+        "k_apply": "应用",
+        "k_discard": "放弃",
         "k_all_del": "全选已删",
         "k_none": "清空",
         "k_show_act": "显示活跃",
@@ -364,15 +366,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_refreshed": "已重新扫描磁盘与运行状态。",
         "notice_refresh_err": "刷新失败：{err}",
         "v_custom_title": "自定义勾选",
-        "v_custom_selected": "已选 {n} 项 ({sz})",
-        "v_custom_default_selected": "默认预选 {n} 项 ({sz}) · 按 n 清空",
-        "v_custom_idx_on": "同步删索引: 开 ({n})",
-        "v_custom_idx_off": "同步删索引: 关 ({n})",
-        "v_custom_idx_busy": "同步删索引: agy 运行中",
-        "v_custom_idx_unverified": "同步删索引: 无法确认状态",
-        "v_custom_idx_staging": "同步删索引: 暂存阻断",
-        "v_custom_idx_staging_err": "同步删索引: 暂存异常",
-        "v_custom_idx_read_err": "同步删索引: 索引异常",
+        "v_custom_selected": "已选 {n} 项 · {sz}",
+        "v_custom_default_selected": "已预选 {n} 项 · {sz}",
+        "v_custom_idx_lbl": "同步索引",
+        "v_custom_idx_busy": "同步索引 · agy 运行中",
+        "v_custom_idx_unverified": "同步索引 · 无法确认状态",
+        "v_custom_idx_staging": "同步索引 · 暂存阻断",
+        "v_custom_idx_staging_err": "同步索引 · 暂存异常",
+        "v_custom_idx_read_err": "同步索引 · 索引异常",
         "v_custom_empty": "当前没有可勾选会话，按 s 可查看活跃会话",
         "v_custom_empty_buf": "当前没有可勾选会话，按 b 可显示 {n} 个回滚缓冲",
         "v_details_title": "全部本地会话",
@@ -583,30 +584,35 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "confirm_pi_del": "Pi 已删会话移入废纸篓后将无法在 Pi 中直接恢复，直到运行包内 restore.sh。",
         "cli_meta_parallel": "冷静期 {h}h · 已启用：{enabled}",
         "cli_enabled_none": "无",
-        "act_clean": "清理可清项",
-        "act_clean_desc": "按已启用 Provider 范围清理",
-        "act_clean_desc_idx": "按范围清理并同步失效索引",
-        "act_clean_desc_idx_only": "移除 summaries.db 失效索引",
-        "act_clean_empty_desc": "请先在上方按 Space 启用 Provider",
+        "act_clean": "立即清理",
+        "act_clean_desc": "清理上方已启用的范围",
+        "act_clean_desc_idx": "清理上方范围，含失效索引",
+        "act_clean_desc_idx_only": "仅清理失效索引",
+        "act_clean_empty_desc": "请先启用 Provider 并选择范围",
+        "home_prov_hint": "配置 Provider",
+        "home_not_scanned": "未扫描",
+        "home_enable_hint": "请启用 Provider",
+        "prov_off_short": "未启用",
         "prov_off_hint": "未启用 · Space 开启",
         "prov_cli_disabled": "已由命令行停用",
         "prov_blocked_short": "⚠ 不可用",
         "prov_clean_short": "已干净",
         "prov_idx_only_stat": "{n} 条索引",
-        "prov_enabled_short": "已启用",
         "prov_scope_empty": "未选范围",
         "drawer_title": "{name} · 清理范围",
-        "drawer_sub": "Space 开关 · Enter 返回",
-        "drawer_note_agy": "关闭「已删对话」可仅清理失效索引；关闭「失效索引」清理会话时仍默认同步本次对应行（确认页可按 p 开关）。",
-        "drawer_note_claude": "回滚缓冲默认受保护，如需清理请进「自定义勾选…」按 b 显示。",
-        "drawer_note_pi": "旧版为 T3 回滚目标永久受保护；Pi 强制 24 小时冷静期保护。",
+        "drawer_selected_cnt": "已选 {n} / {total}",
+        "drawer_not_scanned": "未扫描",
+        "drawer_disabled_hint": "此 Provider 当前未启用，返回后按 Space 开启。",
+        "drawer_desc_agy_del": "超过冷静期的已删对话；关闭此项可仅清理失效索引",
+        "drawer_desc_agy_idx": "清理既有失效索引（agy 运行时跳过）；关闭后清会话仍默认同步对应行",
+        "drawer_desc_pi_del": "纯 T3 已删对话（强制 24h 冷静期；旧版为 T3 回滚目标永久受保护）",
         "drawer_ready_stat": "就绪 {n}",
         "drawer_cool_stat": "冷静期 {n}",
         "drawer_busy_stat": "占用 {n}",
         "drawer_none_stat": "0 项",
         "drawer_empty_warn": "当前未勾选任何范围，返回后该 Provider 将无可执行项。",
         "k_prov_toggle": "启停",
-        "k_prov_scope": "配置范围",
+        "k_prov_scope": "范围",
         "stage_provider_scan": "正在扫描 {name} 会话…",
         "notice_no_clean": "当前已启用范围内没有可清理的项目。",
         "notice_enable_provider": "请先在上方选中 Provider 并按 Space 启用及配置范围。",
@@ -622,7 +628,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_err_no_scope": "请至少启用一个 Provider，并确保每个已启用的 Provider 至少勾选一项范围。",
         "bar_reclaimable_scope": "可释放",
         "auto_del_desc": "超过冷静期的已删对话",
-        "auto_pi_del_desc": "纯 T3 已删对话（强制 24h 保护）",
     },
     "en": {
         "app_sub": "T3 Session Cleanup",
@@ -693,7 +698,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_deleted": "Keeps old compaction forks",
         "auto_claude_desc_all": "Deleted chats and old forks",
         "scope_claude_del_desc": "Clean T3-created deleted Claude chats & historical attempts",
-        "scope_claude_super_desc": "Clean live-thread compaction forks (K=1 buffer, fixed 24h)",
+        "scope_claude_super_desc": "Live-thread compaction forks (K=1 buffer, fixed 24h; press b in Select to inspect)",
         "auto_dirty": "Unsaved changes",
         "auto_save_on": "Turn on auto clean",
         "auto_save": "Save changes",
@@ -746,6 +751,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_next": "Next",
         "k_quick_y": "Quick yes",
         "k_toggle": "Toggle",
+        "k_apply": "Apply",
+        "k_discard": "Discard",
         "k_all_del": "All deleted",
         "k_none": "Clear",
         "k_show_act": "Show active",
@@ -753,7 +760,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_show_buf": "Show buffers",
         "k_hide_buf": "Hide buffers",
         "k_idx": "Index",
-        "k_refresh": "Refresh",
+        "k_refresh": "Rescan",
         "k_lang": "中文",
         "k_back": "Back",
         "k_quit": "Quit",
@@ -768,15 +775,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_refreshed": "Rescanned disk and process status.",
         "notice_refresh_err": "Refresh failed: {err}",
         "v_custom_title": "Select Sessions",
-        "v_custom_selected": "Selected {n} ({sz})",
-        "v_custom_default_selected": "Pre-selected {n} ({sz}) · n clear",
-        "v_custom_idx_on": "Sync index: ON ({n})",
-        "v_custom_idx_off": "Sync index: OFF ({n})",
-        "v_custom_idx_busy": "Sync index: agy running",
-        "v_custom_idx_unverified": "Sync index: unverified",
-        "v_custom_idx_staging": "Sync index: staging",
-        "v_custom_idx_staging_err": "Sync index: staging error",
-        "v_custom_idx_read_err": "Sync index: read error",
+        "v_custom_selected": "Selected {n} · {sz}",
+        "v_custom_default_selected": "Pre-selected {n} · {sz}",
+        "v_custom_idx_lbl": "Sync index",
+        "v_custom_idx_busy": "Sync index · agy running",
+        "v_custom_idx_unverified": "Sync index · unverified",
+        "v_custom_idx_staging": "Sync index · staging",
+        "v_custom_idx_staging_err": "Sync index · staging error",
+        "v_custom_idx_read_err": "Sync index · read error",
         "v_custom_empty": "No selectable sessions. Press s to view active sessions.",
         "v_custom_empty_buf": "No selectable sessions. Press b to show {n} rollback buffer(s).",
         "v_details_title": "All Local Sessions",
@@ -821,7 +827,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "b_active": "Active",
         "b_buffer": "Buffer",
         "b_deleted": "Deleted",
-        "b_super": "Previous",
+        "b_super": "Superseded",
         "b_unknown": "Unlinked",
         "b_locked": "Locked",
         "b_trash": "Trash",
@@ -931,9 +937,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "confirm_trash_prompt": "  Move bundled folder to Trash? [y/N]: ",
         "confirm_prune_prompt": "  Back up and prune stale index entries? [y/N]: ",
         "cancelled": "Cancelled. No files changed.",
-        "upd_checking": "Checking latest GitHub release...",
+        "upd_checking": "Checking latest GitHub release…",
         "upd_up_to_date": "Already up to date: v{cur} (latest release: v{latest}).",
-        "upd_downloading": "Found v{latest} (current v{cur}); downloading and verifying SHA-256...",
+        "upd_downloading": "Found v{latest} (current v{cur}); downloading and verifying SHA-256…",
         "upd_done": "Updated to v{latest}: {path} (SHA-256 verified)",
         "upd_err_symlink": "Refusing to overwrite symlink ({path}); update via your original install method.",
         "upd_err_git": "Detected a Git checkout ({path}); run 'git pull' to update instead.",
@@ -987,23 +993,28 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "confirm_pi_del": "Deleted Pi sessions cannot be resumed in Pi until restored via restore.sh.",
         "cli_meta_parallel": "Cooldown {h}h · Enabled: {enabled}",
         "cli_enabled_none": "none",
-        "act_clean": "Clean eligible",
-        "act_clean_desc": "Clean enabled providers' scopes",
-        "act_clean_desc_idx": "Clean scopes & prune stale index",
-        "act_clean_desc_idx_only": "Prune stale summaries.db index",
-        "act_clean_empty_desc": "Press Space above to enable a provider",
+        "act_clean": "Clean now",
+        "act_clean_desc": "Scopes enabled above",
+        "act_clean_desc_idx": "Scopes above + stale index",
+        "act_clean_desc_idx_only": "Stale index only",
+        "act_clean_empty_desc": "Enable a provider first",
+        "home_prov_hint": "Configure providers",
+        "home_not_scanned": "Not scanned",
+        "home_enable_hint": "Enable a provider",
+        "prov_off_short": "Off",
         "prov_off_hint": "Off · Space to enable",
         "prov_cli_disabled": "Disabled via CLI",
         "prov_blocked_short": "⚠ Blocked",
         "prov_clean_short": "Clean",
         "prov_idx_only_stat": "{n} idx",
-        "prov_enabled_short": "Enabled",
         "prov_scope_empty": "No scope",
         "drawer_title": "{name} · Scope",
-        "drawer_sub": "Space toggle · Enter done",
-        "drawer_note_agy": "Turn off Deleted for index-only prune; with Index off, cleaning sessions still syncs their rows (toggle p on confirm).",
-        "drawer_note_claude": "Rollback buffers stay protected; press b in Select manually to inspect them.",
-        "drawer_note_pi": "Superseded Pi files are protected rollback targets; Pi enforces a mandatory 24h cooldown.",
+        "drawer_selected_cnt": "{n} of {total} selected",
+        "drawer_not_scanned": "Not scanned",
+        "drawer_disabled_hint": "Provider is disabled; press Space on Home to enable.",
+        "drawer_desc_agy_del": "Deleted threads past cooldown; turn off for index-only prune",
+        "drawer_desc_agy_idx": "Prune stale index rows (skipped if agy runs); session cleanup still syncs matching rows",
+        "drawer_desc_pi_del": "Pure T3 deleted chats (24h floor; superseded Pi files are protected rollback targets)",
         "drawer_ready_stat": "{n} ready",
         "drawer_cool_stat": "{n} cooldown",
         "drawer_busy_stat": "{n} busy",
@@ -1026,7 +1037,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_err_no_scope": "Enable at least one provider and keep at least one scope selected per enabled provider.",
         "bar_reclaimable_scope": "Reclaimable",
         "auto_del_desc": "Deleted threads past cooldown",
-        "auto_pi_del_desc": "Pure T3 deleted chats (fixed 24h floor)",
     },
 }
 
@@ -1509,16 +1519,16 @@ class Style:
     """Muted 256-color palette (no harsh reverse-video white blocks)."""
 
     _CODES = {
-        "soft": "38;5;251", "hi": "1;38;5;255", "dim": "38;5;242",
+        "soft": "38;5;251", "hi": "1;38;5;255", "dim": "38;5;244",
         "border": "38;5;239", "subtle": "38;5;247", "accent": "38;5;111",
         "accent_bold": "1;38;5;117", "green": "38;5;114", "yellow": "38;5;221", "orange": "38;5;173",
-        "cyan": "38;5;116", "bold_cyan": "1;38;5;117", "lavender": "38;5;141",
+        "cyan": "38;5;73", "bold_cyan": "1;38;5;117", "lavender": "38;5;141",
         "red": "38;5;203", "bold_red": "1;38;5;203", "bar": "48;5;236",
     }
     _LIGHT_CODES = {
         "soft": "38;5;238", "hi": "1;38;5;232", "dim": "38;5;243",
         "border": "38;5;250", "subtle": "38;5;240", "accent": "38;5;25",
-        "accent_bold": "1;38;5;25", "green": "38;5;28", "yellow": "38;5;94", "orange": "38;5;166",
+        "accent_bold": "1;38;5;25", "green": "38;5;28", "yellow": "38;5;94", "orange": "38;5;131",
         "cyan": "38;5;30", "bold_cyan": "1;38;5;24", "lavender": "38;5;97",
         "red": "38;5;160", "bold_red": "1;38;5;160", "bar": "48;5;254",
     }
@@ -1529,6 +1539,13 @@ class Style:
 
     def wrap(self, code: str, text: str) -> str:
         return f"\x1b[{code}m{text}\x1b[0m" if (self.enabled and text) else text
+
+    def bold_color(self, name: str, text: str) -> str:
+        palette = self._LIGHT_CODES if Style.light else self._CODES
+        code = palette.get(name, palette["subtle"])
+        if not code.startswith("1;"):
+            code = "1;" + code
+        return self.wrap(code, text)
 
     def __getattr__(self, name: str):
         code = (self._LIGHT_CODES if Style.light else self._CODES).get(name)
@@ -1603,7 +1620,12 @@ def box_top(st: Style, inner_w: int, left: str = "", right: str = "") -> str:
     return f"  {st.border('╭─')} {left} {st.border('─' * fill + '╮')}"
 
 
-def box_bottom(st: Style, inner_w: int, margin: str = "  ") -> str:
+def box_bottom(st: Style, inner_w: int, margin: str = "  ", right: str = "") -> str:
+    if right:
+        rw = display_width(right)
+        fill = inner_w - rw - 3
+        if fill >= 4:
+            return f"{margin}{st.border('╰' + '─' * fill)} {right} {st.border('─╯')}"
     return margin + st.border("╰" + "─" * inner_w + "╯")
 
 
@@ -1627,12 +1649,47 @@ def box_divider(st: Style, inner_w: int, margin: str = "  ") -> str:
 
 
 def box_focus_row(st: Style, content: str, inner_w: int, *, focused: bool, margin: str = "  ") -> str:
-    body_w = inner_w - 4
-    gap = max(0, body_w - display_width(content))
+    """Focusable card row aligned to the outer menu row_bar grid (1-cell side margin inside box)."""
+    row_w = inner_w - 6
+    gap = max(0, row_w - display_width(content))
     if focused:
-        padded = f"{st.accent_bold('❯')} {content}" + (" " * (gap + 2))
-        return margin + st.border("│") + row_bar(st, padded, inner_w) + st.border("│")
-    return margin + st.border("│") + "  " + content + (" " * gap) + "  " + st.border("│")
+        padded = f" {st.accent_bold('❯')} {content}" + (" " * (gap + 1))
+        return margin + st.border("│") + " " + row_bar(st, padded, inner_w - 2) + " " + st.border("│")
+    return margin + st.border("│") + "    " + content + (" " * gap) + "  " + st.border("│")
+
+
+def format_section_rule(
+    st: Style, title: str, total_w: int, *, margin: str = "     ", right: str = ""
+) -> str:
+    """Section header rule: '── Title ────────── Right' aligned to total_w."""
+    avail = max(12, total_w - display_width(margin))
+    prefix = f"{st.border('──')} {title}"
+    pw = display_width(prefix)
+    if right:
+        rw = display_width(right)
+        fill = avail - pw - rw - 2
+        if fill >= 2:
+            return f"{margin}{prefix} {st.border('─' * fill)} {right}"
+        max_t = max(4, avail - rw - 7)
+        prefix = f"{st.border('──')} {st.hi(truncate_width(strip_ansi(title), max_t))}"
+        fill = max(1, avail - display_width(prefix) - rw - 2)
+        return f"{margin}{prefix} {st.border('─' * fill)} {right}"
+    fill = max(2, avail - pw - 1)
+    return f"{margin}{prefix} {st.border('─' * fill)}"
+
+
+def render_reclaim_bar(st: Style, bar_w: int, reclaimable: int, total: int) -> str:
+    """Two-segment bar: thin border hairline (retained) + thick accent bar (reclaimable)."""
+    if bar_w <= 0:
+        return ""
+    if total <= 0 or reclaimable <= 0:
+        return st.border("─" * bar_w)
+    if reclaimable >= total:
+        return st.accent("━" * bar_w)
+    usable = max(2, bar_w - 1)
+    rw = max(1, min(usable - 1, round(usable * reclaimable / total)))
+    lw = usable - rw
+    return st.border("─" * lw) + " " + st.accent("━" * rw)
 
 
 def render_storage_bar(st: Style, bar_w: int, segments: Sequence[Tuple[int, Callable[[str], str]]]) -> str:
@@ -1657,24 +1714,33 @@ def render_storage_bar(st: Style, bar_w: int, segments: Sequence[Tuple[int, Call
 def format_footer_lines(
     st: Style, pairs: Sequence[Tuple[str, str]], max_w: int, margin: str = "  "
 ) -> List[str]:
-    sep = st.border("  ·  ")
     avail = max(24, max_w - 2 - display_width(margin))
-    lines: List[str] = []
-    cur: List[str] = []
-    cur_w = 0
-    for k, label in pairs:
-        part = f"{st.accent(k)} {st.subtle(label)}"
-        pw = display_width(part)
-        need = pw if not cur else (5 + pw)
-        if cur and cur_w + need > avail:
+
+    def _layout(sep_txt: str) -> List[str]:
+        sep = st.border(sep_txt)
+        sep_w = display_width(sep_txt)
+        lines: List[str] = []
+        cur: List[str] = []
+        cur_w = 0
+        for k, label in pairs:
+            part = f"{st.accent(k)} {st.subtle(label)}"
+            pw = display_width(part)
+            need = pw if not cur else (sep_w + pw)
+            if cur and cur_w + need > avail:
+                lines.append(margin + sep.join(cur))
+                cur, cur_w = [part], pw
+            else:
+                cur.append(part)
+                cur_w += need
+        if cur:
             lines.append(margin + sep.join(cur))
-            cur, cur_w = [part], pw
-        else:
-            cur.append(part)
-            cur_w += need
-    if cur:
-        lines.append(margin + sep.join(cur))
-    return lines
+        return lines
+
+    wide = _layout("  ·  ")
+    if len(wide) <= 1:
+        return wide
+    compact = _layout(" · ")
+    return compact if len(compact) < len(wide) else wide
 
 
 def paged_footer(
@@ -2044,30 +2110,111 @@ def resolve_note(token: str, tr: Translator) -> str:
     return sanitize_display_text(token)
 
 
-def wrap_display_lines(text: str, max_cols: int) -> List[str]:
-    if max_cols <= 4 or display_width(text) <= max_cols:
-        return [text]
-    lines: List[str] = []
+_KINSOKU_NO_START = frozenset("，。；：、）」』】！？》〉,.;:)]!?")
+
+
+def _hard_split_width(text: str, max_cols: int) -> List[str]:
+    out: List[str] = []
     cur: List[str] = []
     used = 0
     for ch in text:
         w = char_width(ch)
         if cur and used + w > max_cols:
-            lines.append("".join(cur))
+            out.append("".join(cur))
             cur, used = [ch], w
         else:
             cur.append(ch)
             used += w
     if cur:
+        out.append("".join(cur))
+    return out
+
+
+def wrap_display_lines(text: str, max_cols: int) -> List[str]:
+    """Wrap text on word/CJK boundaries with kinsoku punctuation rules, preserving multi-space runs."""
+    if max_cols <= 4 or display_width(text) <= max_cols:
+        return [text]
+    atoms: List[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == " ":
+            j = i + 1
+            while j < n and text[j] == " ":
+                j += 1
+            atoms.append(text[i:j])
+            i = j
+        elif char_width(ch) == 2 and ch not in _KINSOKU_NO_START:
+            j = i + 1
+            while j < n and text[j] in _KINSOKU_NO_START:
+                j += 1
+            atoms.append(text[i:j])
+            i = j
+        else:
+            j = i + 1
+            while j < n and text[j] != " " and not (char_width(text[j]) == 2 and text[j] not in _KINSOKU_NO_START):
+                j += 1
+            atoms.append(text[i:j])
+            i = j
+
+    lines: List[str] = []
+    cur: List[str] = []
+    used = 0
+    for atom in atoms:
+        aw = display_width(atom)
+        if not cur:
+            if atom == " ":
+                continue
+            if aw <= max_cols:
+                cur, used = [atom], aw
+            else:
+                parts = _hard_split_width(atom, max_cols)
+                lines.extend(parts[:-1])
+                cur, used = [parts[-1]], display_width(parts[-1])
+            continue
+        if used + aw <= max_cols:
+            cur.append(atom)
+            used += aw
+            continue
+        if atom == " ":
+            lines.append("".join(cur))
+            cur, used = [], 0
+            continue
+        if aw > max_cols and (max_cols - used) >= 12:
+            # Overlong single token (e.g. a long path): fill current line before splitting so 2-line clips keep full path.
+            rem_w = max_cols - used
+            head_parts = _hard_split_width(atom, rem_w)
+            cur.append(head_parts[0])
+            lines.append("".join(cur))
+            rest = atom[len(head_parts[0]):]
+            tail_parts = _hard_split_width(rest, max_cols) if rest else []
+            if tail_parts:
+                lines.extend(tail_parts[:-1])
+                cur, used = [tail_parts[-1]], display_width(tail_parts[-1])
+            else:
+                cur, used = [], 0
+            continue
+        if cur and cur[-1] == " ":
+            cur.pop()
+        if cur:
+            lines.append("".join(cur))
+        if aw <= max_cols:
+            cur, used = [atom], aw
+        else:
+            parts = _hard_split_width(atom, max_cols)
+            lines.extend(parts[:-1])
+            cur, used = [parts[-1]], display_width(parts[-1])
+    if cur:
         lines.append("".join(cur))
-    return lines
+    return lines or [""]
 
 
 def clip_lines(lines: List[str], limit: int) -> List[str]:
     if len(lines) <= limit:
         return lines
-    last = lines[limit - 1]
-    return lines[: limit - 1] + [truncate_width(last + " …", display_width(last))]
+    last = lines[limit - 1].rstrip()
+    cap = max(2, max(display_width(ln) for ln in lines[:limit]))
+    return lines[: limit - 1] + [truncate_width(last + "…", cap)]
 
 
 def drop_blanks(lines: List[str], count: int) -> List[str]:
@@ -9057,14 +9204,14 @@ def session_badge(s: SessionRecord, tr: Translator) -> Tuple[str, str]:
     if s.category == "ACTIVE":
         return tr("b_active"), "green"
     if s.rollback_buffer:
-        return tr("b_buffer"), "orange"
+        return tr("b_buffer"), "cyan"
     if s.locked:
-        return tr("b_locked"), "yellow"
+        return tr("b_locked"), "subtle"
     if s.category == "DELETED":
         return tr("b_deleted"), "yellow"
     if s.category == "SUPERSEDED":
         return tr("b_super"), "lavender"
-    return tr("b_unknown"), "cyan"
+    return tr("b_unknown"), "orange"
 
 
 _LOCKED_NOTE_BY_PROVIDER: Dict[str, str] = {
@@ -9080,17 +9227,29 @@ _HARD_BLOCK_NOTE_KEYS: Dict[str, str] = {
 }
 
 
-def session_note(s: SessionRecord, tr: Translator) -> str:
+def session_note(s: SessionRecord, tr: Translator, *, badge_text: Optional[str] = None) -> str:
+    """Return non-redundant session note; never repeats information already stated by the badge."""
+    eff_badge = badge_text if badge_text is not None else session_badge(s, tr)[0]
     if s.locked:
-        return tr(_LOCKED_NOTE_BY_PROVIDER.get(s.provider, "note_locked"))
+        if s.provider in _LOCKED_NOTE_BY_PROVIDER:
+            return tr(_LOCKED_NOTE_BY_PROVIDER[s.provider])
+        return "" if eff_badge == tr("b_locked") else tr("note_locked")
     if s.skip_reason:
         return resolve_note(s.skip_reason, tr)
     if s.hard_block_reason and s.hard_block_reason in _HARD_BLOCK_NOTE_KEYS:
         return tr(_HARD_BLOCK_NOTE_KEYS[s.hard_block_reason])
     if s.rollback_buffer:
-        return tr("note_claude_buf")
+        return "" if eff_badge == tr("b_buffer") else tr("note_claude_buf")
     if s.too_recent and s.category != "ACTIVE":
         return tr("note_cooldown")
+    if s.detail == "@note_active" and eff_badge == tr("b_active"):
+        return ""
+    if s.detail == "@note_super" and eff_badge == tr("b_super"):
+        return ""
+    if s.detail == "@note_unknown" and eff_badge == tr("b_unknown"):
+        return ""
+    if s.detail.startswith("@note_deleted_on:") and eff_badge == tr("b_deleted"):
+        return sanitize_display_text(s.detail.split(":", 1)[1])
     return resolve_note(s.detail, tr)
 
 
@@ -9101,17 +9260,18 @@ def colorize(st: Style, color: str, text: str) -> str:
 def make_session_tuples(
     items: Sequence[SessionRecord], now: float, tr: Translator, override_badge: Optional[str] = None
 ) -> List[Tuple[str, str, str, str, str, str]]:
-    return [
-        (
-            override_badge or session_badge(s, tr)[0],
+    out: List[Tuple[str, str, str, str, str, str]] = []
+    for s in items:
+        badge = override_badge or session_badge(s, tr)[0]
+        out.append((
+            badge,
             s.uuid[:8],
             format_bytes(s.size_bytes),
             format_age(s.latest_mtime, now),
-            session_note(s, tr),
+            session_note(s, tr, badge_text=badge),
             session_title(s, tr),
-        )
-        for s in items
-    ]
+        ))
+    return out
 
 
 def compute_table_widths(
@@ -9120,7 +9280,7 @@ def compute_table_widths(
     badge_w = max(display_width(tr("col_status")), *(display_width(r[0]) for r in rows)) if rows else display_width(tr("col_status"))
     badge_w = min(max(badge_w, 6), 10)
     note_w = max(display_width(tr("col_note")), *(display_width(r[4]) for r in rows)) if rows else display_width(tr("col_note"))
-    note_w = min(max(note_w, 8), 14)
+    note_w = min(max(note_w, 5), 14)
     uid_w, size_w, age_w = 8, 9, 5
     title_w = max(8, total_w - (prefix_w + badge_w + uid_w + size_w + age_w + note_w + 10))
     return badge_w, uid_w, size_w, age_w, note_w, title_w
@@ -9589,8 +9749,11 @@ def tui_per_session_selector(
         if can_prune_any:
             footer_pairs.append(("p", tr("k_idx")))
         footer_pairs.extend([("l", tr("k_lang")), ("Enter", tr("k_next")), ("Esc", tr("k_back"))])
-        # 12 = header 6, range 1, spacers 2, details 3
-        footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 12, len(display_rows))
+        # Zero-jitter height budget: <24 rows reserves 1 title line; >=24 rows reserves 2.
+        # Overhead = header 5 + col-hdr 1 + pager/spacer 1 + meta 1 + title_rows + footer-spacer 1 = 9 + title_rows.
+        term_h = _term_size()[1]
+        title_rows = 1 if term_h < 24 else 2
+        footer_lines, max_list_lines = paged_footer(st, tr, footer_pairs, width, term_h - (9 + title_rows), len(display_rows))
         chosen_objs = [s for s in visible_selectable if s.selectable_in_tui and s.composite_key in checked]
         est_idx = estimate_pruned_summaries(reports, chosen_objs, only_cleaned=True, allowed_acps=snap.ready_acps)
 
@@ -9616,23 +9779,28 @@ def tui_per_session_selector(
                 else (tr("v_custom_idx_staging_err") if has_staging_err else tr("v_custom_idx_read_err"))
             )
         elif prune_summaries:
-            idx_badge = st.yellow(tr("v_custom_idx_on", n=est_idx))
+            on_txt = tr("on").upper() if tr.lang == "en" else tr("on")
+            idx_badge = (
+                f"{st.subtle(tr('v_custom_idx_lbl'))} {st.accent(on_txt)}"
+                + st.subtle(f" · {tr('rows_cnt', n=est_idx)}")
+            )
         else:
-            idx_badge = st.dim(tr("v_custom_idx_off", n=est_idx))
+            off_txt = tr("off").upper() if tr.lang == "en" else tr("off")
+            idx_badge = st.dim(f"{tr('v_custom_idx_lbl')} {off_txt} · {tr('rows_cnt', n=est_idx)}")
 
         sel_key = "v_custom_default_selected" if (initial_checked and checked == initial_checked) else "v_custom_selected"
+        sel_left = (
+            st.yellow("⚠ " + tr("notice_none_sel"))
+            if none_sel_notice
+            else st.accent_bold(tr(sel_key, n=len(chosen_objs), sz=format_bytes(sum(s.size_bytes for s in chosen_objs))))
+        )
         buf = [
             "",
             box_top(
                 st, inner_w, st.accent("◆ ") + st.hi(tr("v_custom_title")),
                 st.subtle(f"{format_bytes(sum(s.size_bytes for s in all_sessions))} · {tr('sessions_cnt', n=len(all_sessions))}"),
             ),
-            box_split_row(
-                st,
-                st.accent_bold(tr(sel_key, n=len(chosen_objs), sz=format_bytes(sum(s.size_bytes for s in chosen_objs)))),
-                idx_badge,
-                inner_w,
-            ),
+            box_split_row(st, sel_left, idx_badge, inner_w),
             box_bottom(st, inner_w),
             "",
         ]
@@ -9645,8 +9813,9 @@ def tui_per_session_selector(
             else:
                 buf.append(f"     {st.subtle(tr('v_custom_empty' if all_sessions else 'v_details_empty'))}")
         else:
-            tuples_by_id = {id(s): t for s, t in zip(ordered_sessions, make_session_tuples(ordered_sessions, now, tr))}
-            widths = compute_table_widths(list(tuples_by_id.values()), width - 5, 9, tr)
+            all_tuples = make_session_tuples(all_sessions, now, tr)
+            tuples_by_id = {id(s): t for s, t in zip(all_sessions, all_tuples)}
+            widths = compute_table_widths(all_tuples, width - 5, 9, tr)
             bw, uw, sw, aw, nw, tw = widths
             buf.append(st.dim(format_table_header("         ", widths, tr)))
 
@@ -9654,43 +9823,63 @@ def tui_per_session_selector(
                 kind, payload = display_rows[disp_idx]
                 if kind == "hdr":
                     pname, pcnt, pbytes = payload  # type: ignore[misc]
-                    hdr_txt = truncate_width(f"── {pname} ({pcnt} · {format_bytes(pbytes)}) ──", width - 10)
-                    buf.append(f"     {st.accent(hdr_txt)}")
+                    hdr_right = format_stat(tr("items_cnt", n=pcnt), format_bytes(pbytes), st.subtle, st.soft)
+                    buf.append(format_section_rule(st, st.hi(pname), width - 5, margin="     ", right=hdr_right))
                     continue
                 s: SessionRecord = payload  # type: ignore[assignment]
                 t = tuples_by_id[id(s)]
+                b_col = session_badge(s, tr)[1]
                 is_cur = disp_idx == cur_disp_idx
                 is_checked = s.composite_key in checked
-                dot = st.dim("·") if not s.selectable_in_tui else (
-                    st.accent_bold("◉") if is_checked else st.dim("○")
-                )
+                if is_cur:
+                    dot = st.subtle("·") if not s.selectable_in_tui else (
+                        st.accent_bold("◉") if is_checked else st.subtle("○")
+                    )
+                else:
+                    dot = st.dim("·") if not s.selectable_in_tui else (
+                        st.accent_bold("◉") if is_checked else st.dim("○")
+                    )
                 ptr = st.accent_bold("❯ ") if is_cur else "  "
                 title_str = truncate_width(t[5], tw)
                 cells = (pad_right(t[0], bw), pad_right(t[1], uw), pad_left(t[2], sw), pad_left(t[3], aw), pad_right(t[4], nw), title_str)
 
                 if is_cur:
-                    fns = (st.accent_bold, st.accent, st.hi, st.subtle, st.subtle, st.subtle if not s.selectable_in_tui else st.hi)
+                    badge_fn = (lambda v, _c=b_col: st.bold_color(_c, v))
+                    fns = (
+                        badge_fn,
+                        st.accent if s.selectable_in_tui else st.subtle,
+                        st.hi if s.selectable_in_tui else st.subtle,
+                        st.subtle,
+                        st.subtle,
+                        st.hi if s.selectable_in_tui else st.subtle,
+                    )
                 elif not s.selectable_in_tui:
-                    fns = (st.dim,) * 6
+                    fns = (getattr(st, b_col, st.dim), st.dim, st.dim, st.dim, st.dim, st.dim)
                 elif is_checked:
-                    fns = (getattr(st, session_badge(s, tr)[1]), st.subtle, st.soft, st.subtle, st.subtle, st.soft)
+                    fns = (getattr(st, b_col, st.subtle), st.subtle, st.soft, st.subtle, st.subtle, st.soft)
                 else:
-                    fns = (getattr(st, session_badge(s, tr)[1]), st.dim, st.subtle, st.dim, st.dim, st.subtle)
+                    fns = (getattr(st, b_col, st.subtle), st.dim, st.subtle, st.dim, st.dim, st.subtle)
 
                 styled = [fn(val) for fn, val in zip(fns, cells)]
                 line = f" {ptr}{dot} " + "  ".join(styled)
                 buf.append("    " + (row_bar(st, line, width - 8) if is_cur else line))
 
-            if len(display_rows) > max_list_lines:
-                buf.append(f"     {st.dim(f'{cursor + 1} / {len(ordered_sessions)}')}")
+            buf.append(
+                f"     {st.dim(f'{cursor + 1} / {len(ordered_sessions)}')}"
+                if len(display_rows) > max_list_lines else ""
+            )
 
             cur = ordered_sessions[cursor]
-            detail = clip_lines(wrap_display_lines(session_title(cur, tr), width - 10), 2)
+            raw_title = session_title(cur, tr)
+            if title_rows == 1:
+                detail = [truncate_width(raw_title, width - 10)]
+            else:
+                detail = (clip_lines(wrap_display_lines(raw_title, width - 10), 2) + [""])[:2]
             meta = truncate_width(f"ID {cur.uuid} · {get_provider_spec(cur.provider).display_name} · {sanitize_display_text(cur.profile_name)}", width - 8)
-            buf.extend(["", f"     {st.subtle(meta)}"])
-            buf.extend(f"     {st.soft(wl)}" for wl in (detail + [""])[:2])
+            buf.append(f"     {st.subtle(meta)}")
+            buf.extend(f"     {st.soft(wl)}" for wl in detail)
 
-        buf.append(f"     {st.yellow('⚠ ' + tr('notice_none_sel'))}" if none_sel_notice else "")
+        buf.append("")
         buf.extend(footer_lines)
         paint_screen(buf)
 
@@ -9750,18 +9939,57 @@ def tui_view_all_sessions(
     total_bytes = sum(s.size_bytes for s in all_sessions)
     now, offset = time.time(), 0
 
+    # Group by Provider in registry order when >= 2 providers have sessions.
+    grouped_by_prov: List[Tuple[ProviderSpec, List[SessionRecord]]] = []
+    for spec in PROVIDER_SPECS:
+        ps = [s for s in all_sessions if s.provider == spec.key]
+        if ps:
+            grouped_by_prov.append((spec, ps))
+    use_headers = len(grouped_by_prov) >= 2
+    display_rows: List[Tuple[str, object]] = []
+    if use_headers:
+        for spec, ps in grouped_by_prov:
+            display_rows.append(("hdr", (spec.display_name, len(ps), sum(x.size_bytes for x in ps))))
+            for s in ps:
+                display_rows.append(("sess", s))
+    else:
+        for s in all_sessions:
+            display_rows.append(("sess", s))
+
+    # Map display index -> 1-based session ordinal for accurate session range display (1–11 / 13).
+    sess_ord: Dict[int, int] = {}
+    ord_i = 0
+    for idx_d, (kind, _pl) in enumerate(display_rows):
+        if kind == "sess":
+            ord_i += 1
+            sess_ord[idx_d] = ord_i
+
     while True:
         width = term_width()
         inner_w = width - 6
         footer_pairs = [("↑↓", tr("k_scroll")), ("l", tr("k_lang")), ("Esc / Enter", tr("k_back"))]
-        footer_lines, page_size = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 8, len(all_sessions))
-        max_offset = max(0, len(all_sessions) - page_size)
+        footer_lines, page_size = paged_footer(st, tr, footer_pairs, width, _term_size()[1] - 8, len(display_rows))
+        max_offset = max(0, len(display_rows) - page_size)
         offset = max(0, min(offset, max_offset))
 
+        cat_specs = (
+            ("b_active", "green", sum(1 for s in all_sessions if s.category == "ACTIVE")),
+            ("b_deleted", "yellow", sum(1 for s in all_sessions if s.category == "DELETED" and not s.locked)),
+            ("b_super", "lavender", sum(1 for s in all_sessions if s.category == "SUPERSEDED" and not s.locked and not s.rollback_buffer)),
+            ("b_unknown", "orange", sum(1 for s in all_sessions if s.category == "UNKNOWN" and not s.locked)),
+            ("b_buffer", "cyan", sum(1 for s in all_sessions if s.rollback_buffer)),
+            ("b_locked", "subtle", sum(1 for s in all_sessions if s.locked and s.category != "ACTIVE")),
+        )
+        cat_parts = [
+            f"{colorize(st, col, tr(lbl))} {st.hi(str(cnt))}"
+            for lbl, col, cnt in cat_specs if cnt > 0
+        ]
+        summary_line = st.border(" · ").join(cat_parts) if cat_parts else st.subtle(tr("status_empty"))
+        top_right = st.subtle(f"{format_bytes(total_bytes)} · {tr('sessions_cnt', n=len(all_sessions))}")
         buf = [
             "",
-            box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("v_details_title"))),
-            box_row(st, st.hi(format_bytes(total_bytes)) + st.subtle(f"  {tr('sessions_cnt', n=len(all_sessions))}"), inner_w),
+            box_top(st, inner_w, st.accent("◆ ") + st.hi(tr("v_details_title")), top_right),
+            box_row(st, summary_line, inner_w),
             box_bottom(st, inner_w),
             "",
         ]
@@ -9769,13 +9997,25 @@ def tui_view_all_sessions(
             buf.append(f"     {st.subtle(tr('v_details_empty'))}")
         else:
             tuples = make_session_tuples(all_sessions, now, tr)
+            tuples_by_id = {id(s): t for s, t in zip(all_sessions, tuples)}
             widths = compute_table_widths(tuples, width - 5, 5, tr)
             buf.append(st.dim(format_table_header("     ", widths, tr)))
-            end = min(len(all_sessions), offset + page_size)
-            for idx in range(offset, end):
-                buf.append(" " + format_plain_session_row(st, all_sessions[idx], tuples[idx], widths, tr))
-            if len(all_sessions) > page_size:
-                buf.append(f"     {st.dim(f'{offset + 1}–{end} / {len(all_sessions)}')}")
+            end = min(len(display_rows), offset + page_size)
+            for idx_d in range(offset, end):
+                kind, payload = display_rows[idx_d]
+                if kind == "hdr":
+                    pname, pcnt, pbytes = payload  # type: ignore[misc]
+                    hdr_right = format_stat(tr("items_cnt", n=pcnt), format_bytes(pbytes), st.subtle, st.soft)
+                    buf.append(format_section_rule(st, st.hi(pname), width - 5, margin="     ", right=hdr_right))
+                else:
+                    s: SessionRecord = payload  # type: ignore[assignment]
+                    buf.append(" " + format_plain_session_row(st, s, tuples_by_id[id(s)], widths, tr))
+            if len(display_rows) > page_size:
+                vis_ords = [sess_ord[i] for i in range(offset, end) if i in sess_ord]
+                if vis_ords:
+                    buf.append(f"     {st.dim(f'{vis_ords[0]}–{vis_ords[-1]} / {len(all_sessions)}')}")
+                else:
+                    buf.append("")
 
         buf.append("")
         buf.extend(footer_lines)
@@ -10460,15 +10700,25 @@ def _items_stat(items: Sequence[SessionRecord], tr: Translator) -> Tuple[str, st
     return tr("items_cnt", n=len(items)), format_bytes(sum(s.size_bytes for s in items))
 
 
-def _scope_summary_text(spec: ProviderSpec, scopes: Set[str], tr: Translator) -> str:
+def _scope_summary_text(spec: ProviderSpec, scopes: Set[str], tr: Translator, avail_w: Optional[int] = None) -> str:
+    if not scopes:
+        txt = tr("prov_scope_empty")
+        return truncate_width(txt, avail_w) if avail_w is not None else txt
     names = [tr(sd.label_key) for sd in spec.scope_defs if sd.key in scopes]
-    return " · ".join(names) if names else tr("prov_scope_empty")
+    full = " · ".join(names)
+    if avail_w is None or display_width(full) <= avail_w:
+        return full
+    for keep in range(len(names) - 1, 0, -1):
+        cand = " · ".join(names[:keep]) + f" +{len(names) - keep}"
+        if display_width(cand) <= avail_w:
+            return cand
+    return truncate_width(names[0], avail_w)
 
 
 def _format_provider_row_content(
     spec: ProviderSpec,
     pref: TuiProviderPref,
-    body_w: int,
+    row_w: int,
     st: Style,
     tr: Translator,
     *,
@@ -10477,55 +10727,59 @@ def _format_provider_row_content(
     focused: bool = False,
     auto_mode: bool = False,
 ) -> str:
-    """Format one parallel Provider row fitting cleanly within body_w (64 cols at 74-col width)."""
+    """Format one parallel Provider row aligned to the unified menu grid (count + size right-aligned)."""
     name_w = 11
     name_pad = pad_right(spec.display_name, name_w)
     if cli_disabled:
-        dot = st.dim("○")
-        hint = truncate_width(tr("prov_cli_disabled"), max(8, body_w - name_w - 4))
-        return f"{dot} {st.dim(name_pad)}  {st.dim(hint)}"
+        dot = st.subtle("○") if focused else st.dim("○")
+        hint = truncate_width(tr("prov_cli_disabled"), max(8, row_w - name_w - 4))
+        return f"{dot} {(st.subtle if focused else st.dim)(name_pad)}  {(st.subtle if focused else st.dim)(hint)}"
     if not pref.enabled:
         dot = st.accent("○") if focused else st.dim("○")
         name_styled = st.accent(name_pad) if focused else st.dim(name_pad)
-        hint_raw = tr("prov_off_hint")
-        hint = truncate_width(hint_raw, max(8, body_w - name_w - 4))
+        hint_raw = tr("prov_off_hint") if focused else tr("prov_off_short")
+        hint = truncate_width(hint_raw, max(4, row_w - name_w - 4))
         return f"{dot} {name_styled}  {(st.subtle if focused else st.dim)(hint)}"
 
-    dot = st.accent_bold("●") if focused else st.green("●")
+    dot = st.green("●")
     name_styled = st.accent_bold(name_pad) if focused else st.hi(name_pad)
-    stat_w = 16
     if auto_mode:
-        stat_raw = tr("prov_enabled_short")
-        stat_styled = st.green(pad_left(stat_raw, stat_w))
-    else:
-        ps = pstat or {}
-        if ps.get("owner_mismatch"):
-            stat_raw = tr("idx_owner") if spec.key == "antigravity" else tr("prov_blocked_short")
-            stat_styled = st.yellow(pad_left(stat_raw, stat_w))
-        elif ps.get("scan_error") or ps.get("probe_failed"):
-            stat_raw = tr("prov_blocked_short")
-            stat_styled = st.yellow(pad_left(stat_raw, stat_w))
-        else:
-            elig_items = ps.get("eligible_items") or []
-            idx_ready = int(ps.get("index_ready") or 0)
-            idx_status_key = ps.get("index_status_key") or ""
-            if elig_items:
-                stat_raw = f"{tr('items_cnt', n=len(elig_items))} · {format_bytes(int(ps.get('eligible_bytes') or 0))}"
-                stat_styled = (st.hi if focused else st.soft)(pad_left(stat_raw, stat_w))
-            elif idx_ready > 0:
-                stat_raw = tr("prov_idx_only_stat", n=idx_ready)
-                stat_styled = (st.hi if focused else st.soft)(pad_left(stat_raw, stat_w))
-            elif idx_status_key:
-                stat_raw = tr(idx_status_key)
-                stat_styled = st.yellow(pad_left(stat_raw, stat_w))
-            else:
-                stat_raw = tr("prov_clean_short")
-                stat_styled = (st.subtle if focused else st.dim)(pad_left(stat_raw, stat_w))
+        avail_scope = max(6, row_w - (2 + name_w + 2))
+        scope_txt = _scope_summary_text(spec, pref.scopes, tr, avail_scope)
+        scope_styled = st.yellow(scope_txt) if not pref.scopes else (st.soft if focused else st.subtle)(scope_txt)
+        return f"{dot} {name_styled}  {scope_styled}"
 
-    avail_scope = max(6, body_w - (2 + name_w + 2 + stat_w + 2))
-    scope_txt = truncate_width(_scope_summary_text(spec, pref.scopes, tr), avail_scope)
+    ps = pstat or {}
+    cnt_fn = st.soft if focused else st.subtle
+    val_fn = st.hi if focused else st.soft
+    muted_fn = st.subtle if focused else st.dim
+    if ps.get("owner_mismatch"):
+        stat_styled = st.yellow(tr("idx_owner") if spec.key == "antigravity" else tr("prov_blocked_short"))
+    elif ps.get("scan_error") or ps.get("probe_failed"):
+        stat_styled = st.yellow(tr("prov_blocked_short"))
+    elif not pref.scopes:
+        stat_styled = format_stat("", "—", muted_fn, muted_fn)
+    else:
+        elig_items = ps.get("eligible_items") or []
+        idx_ready = int(ps.get("index_ready") or 0)
+        idx_status_key = ps.get("index_status_key") or ""
+        if elig_items:
+            stat_styled = format_stat(
+                tr("items_cnt", n=len(elig_items)), format_bytes(int(ps.get("eligible_bytes") or 0)), cnt_fn, val_fn
+            )
+        elif idx_ready > 0:
+            stat_styled = format_stat("", tr("prov_idx_only_stat", n=idx_ready), cnt_fn, val_fn)
+        elif idx_status_key:
+            stat_styled = st.yellow(tr(idx_status_key))
+        else:
+            stat_styled = format_stat("", tr("prov_clean_short"), muted_fn, muted_fn)
+
+    sw = display_width(stat_styled)
+    avail_scope = max(6, row_w - (2 + name_w + 2) - (sw + 2 if sw else 0))
+    scope_txt = _scope_summary_text(spec, pref.scopes, tr, avail_scope)
     scope_styled = st.yellow(scope_txt) if not pref.scopes else (st.soft if focused else st.subtle)(scope_txt)
-    return f"{dot} {name_styled}  {stat_styled}  {scope_styled}"
+    gap = " " * max(2, row_w - (2 + name_w + 2) - display_width(scope_styled) - sw)
+    return f"{dot} {name_styled}  {scope_styled}{gap}{stat_styled}"
 
 
 def _drawer_scope_stat(
@@ -10538,7 +10792,7 @@ def _drawer_scope_stat(
     enabled: bool = True,
 ) -> str:
     if not enabled and not rep_list:
-        return tr("off")
+        return tr("drawer_not_scanned")
     if any(r.owner_mismatch_error for r in rep_list):
         return tr("idx_owner") if spec.key == "antigravity" else tr("prov_blocked_short")
     if any(r.scan_error or r.probe_failed for r in rep_list):
@@ -10590,66 +10844,80 @@ def tui_provider_scope_drawer(
     st: Style,
     tr: Translator,
 ) -> bool:
-    """Full-screen shared scope drawer for one Provider; commits on Enter and discards on Esc/q."""
+    """Full-screen shared scope drawer for one Provider; applies on Enter and discards on Esc/q."""
     initial_scopes = set(pref.scopes)
     draft_scopes = set(pref.scopes)
     cursor = 0
-    note_keys = {
-        "antigravity": "drawer_note_agy",
-        "claude": "drawer_note_claude",
-        "pi": "drawer_note_pi",
-    }
-    auto_desc_keys: Dict[Tuple[str, str], str] = {
-        ("antigravity", "deleted"): "auto_del_desc",
+    scope_desc_keys: Dict[Tuple[str, str], str] = {
+        ("antigravity", "deleted"): "auto_del_desc" if auto_mode else "drawer_desc_agy_del",
         ("antigravity", "superseded"): "auto_super_desc",
         ("antigravity", "unknown"): "auto_unknown_desc",
-        ("antigravity", "index"): "auto_index_desc",
+        ("antigravity", "index"): "auto_index_desc" if auto_mode else "drawer_desc_agy_idx",
         ("claude", "deleted"): "scope_claude_del_desc",
         ("claude", "superseded"): "scope_claude_super_desc",
-        ("pi", "deleted"): "auto_pi_del_desc",
+        ("pi", "deleted"): "drawer_desc_pi_del",
     }
 
     while True:
         width = term_width()
         inner_w = width - 6
         body_w = inner_w - 4
+        row_w = inner_w - 6
         defs = spec.scope_defs
         cursor = max(0, min(cursor, len(defs) - 1)) if defs else 0
+        dirty = draft_scopes != initial_scopes
         title = st.accent("◆ ") + st.hi(tr("drawer_title", name=spec.display_name))
+        cnt_lbl = st.subtle(tr("drawer_selected_cnt", n=len(draft_scopes), total=len(defs)))
         buf = [
             "",
-            box_top(st, inner_w, title, st.subtle(tr("drawer_sub"))),
+            box_top(st, inner_w, title, cnt_lbl),
             box_row(st, "", inner_w),
         ]
         lbl_w = max(display_width(tr(sd.label_key)) for sd in defs) if defs else 8
         for idx, sd in enumerate(defs):
             on = sd.key in draft_scopes
             is_cur = idx == cursor
-            dot = (st.accent_bold("●") if is_cur else st.green("●")) if on else (st.accent("○") if is_cur else st.dim("○"))
+            dot = st.green("●") if on else (st.accent("○") if is_cur else st.dim("○"))
             lbl = (st.accent_bold if is_cur else (st.hi if on else st.subtle))(pad_right(tr(sd.label_key), lbl_w))
             if auto_mode:
-                right_raw = tr(auto_desc_keys.get((spec.key, sd.key), sd.desc_key))
+                right_raw = tr(scope_desc_keys.get((spec.key, sd.key), sd.desc_key))
             else:
                 right_raw = _drawer_scope_stat(spec, sd, rep_list, snap, tr, enabled=pref.enabled)
-            avail_r = max(8, body_w - lbl_w - 6)
+            avail_r = max(8, row_w - lbl_w - 4)
             right = (st.soft if is_cur else st.subtle)(truncate_width(right_raw, avail_r))
-            gap = " " * max(2, body_w - 2 - lbl_w - display_width(right))
+            gap = " " * max(2, row_w - 2 - lbl_w - display_width(right))
             buf.append(box_focus_row(st, f"{dot} {lbl}{gap}{right}", inner_w, focused=is_cur))
 
         buf.append(box_row(st, "", inner_w))
+        if defs:
+            all_desc_lines = [
+                clip_lines(wrap_display_lines(tr(scope_desc_keys.get((spec.key, sd.key), sd.desc_key)), body_w), 2)
+                for sd in defs
+            ]
+            max_desc_h = max(len(ls) for ls in all_desc_lines)
+            cur_desc = all_desc_lines[cursor]
+            for wl in cur_desc:
+                buf.append(box_row(st, st.subtle(wl), inner_w))
+            for _ in range(max_desc_h - len(cur_desc)):
+                buf.append(box_row(st, "", inner_w))
         if not draft_scopes:
             for wl in wrap_display_lines("⚠ " + tr("drawer_empty_warn"), body_w):
                 buf.append(box_row(st, st.yellow(wl), inner_w))
-        note_k = note_keys.get(spec.key)
-        if note_k:
-            for wl in clip_lines(wrap_display_lines(tr(note_k), body_w), 2):
+        elif (not pref.enabled) and (not auto_mode):
+            for wl in wrap_display_lines(tr("drawer_disabled_hint"), body_w):
                 buf.append(box_row(st, st.dim(wl), inner_w))
         buf.extend([box_bottom(st, inner_w), ""])
-        footer_lines = format_footer_lines(
-            st,
-            [("↑↓", tr("k_move")), ("Space", tr("k_toggle")), ("Enter", tr("k_confirm")), ("Esc", tr("k_back")), ("l", tr("k_lang"))],
-            width, margin="     ",
-        )
+        if dirty:
+            fp = [
+                ("↑↓", tr("k_move")), ("Space", tr("k_toggle")), ("Enter", tr("k_apply")),
+                ("l", tr("k_lang")), ("Esc", tr("k_discard")),
+            ]
+        else:
+            fp = [
+                ("↑↓", tr("k_move")), ("Space", tr("k_toggle")),
+                ("l", tr("k_lang")), ("Enter / Esc", tr("k_back")),
+            ]
+        footer_lines = format_footer_lines(st, fp, width, margin="     ")
         page = buf + footer_lines
         if len(page) > _term_size()[1]:
             page = drop_blanks(page, len(page) - _term_size()[1])
@@ -10689,6 +10957,7 @@ def _render_home_card(
     cli_disabled_keys: FrozenSet[str] = frozenset(),
 ) -> List[str]:
     body_w = inner_w - 4
+    row_w = inner_w - 6
 
     title = st.accent("◆ ") + st.hi("t3-session-cleaner") + (st.subtle(f"  {tr('app_sub')}") if body_w >= 72 else "")
     ssh_badge = _format_ssh_header_badge()
@@ -10703,31 +10972,29 @@ def _render_home_card(
         top_right = st.subtle(tr("mode_trash") if body_w >= 68 else tr("mode_trash_short"))
     buf = ["", box_top(st, inner_w, title, top_right)]
 
-    left_total = st.hi(format_bytes(snap.total_bytes)) + st.subtle(f"  {tr('sessions_cnt', n=len(snap.all_sessions))}")
-    groups_by_color = (
-        (snap.active, st.green), (snap.del_old, st.yellow), (snap.del_recent, st.orange),
-        (snap.superseded, st.lavender), (snap.unknown, st.cyan), (snap.del_locked, st.border),
-    )
-    segments = [(sum(s.size_bytes for s in items), fn) for items, fn in groups_by_color]
-    inactive = sum(v for v, _ in segments[1:])
+    any_enabled = any(p.enabled for p in snap.provider_prefs.values()) if snap.provider_prefs else True
     freeable = sum(s.size_bytes for s in snap.clean_targets)
-    if not any(p.enabled for p in snap.provider_prefs.values()):
-        summary = st.dim(tr("prov_off_hint"))
-    elif snap.total_bytes == 0:
-        summary = st.subtle(tr("status_empty"))
-    elif freeable > 0:
-        summary = (
-            f"{st.subtle(tr('bar_reclaimable_scope'))} {st.hi(format_bytes(freeable))}"
-            + st.subtle(f" · {fmt_pct(freeable, snap.total_bytes)}")
-        )
-    elif inactive == 0:
-        summary = st.green(tr("status_all_clean"))
+    inactive = sum(
+        s.size_bytes for s in (snap.del_old + snap.del_recent + snap.superseded + snap.unknown + snap.del_locked)
+    )
+    if not any_enabled:
+        left_total = st.dim(tr("home_not_scanned"))
+        summary = st.subtle(tr("home_enable_hint"))
     else:
-        summary = st.subtle(tr("bar_inactive", pct=fmt_pct(inactive, snap.total_bytes)))
+        left_total = st.hi(format_bytes(snap.total_bytes)) + st.subtle(f"  {tr('sessions_cnt', n=len(snap.all_sessions))}")
+        if snap.total_bytes == 0:
+            summary = st.subtle(tr("status_empty"))
+        elif freeable > 0:
+            summary = (
+                f"{st.subtle(tr('bar_reclaimable_scope'))} {st.hi(format_bytes(freeable))}"
+                + st.subtle(f" · {fmt_pct(freeable, snap.total_bytes)}")
+            )
+        elif inactive == 0:
+            summary = st.green(tr("status_all_clean"))
+        else:
+            summary = st.subtle(tr("bar_inactive", pct=fmt_pct(inactive, snap.total_bytes)))
     buf.append(box_split_row(st, left_total, summary, inner_w))
-    if inactive > 0:
-        buf.append(box_row(st, render_storage_bar(st, body_w, segments), inner_w))
-    buf.append(box_divider(st, inner_w))
+    buf.append(box_row(st, render_reclaim_bar(st, body_w, freeable if any_enabled else 0, snap.total_bytes if any_enabled else 0), inner_w))
 
     # Parallel Provider rows (fixed window of 3 with scroll markers if >3 providers registered).
     n_provs = len(PROVIDER_SPECS)
@@ -10775,7 +11042,7 @@ def _render_home_card(
         pref = eff_prefs.get(spec.key, TuiProviderPref(False, set()))
         is_f = focused_provider_idx == pidx
         row_txt = _format_provider_row_content(
-            spec, pref, body_w, st, tr,
+            spec, pref, row_w, st, tr,
             pstat=eff_stats.get(spec.key),
             cli_disabled=(spec.key in cli_disabled_keys),
             focused=is_f,
@@ -10816,7 +11083,11 @@ def _render_home_card(
                 if shown < len(groups) and len(warn_lines) < avail:
                     warn_lines.append("⚠ " + tr("home_more_warnings", n=len(groups) - shown))
     buf.extend(box_row(st, st.yellow(wl), inner_w) for wl in warn_lines)
-    buf.append(box_bottom(st, inner_w))
+    bottom_hint = (
+        f"{st.accent('↑')} {st.dim(tr('home_prov_hint'))}"
+        if focused_provider_idx is None else ""
+    )
+    buf.append(box_bottom(st, inner_w, right=bottom_hint))
     return buf
 
 
@@ -10875,14 +11146,14 @@ def _flush_tty_input() -> None:
         pass
 
 
-def tui_paint_progress(stage_msg: str, *, st: Style, tr: Translator) -> None:
+def tui_paint_progress(stage_msg: str, *, st: Style, tr: Translator, show_mode: bool = True) -> None:
     """Best-effort stage card painted at cleanup/refresh boundaries; never raises on broken TTY."""
     try:
         width = term_width()
         inner_w = width - 6
         body_w = inner_w - 4
         h_left = st.accent("◆ ") + st.hi(tr("v_working_title"))
-        h_right = st.subtle(tr("mode_trash_short"))
+        h_right = st.subtle(tr("mode_trash_short")) if show_mode else ""
         buf = ["", box_top(st, inner_w, h_left, h_right), box_row(st, "", inner_w)]
         for i, wl in enumerate(wrap_display_lines(stage_msg, max(12, body_w - 2))):
             pfx = f"{st.accent('•')} " if i == 0 else "  "
@@ -10980,7 +11251,7 @@ def run_interactive_menu(
     n_provs = len(PROVIDER_SPECS)
 
     def build_action_items() -> List[Tuple[str, str, str, Tuple[str, str], bool]]:
-        none = ("—", "")
+        none = ("", "—")
         elig = snap.clean_targets
         idx_only_ready = (not elig) and snap.index_orphan_authorized and snap.prunable_orphan_cnt > 0
         idx_only_blocked = (not elig) and snap.index_orphan_authorized and snap.orphan_summary_cnt > 0 and snap.prunable_orphan_cnt == 0
@@ -10994,7 +11265,7 @@ def run_interactive_menu(
             clean_stat = _items_stat(elig, tr)
         elif idx_only_ready:
             clean_desc = tr("act_clean_desc_idx_only")
-            clean_stat = (tr("rows_cnt", n=snap.prunable_orphan_cnt), "")
+            clean_stat = ("", tr("prov_idx_only_stat", n=snap.prunable_orphan_cnt))
         elif idx_only_blocked:
             clean_desc = tr("act_clean_desc_idx_only")
             if snap.busy_orphan_cnt > 0:
@@ -11017,7 +11288,7 @@ def run_interactive_menu(
         return [
             ("clean", tr("act_clean"), clean_desc, clean_stat, can_clean),
             ("custom", tr("act_custom"), tr("act_custom_desc"), ("", ""), can_custom),
-            ("details", tr("act_details"), tr("act_details_desc"), (tr("items_cnt", n=len(snap.all_sessions)), ""), True),
+            ("details", tr("act_details"), tr("act_details_desc"), ("", ""), True),
             *auto_items,
             ("quit", tr("act_quit"), "", ("", ""), True),
         ]
@@ -11062,7 +11333,21 @@ def run_interactive_menu(
             add_diag(format_diag(exc))
 
     def paint_stage(msg: str) -> None:
-        tui_paint_progress(msg, st=st, tr=tr)
+        tui_paint_progress(msg, st=st, tr=tr, show_mode=True)
+
+    last_home_page: List[str] = []
+    last_home_footer_len = 1
+
+    def paint_footer_stage(msg: str) -> None:
+        try:
+            if last_home_page and not _tui_too_small():
+                line = f"     {st.accent('•')} {st.soft(truncate_width(msg, max(12, term_width() - 8)))}"
+                foot = [line] + [""] * max(0, last_home_footer_len - 1)
+                paint_screen(last_home_page[:-last_home_footer_len] + foot, msg)
+                return
+            tui_paint_progress(msg, st=st, tr=tr, show_mode=False)
+        except (OSError, ValueError):
+            pass
 
     def _scan_one_provider(pkey: str, state: Optional[T3State] = None, state_db: Optional[Path] = None) -> List[ProfileReport]:
         spec = get_provider_spec(pkey)
@@ -11150,7 +11435,7 @@ def run_interactive_menu(
             return None, outcome.exit_code
         status_notice = _summarize_cleanup_notice(outcome, tr)
         try:
-            paint_stage(tr("stage_refresh"))
+            tui_paint_progress(tr("stage_refresh"), st=st, tr=tr, show_mode=False)
             reload_plan()
             refreshed = build_action_items()
             total_slots = n_provs + len(refreshed)
@@ -11185,19 +11470,20 @@ def run_interactive_menu(
             body_w = inner_w - 4
 
             buf = [""]
+            row_w = inner_w - 6
             name_w = max(display_width(item[1]) for item in action_items)
             for aidx, (key, name, desc, stat, actionable) in enumerate(action_items):
                 is_cur = (n_provs + aidx) == cursor
                 if is_cur:
-                    name_fn, desc_fn = (st.accent_bold, st.subtle) if actionable else (st.accent, st.dim)
-                    cnt_fn, val_fn = (st.soft, st.hi) if actionable else (st.dim, st.dim)
+                    name_fn, desc_fn = (st.accent_bold, st.subtle) if actionable else (st.accent, st.subtle)
+                    cnt_fn, val_fn = (st.soft, st.hi) if actionable else (st.subtle, st.subtle)
                 else:
                     name_fn, desc_fn = (st.subtle if key == "quit" else st.soft) if actionable else st.dim, st.dim
                     cnt_fn, val_fn = (st.subtle, st.soft) if actionable else (st.dim, st.dim)
                 stat_txt = format_stat(*stat, cnt_fn, val_fn) if any(stat) else ""
                 sw = display_width(stat_txt)
-                desc_str = truncate_width(desc, max(8, body_w - name_w - 5 - (sw + 2 if sw else 0)))
-                gap = " " * max(2, body_w - name_w - 5 - display_width(desc_str) - sw)
+                desc_str = truncate_width(desc, max(8, row_w - name_w - 3 - (sw + 2 if sw else 0)))
+                gap = " " * max(2, row_w - name_w - 3 - display_width(desc_str) - sw)
                 line = f" {name_fn('❯ ' if is_cur else '  ')}{name_fn(pad_right(name, name_w))}   {desc_fn(desc_str)}{gap}{stat_txt}"
                 buf.append("    " + (row_bar(st, line, width - 8) if is_cur else line.rstrip()))
 
@@ -11233,6 +11519,8 @@ def run_interactive_menu(
                 ) + rest
                 if len(page) > rows:
                     page = drop_blanks(page, len(page) - rows)
+            last_home_page = list(page)
+            last_home_footer_len = len(footer_lines)
             paint_screen(page)
 
             k = read_key()
@@ -11246,7 +11534,7 @@ def run_interactive_menu(
                 continue
             if k == "r":
                 try:
-                    paint_stage(tr("stage_refresh"))
+                    paint_footer_stage(tr("stage_refresh"))
                     reload_plan()
                     first_err = next(
                         (
@@ -11289,29 +11577,33 @@ def run_interactive_menu(
                     status_notice = ("warn", tr("notice_prov_cli_disabled", name=spec.display_name))
                     continue
                 if k == "space":
-                    pref.enabled = not pref.enabled
-                    if pref.enabled and spec.key not in loaded_provs:
-                        try:
-                            paint_stage(tr("stage_provider_scan", name=spec.display_name))
-                            p_reps = _scan_one_provider(spec.key)
-                            reports = [r for r in reports if r.provider != spec.key] + p_reps
-                            loaded_provs.add(spec.key)
-                            note_report_diags(p_reps)
-                        except KeyboardInterrupt:
-                            session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
-                            fatal_rc = 130
-                            break
-                        except ContractError as exc:
-                            fail_contract(exc)
-                            fatal_rc = 2
-                            break
-                        except Exception as exc:
-                            pref.enabled = False
-                            add_diag(format_diag(exc))
-                            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
-                        finally:
-                            _flush_tty_input()
-                    elif not pref.enabled:
+                    if not pref.enabled:
+                        if spec.key not in loaded_provs:
+                            try:
+                                paint_footer_stage(tr("stage_provider_scan", name=spec.display_name))
+                                p_reps = _scan_one_provider(spec.key)
+                                reports = [r for r in reports if r.provider != spec.key] + p_reps
+                                loaded_provs.add(spec.key)
+                                pref.enabled = True
+                                note_report_diags(p_reps)
+                            except KeyboardInterrupt:
+                                session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
+                                fatal_rc = 130
+                                break
+                            except ContractError as exc:
+                                fail_contract(exc)
+                                fatal_rc = 2
+                                break
+                            except Exception as exc:
+                                pref.enabled = False
+                                add_diag(format_diag(exc))
+                                status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
+                            finally:
+                                _flush_tty_input()
+                        else:
+                            pref.enabled = True
+                    else:
+                        pref.enabled = False
                         reports = [r for r in reports if r.provider != spec.key]
                         loaded_provs.discard(spec.key)
                     snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
@@ -11367,7 +11659,7 @@ def run_interactive_menu(
                     # Index-only flow when Antigravity "index" scope is enabled and no sessions are eligible.
                     if snap.orphan_summary_cnt > 0 or snap.summaries_read_errors:
                         try:
-                            paint_stage(tr("stage_refresh"))
+                            paint_footer_stage(tr("stage_refresh"))
                             reload_plan()
                         except KeyboardInterrupt:
                             session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
