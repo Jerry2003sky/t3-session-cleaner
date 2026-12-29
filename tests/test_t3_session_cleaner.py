@@ -6,6 +6,7 @@ and T3_CLEAN_TRASH_BIN — never touching ~/.t3, ~/.config, or system Trash.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import dataclasses
 import errno
@@ -5656,16 +5657,18 @@ class TestT3SessionCleaner(unittest.TestCase):
                     self.assertEqual(p.wait(timeout=10), mod.SSH_EXIT_OK, p.stderr.read().decode("utf-8", errors="replace"))
         self.assertEqual(marker_file.read_text(encoding="utf-8").splitlines(), ["OK"] * 4)
 
-        # (4) Integrity & stage1 fail-closed checks: truncated, corrupted byte, bad GO, missing GO, timeout -> exit 87, zero side effect.
+        # (4) Integrity & stage1 fail-closed checks: truncated, head/tail byte tamper, invalid b64, bad/missing GO, idle timeout, EIO, RUN write OSError -> exit 87, zero side effect.
         guard_marker = self.root / "must_not_run.txt"
         guard_src = f"open({str(guard_marker)!r}, 'w').write('RAN')\n"
         launch_g = mod._build_remote_ssh_launch("gpu-box", "python3", ["-n"], expect_pty=False, script_source=guard_src, idle_timeout=1)
         outer_g = launch_g.command[len("python3 -B -c '") : -1]
         assert launch_g.z_wire is not None
-        flipped = bytes([launch_g.z_wire[0] ^ 1]) + launch_g.z_wire[1:]
+        flipped_head = bytes([launch_g.z_wire[0] ^ 1]) + launch_g.z_wire[1:]
+        flipped_tail = launch_g.z_wire[:-1] + bytes([launch_g.z_wire[-1] ^ 1])
         for bad_name, wire_to_send, go_to_send in (
             ("truncated", launch_g.z_wire[:-10], None),
-            ("flipped_byte", flipped, None),
+            ("flipped_head", flipped_head, None),
+            ("flipped_tail", flipped_tail, None),
             ("bad_go", launch_g.z_wire, b"X" * 17),
             ("missing_go", launch_g.z_wire, b""),
         ):
@@ -5683,6 +5686,138 @@ class TestT3SessionCleaner(unittest.TestCase):
                         p.stdin.write(go_to_send)
                 p.stdin.close()
                 self.assertEqual(p.wait(timeout=5), mod.SSH_EXIT_HANDSHAKE, bad_name)
+
+        # Invalid base64 with matching SHA-256 still fails closed with exit 87.
+        bad_b64_wire = b"!!!!" * 8
+        bad_b64_s1 = mod._build_stage1_source(
+            "b" * 32, expect_pty=False, z_len=0, z_sha="",
+            n_len=len(bad_b64_wire), n_sha=hashlib.sha256(bad_b64_wire).hexdigest(), idle_timeout=2,
+        )
+        bad_b64_outer = (
+            "import base64,sys;"
+            f'exec(base64.b64decode("{base64.b64encode(bad_b64_s1.encode("ascii")).decode("ascii")}"),globals())'
+        )
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", bad_b64_outer],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as p_b64:
+            assert p_b64.stdin is not None and p_b64.stdout is not None
+            self.assertEqual(p_b64.stdout.read(36), mod._ssh_token_bytes("b" * 32, "ready_n"))
+            p_b64.stdin.write(bad_b64_wire)
+            p_b64.stdin.flush()
+            p_b64.stdin.close()
+            self.assertEqual(p_b64.wait(timeout=5), mod.SSH_EXIT_HANDSHAKE)
+
+        # Stage1 idle SIGALRM timeout (keep stdin open without completing payload) exits 87.
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", outer_g],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as p_to:
+            assert p_to.stdin is not None and p_to.stdout is not None
+            self.assertEqual(p_to.stdout.read(len(launch_g.ready_z_token)), launch_g.ready_z_token)
+            p_to.stdin.write(launch_g.z_wire[:8])
+            p_to.stdin.flush()
+            self.assertEqual(p_to.wait(timeout=4), mod.SSH_EXIT_HANDSHAKE)
+
+        # Stage1 os.read EIO exits 87; stage1 RUN token write OSError exits exact 87 (not mapped to 81).
+        eio_probe = (
+            "import errno, os\n"
+            "_orig_rd = os.read\n"
+            "def _eio_rd(fd, n):\n"
+            "    if fd == 0: raise OSError(errno.EIO, 'sim eio')\n"
+            "    return _orig_rd(fd, n)\n"
+            "os.read = _eio_rd\n"
+            f"exec({outer_g!r}, {{'__name__': '__main__'}})\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", eio_probe],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as p_eio:
+            assert p_eio.stdout is not None
+            self.assertEqual(p_eio.stdout.read(len(launch_g.ready_z_token)), launch_g.ready_z_token)
+            self.assertEqual(p_eio.wait(timeout=5), mod.SSH_EXIT_HANDSHAKE)
+
+        run_err_probe = (
+            "import errno, os\n"
+            "_orig_wr = os.write\n"
+            "_n = [0]\n"
+            "def _fail_run_wr(fd, data):\n"
+            "    if fd == 1:\n"
+            "        _n[0] += 1\n"
+            "        if _n[0] >= 3: raise OSError(errno.EPIPE, 'broken pipe on RUN')\n"
+            "    return _orig_wr(fd, data)\n"
+            "os.write = _fail_run_wr\n"
+            f"exec({outer_g!r}, {{'__name__': '__main__'}})\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", run_err_probe],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as p_rw:
+            assert p_rw.stdin is not None and p_rw.stdout is not None
+            self.assertEqual(p_rw.stdout.read(len(launch_g.ready_z_token)), launch_g.ready_z_token)
+            p_rw.stdin.write(launch_g.z_wire)
+            p_rw.stdin.flush()
+            self.assertEqual(p_rw.stdout.read(len(launch_g.loaded_token)), launch_g.loaded_token)
+            p_rw.stdin.write(launch_g.go_frame)
+            p_rw.stdin.close()
+            self.assertEqual(p_rw.wait(timeout=5), mod.SSH_EXIT_HANDSHAKE)
+        self.assertFalse(guard_marker.exists())
+
+        # Local timeout integration: pre-GO timeout -> exit 2 (not-run), post-GO WAIT_RUN timeout -> exit 1 (unknown).
+        stall_stub = self.root / "ssh_stall_timeout"
+        stall_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import base64, hashlib, os, re, sys, time\n"
+            "cmd = sys.argv[-1]\n"
+            "m = re.search(r'b64decode\\(\"([A-Za-z0-9+/=]+)\"\\)', cmd)\n"
+            "s1 = base64.b64decode(m.group(1)).decode('ascii')\n"
+            "n = re.search(r\"_t3_s1_n='([0-9a-f]{32})'\", s1).group(1)\n"
+            "zl = int(re.search(r\"_t3_s1_zl=int\\('([0-9]+)'\\)\", s1).group(1))\n"
+            "tok = lambda k: b'\\x1eT3' + hashlib.sha256((n + ':' + k).encode()).hexdigest()[:32].encode() + b'\\x1e'\n"
+            "mode = os.environ.get('TEST_STALL_MODE', 'pre_go')\n"
+            "os.write(1, tok('ready_z'))\n"
+            "if mode == 'pre_go':\n"
+            "    time.sleep(10)\n"
+            "    sys.exit(0)\n"
+            "got = 0\n"
+            "while got < zl:\n"
+            "    c = os.read(0, min(16384, zl - got))\n"
+            "    if not c: sys.exit(87)\n"
+            "    got += len(c)\n"
+            "os.write(1, tok('loaded'))\n"
+            "go = b''\n"
+            "while len(go) < 17:\n"
+            "    c = os.read(0, 17 - len(go))\n"
+            "    if not c: sys.exit(87)\n"
+            "    go += c\n"
+            "time.sleep(10)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        stall_stub.chmod(0o755)
+        real_mono = time.monotonic
+        for stall_mode, exp_rc, exp_phrase in (
+            ("pre_go", 2, "no cleanup was executed"),
+            ("post_go", 1, "outcome is unknown"),
+        ):
+            t_base = real_mono()
+            ticks = [0]
+            def _fast_mono(_b=t_base, _t=ticks):
+                _t[0] += 1
+                # Let handshake reach stalled state for ~15 ticks, then advance past phase_deadline.
+                return _b + (_t[0] * 0.01 if _t[0] < 15 else 200.0 + _t[0] * 0.01)
+            err_to = io.StringIO()
+            with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(stall_stub), "TEST_STALL_MODE": stall_mode}), mock.patch.object(
+                sys.stdin, "isatty", return_value=False
+            ), mock.patch.object(sys.stdout, "isatty", return_value=False), mock.patch(
+                "time.monotonic", side_effect=_fast_mono
+            ), redirect_stderr(err_to):
+                rc_to = mod.run_remote_ssh(
+                    "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
+                    script_source=guard_src, idle_timeout=1,
+                )
+            self.assertEqual(rc_to, exp_rc, f"{stall_mode}: {err_to.getvalue()}")
+            self.assertIn(exp_phrase, err_to.getvalue().lower())
         self.assertFalse(guard_marker.exists())
 
         # Remote idle alarm cancels before business exec: script sleeping > idle_timeout (1s) succeeds.
@@ -5737,6 +5872,48 @@ class TestT3SessionCleaner(unittest.TestCase):
             rc_ooo = mod.run_remote_ssh("gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"), script_source=guard_src)
         self.assertEqual(rc_ooo, 2)
         self.assertIn("handshake", err_ooo.getvalue().lower())
+
+        # (6b) Premature RUN right after LOADED in same turn must fail handshake BEFORE writing GO (<17 bytes received).
+        early_run_log = self.root / "early_run_go_bytes.txt"
+        early_run_stub = self.root / "ssh_early_run"
+        early_run_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import base64, hashlib, os, re, select, sys, time\n"
+            "cmd = sys.argv[-1]\n"
+            "m = re.search(r'b64decode\\(\"([A-Za-z0-9+/=]+)\"\\)', cmd)\n"
+            "s1 = base64.b64decode(m.group(1)).decode('ascii')\n"
+            "n = re.search(r\"_t3_s1_n='([0-9a-f]{32})'\", s1).group(1)\n"
+            "zl = int(re.search(r\"_t3_s1_zl=int\\('([0-9]+)'\\)\", s1).group(1))\n"
+            "tok = lambda k: b'\\x1eT3' + hashlib.sha256((n + ':' + k).encode()).hexdigest()[:32].encode() + b'\\x1e'\n"
+            "os.write(1, tok('ready_z'))\n"
+            "got = 0\n"
+            "while got < zl:\n"
+            "    c = os.read(0, min(16384, zl - got))\n"
+            "    if not c: sys.exit(87)\n"
+            "    got += len(c)\n"
+            "os.write(1, tok('loaded') + tok('run'))\n"
+            "go_seen = bytearray()\n"
+            "dl = time.monotonic() + 0.25\n"
+            "while time.monotonic() < dl:\n"
+            "    r, _, _ = select.select([0], [], [], 0.05)\n"
+            "    if r:\n"
+            "        c = os.read(0, 64)\n"
+            "        if not c: break\n"
+            "        go_seen.extend(c)\n"
+            f"open({str(early_run_log)!r}, 'w').write(str(len(go_seen)))\n"
+            "sys.exit(80)\n",
+            encoding="utf-8",
+        )
+        early_run_stub.chmod(0o755)
+        err_er = io.StringIO()
+        with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(early_run_stub)}), mock.patch.object(
+            sys.stdin, "isatty", return_value=False
+        ), mock.patch.object(sys.stdout, "isatty", return_value=False), redirect_stderr(err_er):
+            rc_er = mod.run_remote_ssh("gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"), script_source=guard_src)
+        self.assertEqual(rc_er, 2, err_er.getvalue())
+        self.assertIn("handshake", err_er.getvalue().lower())
+        if early_run_log.exists():
+            self.assertLess(int(early_run_log.read_text(encoding="utf-8")), 17)
 
         # (7) Non-UTF-8 surrogateescape --t3-home round-trips through ensure_ascii JSON header, and >1024 remote-python is rejected.
         surrogate_home = "/tmp/dir_\udcff_end"
@@ -5819,22 +5996,64 @@ class TestT3SessionCleaner(unittest.TestCase):
                 script_source="print('hello' * 50)\n",
             )
         self.assertEqual(rc_nospc, 1)
+        self.assertIn("failed to write local stdout", err_nospc.getvalue().lower())
         self.assertIn("no space", err_nospc.getvalue().lower())
 
-        # (5) SEND_GO partial writes (1 byte / 3 bytes per write) succeed cleanly; aborting mid-GO keeps go_sent=False.
+        # (4b) Real O_NONBLOCK fd 1 + 2>&1 shared pipe + sustained backpressure (>high_water) delivers all 128 KiB intact.
+        r_bp, w_bp = os.pipe()
+        os.set_blocking(w_bp, False)
+        bp_got = bytearray()
+        def _slow_consumer():
+            time.sleep(0.2)
+            while True:
+                try:
+                    c = os.read(r_bp, 4096)
+                except OSError:
+                    break
+                if not c:
+                    break
+                bp_got.extend(c)
+                time.sleep(0.002)
+        t_bp = threading.Thread(target=_slow_consumer, daemon=True)
+        t_bp.start()
+        bp_payload = "A" * 131072
+        saved_1, saved_2 = os.dup(1), os.dup(2)
+        try:
+            os.dup2(w_bp, 1)
+            os.dup2(w_bp, 2)
+            with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_exec)}), mock.patch.object(
+                sys.stdin, "isatty", return_value=False
+            ), mock.patch.object(sys.stdout, "isatty", return_value=False):
+                rc_bp = mod.run_remote_ssh(
+                    "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
+                    script_source=f"import sys\nsys.stdout.write({bp_payload!r})\nsys.stdout.flush()\n",
+                )
+        finally:
+            os.dup2(saved_1, 1)
+            os.dup2(saved_2, 2)
+            os.close(saved_1)
+            os.close(saved_2)
+            os.close(w_bp)
+            t_bp.join(timeout=5.0)
+            os.close(r_bp)
+        self.assertEqual(rc_bp, 0)
+        self.assertEqual(bp_got.decode("ascii"), bp_payload)
+
+        # (5) SEND_GO partial writes (1 byte and 3 bytes per write) succeed cleanly.
         real_write = os.write
-        def _write_1b(fd, data):
-            if fd > 2 and len(data) <= 17:
-                return real_write(fd, bytes(data[:1]))
-            return real_write(fd, data)
-        with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_exec)}), mock.patch.object(
-            sys.stdin, "isatty", return_value=False
-        ), mock.patch.object(sys.stdout, "isatty", return_value=False), mock.patch("os.write", side_effect=_write_1b):
-            rc_1b = mod.run_remote_ssh(
-                "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
-                script_source="import sys\nsys.exit(0)\n",
-            )
-        self.assertEqual(rc_1b, 0)
+        for step_b in (1, 3):
+            def _write_nb(fd, data, _step=step_b):
+                if fd > 2 and len(data) <= 17:
+                    return real_write(fd, bytes(data[:_step]))
+                return real_write(fd, data)
+            with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_exec)}), mock.patch.object(
+                sys.stdin, "isatty", return_value=False
+            ), mock.patch.object(sys.stdout, "isatty", return_value=False), mock.patch("os.write", side_effect=_write_nb):
+                rc_nb = mod.run_remote_ssh(
+                    "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
+                    script_source="import sys\nsys.exit(0)\n",
+                )
+            self.assertEqual(rc_nb, 0, f"step={step_b}")
 
         # (6) Typeahead y\r injected during upload/handshake in PTY --apply is flushed and does NOT confirm deletion.
         m_fd, s_fd = pty.openpty()
@@ -5880,33 +6099,398 @@ class TestT3SessionCleaner(unittest.TestCase):
                 os.close(s_fd)
             os.close(m_fd)
 
-        # (7) Persistent proxy probe failure during RUN terminates child cleanly in bounded time (no hang).
-        with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_exec)}), mock.patch.object(
-            mod, "_probe_proxy_icanon", return_value=None
-        ):
-            m2, s2 = pty.openpty()
-            try:
-                t_start = time.monotonic()
-                saved_0, saved_1 = os.dup(0), os.dup(1)
+        # (6b) Explicit WAIT_RUN typeahead (injected strictly AFTER GO and BEFORE delayed RUN) is discarded by RUN's TCIFLUSH.
+        wr_go_flag = self.root / "wr_go_received.txt"
+        wr_ta_out = self.root / "wr_ta_seen.txt"
+        wr_ta_stub = self.root / "ssh_wait_run_ta"
+        wr_ta_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import base64, hashlib, os, re, select, sys, termios, time, tty\n"
+            "cmd = sys.argv[-1]\n"
+            "m = re.search(r'b64decode\\(\"([A-Za-z0-9+/=]+)\"\\)', cmd)\n"
+            "s1 = base64.b64decode(m.group(1)).decode('ascii')\n"
+            "n = re.search(r\"_t3_s1_n='([0-9a-f]{32})'\", s1).group(1)\n"
+            "zl = int(re.search(r\"_t3_s1_zl=int\\('([0-9]+)'\\)\", s1).group(1))\n"
+            "tok = lambda k: b'\\x1eT3' + hashlib.sha256((n + ':' + k).encode()).hexdigest()[:32].encode() + b'\\x1e'\n"
+            "orig = termios.tcgetattr(0)\n"
+            "tty.setraw(0, termios.TCSANOW)\n"
+            "try:\n"
+            " os.write(1, tok('ready_z'))\n"
+            " got = 0\n"
+            " while got < zl:\n"
+            "  c = os.read(0, min(16384, zl - got))\n"
+            "  if not c: sys.exit(87)\n"
+            "  got += len(c)\n"
+            " os.write(1, tok('loaded'))\n"
+            " go = b''\n"
+            " while len(go) < 17:\n"
+            "  c = os.read(0, 17 - len(go))\n"
+            "  if not c: sys.exit(87)\n"
+            "  go += c\n"
+            f" open({str(wr_go_flag)!r}, 'w').write('GO')\n"
+            " time.sleep(0.35)\n"
+            " os.write(1, tok('run'))\n"
+            " seen = bytearray()\n"
+            " dl = time.monotonic() + 0.25\n"
+            " while time.monotonic() < dl:\n"
+            "  r, _, _ = select.select([0], [], [], 0.05)\n"
+            "  if r:\n"
+            "   c = os.read(0, 64)\n"
+            "   if not c: break\n"
+            "   seen.extend(c)\n"
+            f" open({str(wr_ta_out)!r}, 'wb').write(bytes(seen))\n"
+            " sys.exit(80)\n"
+            "finally:\n"
+            " termios.tcsetattr(0, termios.TCSANOW, orig)\n",
+            encoding="utf-8",
+        )
+        wr_ta_stub.chmod(0o755)
+        m_wta, s_wta = pty.openpty()
+        try:
+            fcntl.ioctl(s_wta, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+            wr_ta_drv = self.root / "wr_ta_drv.py"
+            wr_ta_drv.write_text(
+                "import importlib.machinery, importlib.util, sys\n"
+                f"ldr = importlib.machinery.SourceFileLoader('t3m', {str(SCRIPT)!r})\n"
+                "sp = importlib.util.spec_from_loader('t3m', ldr)\n"
+                "m = importlib.util.module_from_spec(sp)\n"
+                "sys.modules['t3m'] = m\n"
+                "ldr.exec_module(m)\n"
+                f"sys.exit(m.run_remote_ssh('gpu-box', {sys.executable!r}, ['-n'], m.Style(False), m.Translator('en'), script_source='print(1)\\n'))\n",
+                encoding="utf-8",
+            )
+            p_wta = subprocess.Popen(
+                [sys.executable, str(wr_ta_drv)],
+                stdin=s_wta, stdout=s_wta, stderr=s_wta,
+                env={**self.env, "T3_CLEAN_SSH_BIN": str(wr_ta_stub)},
+                close_fds=True,
+            )
+            os.close(s_wta)
+            s_wta = -1
+            dl_wta = time.monotonic() + 5.0
+            while time.monotonic() < dl_wta and not wr_go_flag.exists():
+                time.sleep(0.02)
+            self.assertTrue(wr_go_flag.exists())
+            # Inject y\r strictly during WAIT_RUN before delayed RUN arrives.
+            os.write(m_wta, b"y\r")
+            self.assertEqual(p_wta.wait(timeout=5), 0)
+            self.assertEqual(wr_ta_out.read_bytes(), b"")
+        finally:
+            if s_wta >= 0:
+                os.close(s_wta)
+            os.close(m_wta)
+
+        # (6c) Direct scan-period typeahead flush tests on confirm_execution() and RawTerminalSession.__enter__().
+        m_cf, s_cf = pty.openpty()
+        stop_cf = threading.Event()
+        def _drain_cf():
+            while not stop_cf.is_set():
                 try:
-                    os.dup2(s2, 0)
-                    os.dup2(s2, 1)
-                    err_probe = io.StringIO()
-                    with redirect_stderr(err_probe):
-                        rc_probe = mod.run_remote_ssh(
-                            "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
-                            script_source="import time\ntime.sleep(10)\n", idle_timeout=2,
-                        )
-                finally:
-                    os.dup2(saved_0, 0)
-                    os.dup2(saved_1, 1)
-                    os.close(saved_0)
-                    os.close(saved_1)
-                self.assertEqual(rc_probe, 2)
-                self.assertLess(time.monotonic() - t_start, 5.0)
+                    r_c, _, _ = select.select([m_cf], [], [], 0.05)
+                except OSError:
+                    break
+                if r_c:
+                    try:
+                        if not os.read(m_cf, 4096):
+                            break
+                    except OSError:
+                        break
+        t_cf_rd = threading.Thread(target=_drain_cf, daemon=True)
+        t_cf_rd.start()
+        try:
+            os.write(m_cf, b"y\r")
+            time.sleep(0.05)
+            def _send_n():
+                time.sleep(0.15)
+                os.write(m_cf, b"n\r")
+            t_cf = threading.Thread(target=_send_n, daemon=True)
+            t_cf.start()
+            sys.stdout.flush()
+            s0, s1 = os.dup(0), os.dup(1)
+            try:
+                os.dup2(s_cf, 0)
+                os.dup2(s_cf, 1)
+                fake_sess = mod.SessionRecord(
+                    profile_name="p0", acp_dir=t,
+                    uuid="22222222-2222-2222-2222-222222222222", category="DELETED",
+                    detail="demo", display_title="demo", paths=[], size_bytes=1024, latest_mtime=0.0,
+                )
+                ans = mod.confirm_execution(
+                    [fake_sess], prune_summaries=False, orphan_summary_count=0,
+                    assume_yes=False, st=mod.Style(False), tr=mod.Translator("en"), t3_home=t,
+                )
+                sys.stdout.flush()
             finally:
-                os.close(s2)
-                os.close(m2)
+                os.dup2(s0, 0)
+                os.dup2(s1, 1)
+                os.close(s0)
+                os.close(s1)
+                t_cf.join(timeout=2.0)
+            self.assertEqual(ans, "no")
+
+            # RawTerminalSession.__enter__ flushes queued pre-TUI keystrokes.
+            m_rt, s_rt = pty.openpty()
+            try:
+                os.write(m_rt, b"\ry")
+                time.sleep(0.05)
+                # Drain echo on m_rt before setcbreak(TCSAFLUSH) so in-process tcsetattr never blocks holding the GIL.
+                while select.select([m_rt], [], [], 0.02)[0]:
+                    os.read(m_rt, 4096)
+                sys.stdout.flush()
+                s0, s1 = os.dup(0), os.dup(1)
+                try:
+                    os.dup2(s_rt, 0)
+                    os.dup2(s_rt, 1)
+                    with mod.RawTerminalSession(mod.Translator("en")):
+                        r_rem, _, _ = select.select([0], [], [], 0.05)
+                        self.assertEqual(r_rem, [])
+                        while select.select([m_rt], [], [], 0.02)[0]:
+                            os.read(m_rt, 4096)
+                    sys.stdout.flush()
+                finally:
+                    os.dup2(s0, 0)
+                    os.dup2(s1, 1)
+                    os.close(s0)
+                    os.close(s1)
+            finally:
+                os.close(s_rt)
+                os.close(m_rt)
+        finally:
+            stop_cf.set()
+            t_cf_rd.join(timeout=1.0)
+            os.close(s_cf)
+            os.close(m_cf)
+
+        # (7) Persistent proxy probe failure strictly during RUN terminates child cleanly in bounded time with rc=1 (unknown).
+        orig_probe = mod._probe_proxy_icanon
+        in_run_flag = [False]
+        def _probe_fail_in_run(fd):
+            if in_run_flag[0]:
+                return None
+            return orig_probe(fd)
+        orig_write_p7 = os.write
+        def _watch_run_marker(fd, data):
+            if fd == 1 and b"IN_RUN_NOW" in bytes(data):
+                in_run_flag[0] = True
+            return orig_write_p7(fd, data)
+        m2, s2 = pty.openpty()
+        try:
+            fcntl.ioctl(s2, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+            orig_attrs_2 = termios.tcgetattr(s2)
+            t_start = time.monotonic()
+            saved_0, saved_1 = os.dup(0), os.dup(1)
+            try:
+                os.dup2(s2, 0)
+                os.dup2(s2, 1)
+                err_probe = io.StringIO()
+                with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_exec)}), mock.patch.object(
+                    mod, "_probe_proxy_icanon", side_effect=_probe_fail_in_run
+                ), mock.patch("os.write", side_effect=_watch_run_marker), redirect_stderr(err_probe):
+                    rc_probe = mod.run_remote_ssh(
+                        "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
+                        script_source="import time\nprint('IN_RUN_NOW', flush=True)\ntime.sleep(10)\n", idle_timeout=2,
+                    )
+            finally:
+                os.dup2(saved_0, 0)
+                os.dup2(saved_1, 1)
+                os.close(saved_0)
+                os.close(saved_1)
+            self.assertTrue(in_run_flag[0])
+            self.assertEqual(rc_probe, 1, err_probe.getvalue())
+            self.assertIn("outcome is unknown", err_probe.getvalue().lower())
+            self.assertLess(time.monotonic() - t_start, 5.0)
+            after_attrs_2 = termios.tcgetattr(s2)
+            self.assertEqual(bool(after_attrs_2[3] & termios.ICANON), bool(orig_attrs_2[3] & termios.ICANON))
+        finally:
+            os.close(s2)
+            os.close(m2)
+
+        # (7b) RUN-phase proxy raw -> cooked (with None->True probe) -> raw mirrors outer ICANON/ISIG and master_fd drain prevents TCSADRAIN stall.
+        cook_flag = self.root / "proxy_in_cooked.txt"
+        resume_flag = self.root / "proxy_resume_raw.txt"
+        mode_stub = self.root / "ssh_mode_toggle"
+        mode_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import base64, hashlib, os, re, sys, termios, time, tty\n"
+            "cmd = sys.argv[-1]\n"
+            "m = re.search(r'b64decode\\(\"([A-Za-z0-9+/=]+)\"\\)', cmd)\n"
+            "s1 = base64.b64decode(m.group(1)).decode('ascii')\n"
+            "n = re.search(r\"_t3_s1_n='([0-9a-f]{32})'\", s1).group(1)\n"
+            "zl = int(re.search(r\"_t3_s1_zl=int\\('([0-9]+)'\\)\", s1).group(1))\n"
+            "tok = lambda k: b'\\x1eT3' + hashlib.sha256((n + ':' + k).encode()).hexdigest()[:32].encode() + b'\\x1e'\n"
+            "orig = termios.tcgetattr(0)\n"
+            "tty.setraw(0, termios.TCSANOW)\n"
+            "try:\n"
+            " os.write(1, b'MOTD_TTY_OK\\r\\n' + tok('ready_z'))\n"
+            " got = 0\n"
+            " while got < zl:\n"
+            "  c = os.read(0, min(16384, zl - got))\n"
+            "  if not c: sys.exit(87)\n"
+            "  got += len(c)\n"
+            " os.write(1, tok('loaded'))\n"
+            " go = b''\n"
+            " while len(go) < 17:\n"
+            "  c = os.read(0, 17 - len(go))\n"
+            "  if not c: sys.exit(87)\n"
+            "  go += c\n"
+            " os.write(1, tok('run') + b'MODE_RUNNING\\r\\n')\n"
+            " time.sleep(0.1)\n"
+            " # Switch proxy slave back to cooked and emit output to slave (must be drained by master_fd!).\n"
+            " termios.tcsetattr(0, termios.TCSANOW, orig)\n"
+            " os.write(0, b'echo_drain_check\\r\\n' * 16)\n"
+            f" open({str(cook_flag)!r}, 'w').write('COOKED')\n"
+            " dl = time.monotonic() + 4.0\n"
+            f" while time.monotonic() < dl and not os.path.exists({str(resume_flag)!r}):\n"
+            "  time.sleep(0.02)\n"
+            " # TCSADRAIN would deadlock if parent failed to drain master_fd!\n"
+            " tty.setraw(0, termios.TCSADRAIN)\n"
+            " os.write(1, b'MODE_RESUMED\\r\\n')\n"
+            " time.sleep(0.2)\n"
+            " sys.exit(80)\n"
+            "finally:\n"
+            " termios.tcsetattr(0, termios.TCSANOW, orig)\n",
+            encoding="utf-8",
+        )
+        mode_stub.chmod(0o755)
+        m_mt, s_mt = pty.openpty()
+        observed_outer_cooked = [False]
+        observed_outer_raw_noisig = [False]
+        injected_none_once = [False]
+        def _probe_with_one_none(fd):
+            res = orig_probe(fd)
+            if res is True and not injected_none_once[0]:
+                injected_none_once[0] = True
+                return None
+            return res
+        def _watch_outer_mode():
+            dl = time.monotonic() + 5.0
+            while time.monotonic() < dl and not cook_flag.exists():
+                time.sleep(0.02)
+            # Wait for parent to observe None -> True and restore outer PTY to cooked.
+            dl2 = time.monotonic() + 2.0
+            while time.monotonic() < dl2:
+                if termios.tcgetattr(m_mt)[3] & termios.ICANON:
+                    observed_outer_cooked[0] = True
+                    break
+                time.sleep(0.02)
+            resume_flag.write_text("GO", encoding="utf-8")
+            dl3 = time.monotonic() + 2.0
+            while time.monotonic() < dl3:
+                lflag = termios.tcgetattr(m_mt)[3]
+                if not (lflag & termios.ICANON) and not (lflag & termios.ISIG):
+                    observed_outer_raw_noisig[0] = True
+                    break
+                time.sleep(0.02)
+        t_mt = threading.Thread(target=_watch_outer_mode, daemon=True)
+        t_mt.start()
+        mt_buf = bytearray()
+        def _drain_mt():
+            while True:
+                try:
+                    r_m, _, _ = select.select([m_mt], [], [], 0.1)
+                except OSError:
+                    break
+                if r_m:
+                    try:
+                        c = os.read(m_mt, 4096)
+                    except OSError:
+                        break
+                    if not c:
+                        break
+                    mt_buf.extend(c)
+                elif not t_mt.is_alive() and b"MODE_RESUMED" in mt_buf:
+                    break
+        t_mt_rd = threading.Thread(target=_drain_mt, daemon=True)
+        t_mt_rd.start()
+        try:
+            fcntl.ioctl(s_mt, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+            s0, s1 = os.dup(0), os.dup(1)
+            try:
+                os.dup2(s_mt, 0)
+                os.dup2(s_mt, 1)
+                with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(mode_stub)}), mock.patch.object(
+                    mod, "_probe_proxy_icanon", side_effect=_probe_with_one_none
+                ):
+                    rc_mt = mod.run_remote_ssh(
+                        "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
+                        script_source="print(1)\n",
+                    )
+            finally:
+                os.dup2(s0, 0)
+                os.dup2(s1, 1)
+                os.close(s0)
+                os.close(s1)
+            self.assertEqual(rc_mt, 0)
+            self.assertTrue(injected_none_once[0])
+            self.assertTrue(observed_outer_cooked[0])
+            self.assertTrue(observed_outer_raw_noisig[0])
+            self.assertIn(b"MOTD_TTY_OK", mt_buf)
+        finally:
+            t_mt.join(timeout=2.0)
+            os.close(s_mt)
+            os.close(m_mt)
+            t_mt_rd.join(timeout=1.0)
+
+        # (7c) Permanent master_fd write error (EIO) during RUN while ssh is alive triggers bounded termination (no hang).
+        m_eio, s_eio = pty.openpty()
+        eio_fired = [False]
+        orig_wr_eio = os.write
+        def _eio_on_key_write(fd, data):
+            if fd > 2 and fd != m_eio and bytes(data) == b"x" and not eio_fired[0]:
+                eio_fired[0] = True
+                raise OSError(errno.EIO, "Input/output error")
+            return orig_wr_eio(fd, data)
+        stop_eio = threading.Event()
+        def _feed_x():
+            buf = bytearray()
+            dl = time.monotonic() + 5.0
+            sent = False
+            while not stop_eio.is_set() and time.monotonic() < dl:
+                try:
+                    r, _, _ = select.select([m_eio], [], [], 0.05)
+                except OSError:
+                    break
+                if r:
+                    try:
+                        c = os.read(m_eio, 4096)
+                    except OSError:
+                        break
+                    if not c:
+                        break
+                    buf.extend(c)
+                    if (not sent) and b"WAIT_FOR_X" in buf:
+                        sent = True
+                        orig_wr_eio(m_eio, b"x")
+        t_eio = threading.Thread(target=_feed_x, daemon=True)
+        t_eio.start()
+        try:
+            fcntl.ioctl(s_eio, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+            t0_eio = time.monotonic()
+            s0, s1 = os.dup(0), os.dup(1)
+            try:
+                os.dup2(s_eio, 0)
+                os.dup2(s_eio, 1)
+                err_eio = io.StringIO()
+                with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(ssh_exec)}), mock.patch(
+                    "os.write", side_effect=_eio_on_key_write
+                ), redirect_stderr(err_eio):
+                    rc_eio = mod.run_remote_ssh(
+                        "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"),
+                        script_source="import time\nprint('WAIT_FOR_X', flush=True)\ntime.sleep(10)\n",
+                    )
+            finally:
+                os.dup2(s0, 0)
+                os.dup2(s1, 1)
+                os.close(s0)
+                os.close(s1)
+            self.assertTrue(eio_fired[0])
+            self.assertEqual(rc_eio, 1, err_eio.getvalue())
+            self.assertLess(time.monotonic() - t0_eio, 5.0)
+        finally:
+            stop_eio.set()
+            t_eio.join(timeout=1.0)
+            os.close(s_eio)
+            os.close(m_eio)
 
         # (8) BlockingIOError on stdin during RUN must NOT close stdin_open; subsequent 'q' still quits cleanly.
         orig_read = os.read
@@ -6007,6 +6591,168 @@ class TestT3SessionCleaner(unittest.TestCase):
             if s4 >= 0:
                 os.close(s4)
             os.close(m4)
+
+        # (9b) PRE SIGINT -> 130 (not-run), RUN SIGHUP -> 129 (unknown), RUN SIGCONT -> clean 0; signal handlers & wakeup_fd restored; full stderr pipe never blocks exit.
+        pre_sig_stub = self.root / "ssh_pre_sigint"
+        pre_sig_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, time\n"
+            "os.kill(os.getppid(), signal.SIGINT)\n"
+            "time.sleep(5)\n",
+            encoding="utf-8",
+        )
+        pre_sig_stub.chmod(0o755)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sighup = signal.getsignal(signal.SIGHUP)
+        err_pre_int = io.StringIO()
+        with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(pre_sig_stub)}), mock.patch.object(
+            sys.stdin, "isatty", return_value=False
+        ), mock.patch.object(sys.stdout, "isatty", return_value=False), redirect_stderr(err_pre_int):
+            rc_pre_int = mod.run_remote_ssh(
+                "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"), script_source="print(1)\n"
+            )
+        self.assertEqual(rc_pre_int, 130)
+        self.assertIn("no cleanup was executed", err_pre_int.getvalue().lower())
+        self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), prev_sighup)
+        old_wfd = signal.set_wakeup_fd(-1)
+        self.assertEqual(old_wfd, -1)
+
+        # SIGHUP during RUN returns 129 with unknown outcome and restores terminal (reset SIGHUP to SIG_DFL in case test runner runs under SIG_IGN).
+        m_hup, s_hup = pty.openpty()
+        p_hup = None
+        try:
+            fcntl.ioctl(s_hup, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+            orig_hup = termios.tcgetattr(s_hup)
+            p_hup = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "--lang", "en", "-i"],
+                stdin=s_hup, stdout=s_hup, stderr=s_hup,
+                env={**self.env, "T3_CLEAN_SSH_BIN": str(ssh_exec)},
+                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+                close_fds=True,
+            )
+            os.close(s_hup)
+            s_hup = -1
+            buf_h = bytearray()
+            dl_h = time.monotonic() + 8.0
+            while time.monotonic() < dl_h and b"t3-session-cleaner" not in buf_h:
+                rh, _, _ = select.select([m_hup], [], [], 0.1)
+                if rh:
+                    try:
+                        ch = os.read(m_hup, 4096)
+                    except OSError:
+                        break
+                    if not ch:
+                        break
+                    buf_h.extend(ch)
+            self.assertIn(b"t3-session-cleaner", buf_h)
+            p_hup.send_signal(signal.SIGHUP)
+            self.assertEqual(p_hup.wait(timeout=5), 129)
+            rest_hup = termios.tcgetattr(m_hup)
+            self.assertEqual(bool(rest_hup[3] & termios.ICANON), bool(orig_hup[3] & termios.ICANON))
+        finally:
+            if p_hup is not None and p_hup.poll() is None:
+                p_hup.kill()
+                p_hup.wait(timeout=2)
+            if s_hup >= 0:
+                os.close(s_hup)
+            os.close(m_hup)
+
+        # SIGCONT during RUN re-syncs cleanly and exits 0.
+        m_cnt, s_cnt = pty.openpty()
+        p_cnt = None
+        try:
+            fcntl.ioctl(s_cnt, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+            p_cnt = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "--lang", "en", "-i"],
+                stdin=s_cnt, stdout=s_cnt, stderr=s_cnt,
+                env={**self.env, "T3_CLEAN_SSH_BIN": str(ssh_exec)},
+                close_fds=True,
+            )
+            os.close(s_cnt)
+            s_cnt = -1
+            buf_c = bytearray()
+            dl_c = time.monotonic() + 8.0
+            while time.monotonic() < dl_c and b"Quit" not in buf_c:
+                rc_s, _, _ = select.select([m_cnt], [], [], 0.1)
+                if rc_s:
+                    try:
+                        cc = os.read(m_cnt, 4096)
+                    except OSError:
+                        break
+                    if not cc:
+                        break
+                    buf_c.extend(cc)
+            self.assertIn(b"Quit", buf_c)
+            p_cnt.send_signal(signal.SIGCONT)
+            time.sleep(0.1)
+            os.write(m_cnt, b"q")
+            dl_q = time.monotonic() + 5.0
+            while time.monotonic() < dl_q and p_cnt.poll() is None:
+                rc_s, _, _ = select.select([m_cnt], [], [], 0.05)
+                if rc_s:
+                    try:
+                        if not os.read(m_cnt, 4096):
+                            break
+                    except OSError:
+                        break
+            self.assertEqual(p_cnt.wait(timeout=2), 0)
+        finally:
+            if p_cnt is not None and p_cnt.poll() is None:
+                p_cnt.kill()
+                p_cnt.wait(timeout=2)
+            if s_cnt >= 0:
+                os.close(s_cnt)
+            os.close(m_cnt)
+
+        # Final drain with held stdout pipe still flushes trailing non-newline PRE diagnostic to stderr, and full stderr pipe never blocks exit.
+        hold_fail_stub = self.root / "ssh_hold_pre_fail"
+        hold_fail_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import os, subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], stdout=1, stderr=2, close_fds=False)\n"
+            "os.write(1, b'Account locked no-nl')\n"
+            "sys.exit(255)\n",
+            encoding="utf-8",
+        )
+        hold_fail_stub.chmod(0o755)
+        res_hf = subprocess.run(
+            [sys.executable, str(SCRIPT), "--ssh", "gpu-box", "--remote-python", sys.executable, "--t3-home", str(t), "-n", "--lang", "en"],
+            env={**self.env, "T3_CLEAN_SSH_BIN": str(hold_fail_stub)},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6, check=False,
+        )
+        self.assertEqual(res_hf.returncode, 255)
+        self.assertIn("Account locked no-nl", res_hf.stderr)
+
+        r_full, w_full = os.pipe()
+        os.set_blocking(w_full, False)
+        try:
+            while True:
+                try:
+                    os.write(w_full, b"Z" * 4096)
+                except BlockingIOError:
+                    break
+            os.set_blocking(w_full, True)
+            t0_fe = time.monotonic()
+            s2_save = os.dup(2)
+            try:
+                os.dup2(w_full, 2)
+                with mock.patch.dict(os.environ, {"T3_CLEAN_SSH_BIN": str(hold_fail_stub)}), mock.patch.object(
+                    sys.stdin, "isatty", return_value=False
+                ), mock.patch.object(sys.stdout, "isatty", return_value=False):
+                    rc_fe = mod.run_remote_ssh(
+                        "gpu-box", sys.executable, ["-n"], mod.Style(False), mod.Translator("en"), script_source="print(1)\n"
+                    )
+            finally:
+                os.dup2(s2_save, 2)
+                os.close(s2_save)
+            self.assertEqual(rc_fe, 255)
+            self.assertLess(time.monotonic() - t0_fe, 1.5)
+        finally:
+            os.close(r_full)
+            os.close(w_full)
 
         # (10) SIGWINCH propagates updated window size through local proxy PTY into remote PTY.
         ws_out = self.root / "remote_winsize.txt"
