@@ -43,16 +43,20 @@ def _make_pi_t3_db(t3_home: Path) -> Path:
             provider_instance_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT
         );
         CREATE TABLE orchestration_v2_projection_provider_threads (
-            thread_id TEXT, provider TEXT, provider_thread_id TEXT, payload_json TEXT
+            thread_id TEXT, provider TEXT, provider_thread_id TEXT,
+            provider_session_id TEXT, payload_json TEXT
         );
         CREATE TABLE orchestration_v2_projection_run_attempts (
-            thread_id TEXT, provider TEXT, payload_json TEXT
+            thread_id TEXT, provider TEXT, provider_thread_id TEXT,
+            status TEXT, payload_json TEXT
         );
         CREATE TABLE orchestration_v2_projection_subagents (
-            thread_id TEXT, provider TEXT, payload_json TEXT
+            thread_id TEXT, provider TEXT, provider_thread_id TEXT,
+            child_thread_id TEXT, status TEXT, payload_json TEXT
         );
         CREATE TABLE orchestration_v2_projection_context_handoffs (
-            thread_id TEXT, status TEXT, payload_json TEXT
+            context_handoff_id TEXT, thread_id TEXT, to_provider_thread_id TEXT,
+            status TEXT, payload_json TEXT
         );
         CREATE TABLE orchestration_v2_projection_context_transfers (
             source_thread_id TEXT, target_thread_id TEXT, status TEXT, payload_json TEXT
@@ -67,6 +71,9 @@ def _make_pi_t3_db(t3_home: Path) -> Path:
         CREATE TABLE orchestration_v2_projection_provider_sessions (
             provider_session_id TEXT, thread_id TEXT, provider TEXT,
             driver TEXT, status TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_session_bindings (
+            provider_session_id TEXT, thread_id TEXT
         );
         CREATE TABLE provider_session_runtime (
             thread_id TEXT, provider_name TEXT, runtime_payload_json TEXT
@@ -137,17 +144,18 @@ def _add_pi_thread(
     pt_payload: Dict[str, object] = {
         "driver": "pi",
         "providerInstanceId": "pi",
+        "providerSessionId": psid_v,
         "nativeThreadRef": {"driver": "pi", "nativeId": pstr},
     }
     if head_id is not None:
         pt_payload["nativeConversationHeadRef"] = {"driver": "pi", "nativeId": head_id}
     conn.execute(
-        "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
-        (tid, "pi", ptid_v, json.dumps(pt_payload)),
+        "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+        (tid, "pi", ptid_v, psid_v, json.dumps(pt_payload)),
     )
     conn.execute(
         "INSERT INTO orchestration_v2_projection_provider_sessions VALUES (?,?,?,?,?,?)",
-        (psid_v, tid, "pi", "pi", session_status, json.dumps({"driver": "pi", "nativeThreadRef": {"driver": "pi", "nativeId": pstr}})),
+        (psid_v, tid, "pi", "pi", session_status, json.dumps({"driver": "pi", "id": psid_v, "status": session_status})),
     )
     for turn_id, status, started_at, completed_at, native_turn_id in turns:
         tp: Dict[str, object] = {"nativeThreadRef": {"driver": "pi", "nativeId": pstr}}
@@ -242,13 +250,32 @@ class TestPiCleanup(unittest.TestCase):
             _, err_env, _ = mod.resolve_pi_home(self.t3_home, self.pi_home)
         self.assertIsNotNone(err_env)
 
-        for bad_la in (["--session-dir", "/tmp/s"], ["--session-dir=/tmp/s"], ["--agent-dir=/tmp/a"], "not-a-list"):
+        # Valid launchArgs strings (empty "" or "--approve") are accepted; custom dir flags or bad quoting fail closed.
+        for ok_la in ("", "--approve", "--model sonnet"):
+            (ud / "settings.json").write_text(
+                json.dumps({"providerInstances": {"pi": {"driver": "pi", "enabled": True, "config": {"launchArgs": ok_la}}}}),
+                encoding="utf-8",
+            )
+            _, err_ok_la, _ = mod.resolve_pi_home(self.t3_home)
+            self.assertIsNone(err_ok_la, f"expected valid launchArgs={ok_la!r}, got {err_ok_la}")
+
+        for bad_la in (
+            "--session-dir /tmp/s",
+            "--session-dir=/tmp/s",
+            "--agent-dir=/tmp/a",
+            "--unterminated 'quote",
+            ["--session-dir", "/tmp/s"],
+            12345,
+        ):
             (ud / "settings.json").write_text(
                 json.dumps({"providerInstances": {"pi": {"driver": "pi", "enabled": True, "launchArgs": bad_la}}}),
                 encoding="utf-8",
             )
             _, err_la, _ = mod.resolve_pi_home(self.t3_home)
             self.assertIsNotNone(err_la, f"expected fail-closed for launchArgs={bad_la!r}")
+            # Even when --pi-home is supplied, --agent-dir / --session-dir in launchArgs must still fail closed!
+            _, err_la_cli, _ = mod.resolve_pi_home(self.t3_home, self.pi_home)
+            self.assertIsNotNone(err_la_cli, f"expected --pi-home still fail-closed for launchArgs={bad_la!r}")
 
         (ud / "settings.json").unlink()
         (self.pi_home / "settings.json").write_text(json.dumps({"sessionDir": "/tmp/custom"}), encoding="utf-8")
@@ -439,8 +466,8 @@ class TestPiCleanup(unittest.TestCase):
         _add_pi_thread(db, tid="t-live", title="LivePi", jsonl_path=p_live_head, head_id=None, deleted_at=None)
         conn = sqlite3.connect(db)
         conn.execute(
-            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
-            ("t-live", "pi", json.dumps({"driver": "pi", "nativeThreadId": str(p_live_sup)})),
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?,?,?)",
+            ("t-live", "pi", "pt:t-live", "completed", json.dumps({"driver": "pi", "nativeThreadId": str(p_live_sup)})),
         )
         conn.commit()
         conn.close()
@@ -491,8 +518,8 @@ class TestPiCleanup(unittest.TestCase):
         )
         conn = sqlite3.connect(db)
         conn.execute(
-            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?)",
-            ("t-nonexistent-thread", "pi", json.dumps({"driver": "pi", "nativeThreadId": str(p_miss_t)})),
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?,?,?)",
+            ("t-nonexistent-thread", "pi", "pt:nonexistent", "completed", json.dumps({"driver": "pi", "nativeThreadId": str(p_miss_t)})),
         )
 
         # (2) Failed effect_outbox referencing ONLY providerSessionId (no literal path!) -> ID reverse-lookup protects!
@@ -709,6 +736,7 @@ class TestPiCleanup(unittest.TestCase):
 
         # (3) Linux /proc/<pid>/cwd with ' (deleted)' suffix + environ T3CODE_THREAD_ID probe.
         fake_proc = self.tmp / "fake_proc_pi"
+        (fake_proc / str(os.getpid()) / "fd").mkdir(parents=True)
         p1 = fake_proc / "9001"
         p1.mkdir(parents=True)
         (p1 / "comm").write_text("pi\n", encoding="utf-8")
@@ -881,6 +909,468 @@ class TestPiCleanup(unittest.TestCase):
         self.assertTrue(p1.exists() and (b1 / "chunk.txt").exists())
         self.assertIn("after-trash", p2.read_text(encoding="utf-8"))  # never overwritten!
         self.assertIn("skipped 1 session group", r_res.stdout)
+
+    def test_pi_protection_graph_session_bindings_breaker_and_turn_driver(self) -> None:
+        db = _make_pi_t3_db(self.t3_home)
+        now = time.time()
+        old = now - 72 * 3600
+        old_iso = _iso_utc(old)
+        t0, t1 = old - 600, old - 500
+        slug = "--tmp-graph--"
+        shifted_now = now + 48 * 3600
+
+        def make_del(idx: int, tid: str) -> Tuple[str, Path]:
+            uid = f"77777777-1111-4111-8111-{idx:012d}"
+            p = _write_pi_session(
+                self.pi_home, slug, uid, header_ts=_iso_utc(t0), mtime=old, cwd=f"/tmp/g-{idx}",
+                entries=[{"type": "message", "id": f"m{idx}", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "x"}}],
+            )
+            _add_pi_thread(
+                db, tid=tid, title=f"Del{idx}", jsonl_path=p, head_id=f"m{idx}", deleted_at=old_iso,
+                turns=[(f"turn-{idx}", "completed", _iso_utc(t1 - 5), _iso_utc(t1 + 5), f"m{idx}")],
+            )
+            return uid, p
+
+        # (1) Live pending provider_threads with nativeThreadRef=null and forkedFrom.providerThreadId -> protects D1!
+        u1, _p1 = make_del(1, "t-d1")
+        # (2) Ready handoff referenced by live provider_threads.handoffIds + failed handoff -> protect D2 & D3!
+        u2, _p2 = make_del(2, "t-d2")
+        u3, _p3 = make_del(3, "t-d3")
+        # (3) Waiting subagent referencing D4 via provider_thread_id / child_thread_id -> protects D4!
+        u4, _p4 = make_del(4, "t-d4")
+        # (4) Session bindings: D5's provider_session S2 is missing; D6's S2 is running & bound via bindings to live L!
+        u5, p5 = make_del(5, "t-d5")
+        u6, _p6 = make_del(6, "t-d6")
+        # (5) D7 has a second deleted thread bound via provider_session_bindings with a RECENT deleted_at -> blocked by 24h!
+        u7, _p7 = make_del(7, "t-d7")
+        # (6) D8 has ONLY a codex-attributed turn (no Pi turn) -> MUST NOT reconcile user message!
+        u8 = "77777777-1111-4111-8111-000000000008"
+        p8 = _write_pi_session(
+            self.pi_home, slug, u8, header_ts=_iso_utc(t0), mtime=old, cwd="/tmp/g-8",
+            entries=[{"type": "message", "id": "m8", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "x"}}],
+        )
+        _add_pi_thread(db, tid="t-d8", title="Del8", jsonl_path=p8, head_id="m8", deleted_at=old_iso, turns=[])
+        # (7) D9 is protected via orchestration_v2_legacy_imports (4th import guard)!
+        u9, _p9 = make_del(9, "t-d9")
+        # (8) D10 has a missing parentSession AND all user messages reconciled by turns -> directly hits rev_pi_parent!
+        u10 = "77777777-1111-4111-8111-000000000010"
+        p10 = _write_pi_session(
+            self.pi_home, slug, u10, header_ts=_iso_utc(t0), mtime=old, cwd="/tmp/g-10",
+            parent_session=str(self.pi_home / "sessions" / slug / "2026-12-19T00-00-00-000Z_88888888-1111-4111-8111-000000000001.jsonl"),
+            entries=[{"type": "message", "id": "m10", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "x"}}],
+        )
+        _add_pi_thread(
+            db, tid="t-d10", title="Del10", jsonl_path=p10, head_id="m10", deleted_at=old_iso,
+            turns=[("turn-10", "completed", _iso_utc(t1 - 5), _iso_utc(t1 + 5), "m10")],
+        )
+        # (9) Control clean session D11 -> stays DELETED & selected!
+        u11, _p11 = make_del(11, "t-d11")
+
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)",
+            ("t-live-g", "LiveG", "pi", "pi", None, None, json.dumps({})),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+            ("t-live-g", "pi", "pt:live-fork", "ps:live-g", json.dumps({
+                "driver": "pi", "nativeThreadRef": None,
+                "forkedFrom": {"providerThreadId": "pt:t-d1"},
+                "handoffIds": ["ho:ready-d2"],
+            })),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_context_handoffs VALUES (?,?,?,?,?)",
+            ("ho:ready-d2", "t-d2", "pt:live-fork", "ready", json.dumps({
+                "id": "ho:ready-d2", "fromProviderThreadIds": ["pt:t-d2"], "toProviderThreadId": "pt:live-fork",
+            })),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_context_handoffs VALUES (?,?,?,?,?)",
+            ("ho:failed-d3", "t-d3", "pt:other", "failed", json.dumps({
+                "id": "ho:failed-d3", "fromProviderThreadIds": ["pt:t-d3"],
+            })),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?,?,?,?)",
+            ("t-d4", "pi", "pt:t-d4", "t-d4", "waiting", json.dumps({"providerThreadId": "pt:t-d4", "childThreadId": "t-d4"})),
+        )
+        # Break D5 session (missing ps:t-d5) and bind D6 to a running session owned by t-live-g!
+        conn.execute("DELETE FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id='ps:t-d5'")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_sessions VALUES (?,?,?,?,?,?)",
+            ("ps:shared-run", "t-live-g", "pi", "pi", "running", json.dumps({"driver": "pi", "status": "running"})),
+        )
+        conn.execute("INSERT INTO orchestration_v2_projection_provider_session_bindings VALUES (?,?)", ("ps:shared-run", "t-d6"))
+        # Bind D7's session to a second deleted thread deleted only 1h before shifted_now!
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)",
+            ("t-d7-rec", "Del7Rec", "pi", "pi", None, _iso_utc(shifted_now - 3600), json.dumps({})),
+        )
+        conn.execute("INSERT INTO orchestration_v2_projection_provider_session_bindings VALUES (?,?)", ("ps:t-d7", "t-d7-rec"))
+        # Insert codex turn for D8 (must not grant Pi reconciliation!).
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns VALUES (?,?,?,?,?,?,?)",
+            ("turn-8-codex", "t-d8", "pt:t-d8", "completed", _iso_utc(t1 - 5), _iso_utc(t1 + 5),
+             json.dumps({"nativeThreadRef": {"driver": "codex", "nativeId": str(p8)}})),
+        )
+        # Legacy imports table for D9.
+        conn.execute("CREATE TABLE orchestration_v2_legacy_imports (thread_id TEXT)")
+        conn.execute("INSERT INTO orchestration_v2_legacy_imports VALUES ('t-d9')")
+        conn.commit()
+        conn.close()
+
+        with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod.time, "time", return_value=shifted_now):
+            rep, pi_st = mod.build_pi_plan(
+                self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=24.0,
+                skip_lsof=True, strict_circuit_breaker=True, tr=mod.Translator("en"),
+            )
+            assert rep is not None and pi_st is not None
+            by_u = {s.uuid: s for s in rep.sessions}
+            self.assertEqual(by_u[u11].category, "DELETED")
+            self.assertTrue(by_u[u11].selected)
+            for prot_u in (u1, u2, u3, u4, u5, u6, u8, u9, u10):
+                self.assertEqual(by_u[prot_u].category, "ACTIVE", f"expected {prot_u} protected")
+                self.assertFalse(by_u[prot_u].selected)
+            self.assertEqual(by_u[u7].hard_block_reason, "pi_cooldown_24h")
+            self.assertFalse(by_u[u7].selected)
+            # Directly verify D10 fails specifically on rev_pi_parent (not unreconciled message!).
+            _, _, entries_d, _, _, _, _ = mod._scan_pi_disk(self.pi_home)
+            err_10, _, _ = mod._verify_pi_candidate_full(entries_d[(p10.parent.resolve(), p10.name)], pi_st, {}, tr=mod.Translator("en"))
+            self.assertEqual(err_10, mod.Translator("en")("rev_pi_parent"))
+
+            # Active 0-match circuit breaker: live Pi thread with non-absolute bare UUID nativeId MUST trip breaker!
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "UPDATE orchestration_v2_projection_provider_threads SET payload_json=? WHERE provider_thread_id='pt:live-fork'",
+                (json.dumps({"driver": "pi", "nativeThreadRef": {"driver": "pi", "nativeId": u11}}),),
+            )
+            conn.commit()
+            conn.close()
+            with self.assertRaises(mod.ContractError):
+                mod.build_pi_plan(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", skip_lsof=True, strict_circuit_breaker=True)
+
+            # Live Pi thread with unmatched absolute .jsonl path ALSO trips active 0-match circuit breaker!
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "UPDATE orchestration_v2_projection_provider_threads SET payload_json=? WHERE provider_thread_id='pt:live-fork'",
+                (json.dumps({"driver": "pi", "nativeThreadRef": {"driver": "pi", "nativeId": "/nonexistent/2026-12-20T00-00-00-000Z_99999999-1111-4111-8111-000000000099.jsonl"}}),),
+            )
+            conn.commit()
+            conn.close()
+            with self.assertRaises(mod.ContractError):
+                mod.build_pi_plan(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", skip_lsof=True, strict_circuit_breaker=True)
+
+            # Whitespace-only JSON in effect_outbox MUST fail closed with ContractError!
+            conn = sqlite3.connect(db)
+            conn.execute("DELETE FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id='pt:live-fork'")
+            conn.execute("INSERT INTO orchestration_v2_effect_outbox VALUES ('t-x', 'failed', '   ')")
+            conn.commit()
+            conn.close()
+            with self.assertRaises(mod.ContractError):
+                mod.build_pi_plan(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", skip_lsof=True, strict_circuit_breaker=True)
+            self.assertTrue(p5.exists())
+
+    def test_pi_purity_escapes_subagent_dirs_blobs_ctime_and_reverify_drift(self) -> None:
+        db = _make_pi_t3_db(self.t3_home)
+        now = time.time()
+        old = now - 72 * 3600
+        old_iso = _iso_utc(old)
+        t0, t1 = old - 600, old - 500
+        slug = "--tmp-drift--"
+        shifted_now = now + 48 * 3600
+
+        # (1) Corrupt user timestamp (even with exact turn id), trailing record without id, self-referential parentSession.
+        u_bad_ts = "88888888-1111-4111-8111-000000000001"
+        p_bad_ts = _write_pi_session(
+            self.pi_home, slug, u_bad_ts, header_ts=_iso_utc(t0), mtime=old,
+            entries=[{"type": "message", "id": "bt1", "timestamp": "not-a-date", "message": {"role": "user", "content": "x"}}],
+        )
+        _add_pi_thread(db, tid="t-bt", title="BT", jsonl_path=p_bad_ts, head_id="bt1", deleted_at=old_iso, turns=[("tbt", "completed", _iso_utc(t1), _iso_utc(t1), "bt1")])
+
+        u_no_id = "88888888-1111-4111-8111-000000000002"
+        p_no_id = _write_pi_session(
+            self.pi_home, slug, u_no_id, header_ts=_iso_utc(t0), mtime=old,
+            entries=[
+                {"type": "message", "id": "ni1", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "x"}},
+                {"type": "message", "timestamp": _iso_utc(t1 + 1), "message": {"role": "assistant", "content": "no id tail"}},
+            ],
+        )
+        _add_pi_thread(db, tid="t-ni", title="NI", jsonl_path=p_no_id, head_id="ni1", deleted_at=old_iso, turns=[("tni", "completed", _iso_utc(t1), _iso_utc(t1), "ni1")])
+
+        u_self_p = "88888888-1111-4111-8111-000000000003"
+        p_self_p = self.pi_home / "sessions" / slug / f"2026-12-20T00-00-00-000Z_{u_self_p}.jsonl"
+        _write_pi_session(
+            self.pi_home, slug, u_self_p, header_ts=_iso_utc(t1 + 10), mtime=old, parent_session=str(p_self_p),
+            entries=[{"type": "message", "id": "sp1", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "x"}}],
+        )
+        _add_pi_thread(db, tid="t-sp", title="SP", jsonl_path=p_self_p, head_id="sp1", deleted_at=old_iso, turns=[])
+
+        # (2) Sibling <TS>_<UUID>/ (pi-subagents) AND <UUID>/ directories both protect!
+        u_sub_stem = "88888888-1111-4111-8111-000000000004"
+        p_sub_stem = _write_pi_session(
+            self.pi_home, slug, u_sub_stem, header_ts=_iso_utc(t0), mtime=old,
+            entries=[{"type": "message", "id": "ss1", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "x"}}],
+        )
+        _add_pi_thread(db, tid="t-ss", title="SS", jsonl_path=p_sub_stem, head_id="ss1", deleted_at=old_iso, turns=[("tss", "completed", _iso_utc(t1), _iso_utc(t1), "ss1")])
+        (p_sub_stem.parent / p_sub_stem.stem).mkdir()
+
+        # (3) Unicode-escaped "spill\u0050ath" + symlinked external blobs dir rescues candidate!
+        u_esc = "88888888-1111-4111-8111-000000000005"
+        p_esc = _write_pi_session(
+            self.pi_home, slug, u_esc, header_ts=_iso_utc(t0), mtime=old,
+            entries=[{"type": "message", "id": "es1", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "x"}}],
+        )
+        esc_blobs = p_esc.parent / f"{u_esc}-blobs"
+        esc_blobs.mkdir()
+        (esc_blobs / "out.txt").write_text("hi", encoding="utf-8")
+        os.utime(esc_blobs / "out.txt", (old, old))
+        ext_link = self.tmp / "blobs_alias"
+        os.symlink(esc_blobs, ext_link)
+        _add_pi_thread(db, tid="t-es", title="ES", jsonl_path=p_esc, head_id="es1", deleted_at=old_iso, turns=[("tes", "completed", _iso_utc(t1), _iso_utc(t1), "es1")])
+        # Retained file cites ext_link/out.txt with JSON-escaped key "spill\u0050ath"!
+        p_ret = _write_pi_session(self.pi_home, slug, "88888888-1111-4111-8111-000000000090", header_ts=_iso_utc(t0), mtime=old)
+        with p_ret.open("a", encoding="utf-8") as fh:
+            fh.write('{"type":"toolResult","id":"tr-esc","details":{"spill\\u0050ath":' + json.dumps(str(ext_link / "out.txt")) + '}}\n')
+
+        # (4) Blobs dir self recent mtime blocks candidate via 24h floor!
+        u_bdir_rec = "88888888-1111-4111-8111-000000000006"
+        p_bdir_rec = _write_pi_session(
+            self.pi_home, slug, u_bdir_rec, header_ts=_iso_utc(t0), mtime=old,
+            entries=[{"type": "message", "id": "bd1", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "x"}}],
+        )
+        bd_rec = p_bdir_rec.parent / f"{u_bdir_rec}-blobs"
+        bd_rec.mkdir()
+        os.utime(bd_rec, (shifted_now - 60, shifted_now - 60))
+        _add_pi_thread(db, tid="t-bdr", title="BDR", jsonl_path=p_bdir_rec, head_id="bd1", deleted_at=old_iso, turns=[("tbdr", "completed", _iso_utc(t1), _iso_utc(t1), "bd1")])
+
+        # (5) Preview closure ordering: child B is in cooldown -> parent A is already rescued in preview!
+        u_pa = "88888888-1111-4111-8111-000000000007"
+        u_cb = "88888888-1111-4111-8111-000000000008"
+        p_pa = _write_pi_session(
+            self.pi_home, slug, u_pa, header_ts=_iso_utc(t0), mtime=old,
+            entries=[{"type": "message", "id": "pa1", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "a"}}],
+        )
+        p_cb = _write_pi_session(
+            self.pi_home, slug, u_cb, header_ts=_iso_utc(t1 + 10), mtime=old, parent_session=str(p_pa),
+            entries=[
+                {"type": "message", "id": "pa1", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "a"}},
+                {"type": "message", "id": "cb1", "timestamp": _iso_utc(t1 + 20), "message": {"role": "user", "content": "b"}},
+            ],
+        )
+        _add_pi_thread(db, tid="t-pa", title="PA", jsonl_path=p_pa, head_id="pa1", deleted_at=old_iso, turns=[("tpa", "completed", _iso_utc(t1), _iso_utc(t1), "pa1")])
+        _add_pi_thread(db, tid="t-cb", title="CB", jsonl_path=p_cb, head_id="cb1", deleted_at=_iso_utc(shifted_now - 3600), turns=[("tcb", "completed", _iso_utc(t1 + 20), _iso_utc(t1 + 20), "cb1")])
+
+        # (6) Clean candidate for Step 6 retained-file drift tests!
+        u_drift = "88888888-1111-4111-8111-000000000009"
+        p_drift = _write_pi_session(
+            self.pi_home, slug, u_drift, header_ts=_iso_utc(t0), mtime=old,
+            entries=[{"type": "message", "id": "dr1", "timestamp": _iso_utc(t1), "message": {"role": "user", "content": "d"}}],
+        )
+        drift_blobs = p_drift.parent / f"{u_drift}-blobs"
+        drift_blobs.mkdir()
+        (drift_blobs / "b.txt").write_text("data", encoding="utf-8")
+        os.utime(drift_blobs / "b.txt", (old, old))
+        os.utime(drift_blobs, (old, old))
+        _add_pi_thread(db, tid="t-dr", title="DR", jsonl_path=p_drift, head_id="dr1", deleted_at=old_iso, turns=[("tdr", "completed", _iso_utc(t1), _iso_utc(t1), "dr1")])
+
+        with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod.time, "time", return_value=shifted_now):
+            rep, _ = mod.build_pi_plan(
+                self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=24.0,
+                skip_lsof=True, strict_circuit_breaker=True, tr=mod.Translator("en"),
+            )
+            assert rep is not None
+            by_u = {s.uuid: s for s in rep.sessions}
+            for prot_u in (u_bad_ts, u_no_id, u_self_p, u_sub_stem, u_esc, u_pa):
+                self.assertEqual(by_u[prot_u].category, "ACTIVE", f"expected {prot_u} protected in preview")
+            self.assertEqual(by_u[u_bdir_rec].hard_block_reason, "pi_cooldown_24h")
+            self.assertFalse(by_u[u_bdir_rec].selected)
+            self.assertTrue(by_u[u_drift].selected)
+
+            # Inject Step 6 retained-file append of spillPath pointing to drift_blobs -> convergent loop rescues u_drift!
+            p_ret_orig = p_ret.read_text(encoding="utf-8")
+            injected = [False]
+            def _inject_spill_in_step6():
+                if not injected[0]:
+                    injected[0] = True
+                    with p_ret.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "toolResult", "id": "tr-late", "details": {"spillPath": str(drift_blobs / "b.txt")}}) + "\n")
+                return (set(), set(), None)
+            with mock.patch.object(mod, "_detect_active_pi_cwds", side_effect=_inject_spill_in_step6):
+                rev_sp = mod.reverify_pi_before_execute(
+                    self.t3_home, mod.Translator("en"), [by_u[u_drift]], pi_home=self.pi_home, min_age_hours=24.0, skip_lsof=True,
+                )
+            self.assertEqual(rev_sp.approved, [])
+            self.assertEqual(len(rev_sp.blocked), 1)
+            self.assertIn("spillPath", rev_sp.blocked[0][1])
+
+            # Restore p_ret, then inject invalid JSON appended to retained file in Step 6 -> aborts batch with ContractError!
+            p_ret.write_text(p_ret_orig, encoding="utf-8")
+            injected2 = [False]
+            def _inject_corrupt_in_step6():
+                if not injected2[0]:
+                    injected2[0] = True
+                    with p_ret.open("a", encoding="utf-8") as fh:
+                        fh.write("{corrupt-json\n")
+                return (set(), set(), None)
+            with mock.patch.object(mod, "_detect_active_pi_cwds", side_effect=_inject_corrupt_in_step6):
+                with self.assertRaises(mod.ContractError):
+                    mod.reverify_pi_before_execute(
+                        self.t3_home, mod.Translator("en"), [by_u[u_drift]], pi_home=self.pi_home, min_age_hours=24.0, skip_lsof=True,
+                    )
+            p_ret.write_text(p_ret_orig, encoding="utf-8")
+
+            # Inject DB head mutation in Step 6 -> re-loop catches head mismatch and blocks u_drift!
+            injected3 = [False]
+            def _inject_head_change_in_step6():
+                if not injected3[0]:
+                    injected3[0] = True
+                    c = sqlite3.connect(db)
+                    c.execute(
+                        "UPDATE orchestration_v2_projection_provider_threads SET payload_json=? WHERE thread_id='t-dr'",
+                        (json.dumps({"driver": "pi", "providerSessionId": "ps:t-dr", "nativeThreadRef": {"driver": "pi", "nativeId": str(p_drift)}, "nativeConversationHeadRef": {"driver": "pi", "nativeId": "other-head"}}),),
+                    )
+                    c.commit()
+                    c.close()
+                return (set(), set(), None)
+            with mock.patch.object(mod, "_detect_active_pi_cwds", side_effect=_inject_head_change_in_step6):
+                rev_hd = mod.reverify_pi_before_execute(
+                    self.t3_home, mod.Translator("en"), [by_u[u_drift]], pi_home=self.pi_home, min_age_hours=24.0, skip_lsof=True,
+                )
+            self.assertEqual(rev_hd.approved, [])
+            self.assertEqual(len(rev_hd.blocked), 1)
+
+    def test_pi_env_redacted_restore_failures_probes_and_cli_isolation(self) -> None:
+        db = _make_pi_t3_db(self.t3_home)
+        ud = self.t3_home / "userdata"
+
+        # (1) Instance-level PI_CODING_AGENT_SESSION_DIR & redacted/sensitive env vars fail closed even with --pi-home!
+        for env_cfg in (
+            [{"name": "PI_CODING_AGENT_SESSION_DIR", "value": "/tmp/custom-s"}],
+            [{"name": "PI_CODING_AGENT_DIR", "value": "", "valueRedacted": True}],
+            [{"name": "HOME", "value": "", "sensitive": True}],
+        ):
+            (ud / "settings.json").write_text(
+                json.dumps({"providerInstances": {"pi": {"driver": "pi", "enabled": True, "environment": env_cfg}}}),
+                encoding="utf-8",
+            )
+            _, err_env, _ = mod.resolve_pi_home(self.t3_home, self.pi_home)
+            self.assertIsNotNone(err_env, f"expected fail-closed for env={env_cfg!r}")
+        (ud / "settings.json").unlink()
+
+        # (2) Linux _detect_active_pi_cwds on empty/unreadable /proc fails closed!
+        empty_proc = self.tmp / "empty_proc"
+        empty_proc.mkdir()
+        with mock.patch.object(mod, "platform_family", return_value="linux"), \
+                mock.patch.dict(os.environ, {"T3_CLEAN_PROC_ROOT": str(empty_proc)}):
+            _, _, err_proc = mod._detect_active_pi_cwds()
+        self.assertIsNotNone(err_proc)
+
+        # (3) macOS _detect_open_pi_files matches by (dev, ino) via -F pfDin even with non-ASCII paths!
+        non_ascii_f = self.tmp / "会话测试.jsonl"
+        non_ascii_f.write_text("{}\n", encoding="utf-8")
+        nst = non_ascii_f.lstat()
+        fake_lsof_din = mock.Mock(returncode=0, stdout=f"p1234\nf3u\nD{hex(nst.st_dev)}\ni{nst.st_ino}\nn/escaped/path\n")
+        with mock.patch.object(mod, "platform_family", return_value="darwin"), \
+                mock.patch.object(mod.subprocess, "run", return_value=fake_lsof_din):
+            open_inos, open_err = mod._detect_open_pi_files([non_ascii_f], skip_lsof=False)
+        self.assertIsNone(open_err)
+        self.assertIn((nst.st_dev, nst.st_ino), open_inos)
+
+        # (4) restore.sh: blobs mv+cp failure does NOT report success or restore jsonl!
+        u1 = "99999999-1111-4111-8111-000000000001"
+        p_orig = self.pi_home / "sessions" / "--s--" / f"2026-12-20T00-00-00-000Z_{u1}.jsonl"
+        b_orig = self.pi_home / "sessions" / "--s--" / f"{u1}-blobs"
+        bdir = self.tmp / "bundle_fail"
+        (bdir / "sessions" / "--s--" / f"{u1}-blobs").mkdir(parents=True)
+        (bdir / "sessions" / "--s--" / f"{u1}-blobs" / "a.txt").write_text("blob", encoding="utf-8")
+        (bdir / "sessions" / "--s--" / p_orig.name).write_text("{}\n", encoding="utf-8")
+        manifest = {
+            "files": [
+                {"uuid": u1, "bundle_relpath": f"sessions/--s--/{p_orig.name}", "original_path": str(p_orig)},
+                {"uuid": u1, "bundle_relpath": f"sessions/--s--/{u1}-blobs", "original_path": str(b_orig)},
+            ]
+        }
+        rsh = bdir / "restore.sh"
+        rsh.write_text(mod.build_restore_script(manifest["files"], self.pi_home, provider="pi"), encoding="utf-8")
+        os.chmod(rsh, 0o755)
+        # Stub mv & cp in PATH to fail -> blobs restore MUST fail, skip group, and leave jsonl un-restored!
+        fail_bin = self.tmp / "fail_bin"
+        fail_bin.mkdir()
+        for cmd_name in ("mv", "cp"):
+            s = fail_bin / cmd_name
+            s.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            os.chmod(s, 0o755)
+        r_fail = subprocess.run(
+            ["/bin/sh", str(rsh)],
+            env={**self.env, "PATH": f"{fail_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+            capture_output=True, text=True,
+        )
+        self.assertIn("Restored 0 item(s), skipped 1 session group(s)", r_fail.stdout)
+        self.assertFalse(p_orig.exists())
+        self.assertTrue((bdir / "sessions" / "--s--" / p_orig.name).exists())
+
+        # (5) CLI: --schedule --pi-home rejected; mixed Pi schema refusal preserves Antigravity report & exits 1;
+        #     Pi-only refusal exits 2; Pi-only --apply with probe failure exits 2 (not 0 "Nothing to clean")!
+        r_sched = subprocess.run(
+            [sys.executable, str(SCRIPT), "--schedule", "on", "--t3-home", str(self.t3_home), "--pi-home", str(self.pi_home)],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_sched.returncode, 2)
+
+        t_mix = self.tmp / "t_mix"
+        base.make_fixture(t_mix, del_sizes=(512,))
+        old = time.time() - 72 * 3600
+        _write_pi_session(self.pi_home, "--mix--", "99999999-1111-4111-8111-000000000002", mtime=old)
+        buf_mix = io.StringIO()
+        with redirect_stdout(buf_mix):
+            rc_mix = mod.main([
+                "--t3-home", str(t_mix), "--pi-home", str(self.pi_home),
+                "-n", "--no-color", "--lang", "en", "--pi", "deleted", "--skip-lsof",
+            ])
+        self.assertEqual(rc_mix, 1, buf_mix.getvalue())
+        self.assertIn("Profile ", buf_mix.getvalue())  # Antigravity report still rendered!
+        self.assertIn("Pi", buf_mix.getvalue())
+
+        buf_pi_only = io.StringIO()
+        with redirect_stdout(buf_pi_only):
+            rc_pi_only = mod.main([
+                "--t3-home", str(t_mix), "--pi-home", str(self.pi_home),
+                "-n", "--no-color", "--lang", "en", "--disable", "antigravity", "--pi", "deleted", "--skip-lsof",
+            ])
+        self.assertEqual(rc_pi_only, 2, buf_pi_only.getvalue())
+
+        # Pi-only --apply with process probe failure MUST exit 2 (not 0 "Nothing to clean")!
+        now = time.time()
+        p_pf = _write_pi_session(
+            self.pi_home, "--pf--", "99999999-1111-4111-8111-000000000003",
+            header_ts=_iso_utc(old - 600), mtime=old,
+            entries=[{"type": "message", "id": "pf1", "timestamp": _iso_utc(old - 500), "message": {"role": "user", "content": "x"}}],
+        )
+        _add_pi_thread(db, tid="t-pf", title="PF", jsonl_path=p_pf, head_id="pf1", deleted_at=_iso_utc(old), turns=[("tpf", "completed", _iso_utc(old - 500), _iso_utc(old - 500), "pf1")])
+        buf_pf_out, buf_pf_err = io.StringIO(), io.StringIO()
+        with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), "ps failed")), \
+                mock.patch.object(mod.time, "time", return_value=now + 48 * 3600), \
+                redirect_stdout(buf_pf_out), mock.patch.object(sys, "stderr", buf_pf_err):
+            rc_pf = mod.main([
+                "--t3-home", str(self.t3_home), "--pi-home", str(self.pi_home),
+                "--apply", "-y", "--no-color", "--lang", "en", "--disable", "antigravity", "--pi", "deleted", "--skip-lsof",
+            ])
+        self.assertEqual(rc_pf, 2, buf_pf_out.getvalue() + buf_pf_err.getvalue())
+
+        # Pi preview hint syncs --min-age when non-default!
+        buf_hint = io.StringIO()
+        with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod.time, "time", return_value=now + 72 * 3600), \
+                redirect_stdout(buf_hint):
+            rc_hint = mod.main([
+                "--t3-home", str(self.t3_home), "--pi-home", str(self.pi_home),
+                "-n", "--no-color", "--lang", "en", "--disable", "antigravity", "--min-age", "48", "--skip-lsof",
+            ])
+        self.assertEqual(rc_hint, 0, buf_hint.getvalue())
+        self.assertIn("--pi deleted --min-age 48", buf_hint.getvalue())
 
 
 if __name__ == "__main__":
