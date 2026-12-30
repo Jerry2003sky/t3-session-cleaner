@@ -648,9 +648,9 @@ class TestPiCleanup(unittest.TestCase):
             self.assertEqual(len(rev_a_only.blocked), 1)
             self.assertIn("parentSession", rev_a_only.blocked[0][1])
 
-            # Step 6 convergence: if A and B are both selected, and B is blocked in Step 6 (e.g. B's cwd busy),
-            # reverify loops back to Step 5 and rescues A too!
-            # Make B have a distinct cwd from A so we can block only B via active_cwds in Step 6!
+            # Step 5 convergence: if A and B are both selected, and B is blocked in Step 5 (e.g. B's cwd busy),
+            # reverify re-runs closure and rescues A too!
+            # Make B have a distinct cwd from A so we can block only B via active_cwds in Step 4/5!
             p_b_cwd = _write_pi_session(
                 self.pi_home, slug, u_b, header_ts=_iso_utc(t1 + 10), mtime=old,
                 cwd="/tmp/busy-b-cwd", parent_session=str(p_a),
@@ -1162,7 +1162,7 @@ class TestPiCleanup(unittest.TestCase):
         _add_pi_thread(db, tid="t-pa", title="PA", jsonl_path=p_pa, head_id="pa1", deleted_at=old_iso, turns=[("tpa", "completed", _iso_utc(t1), _iso_utc(t1), "pa1")])
         _add_pi_thread(db, tid="t-cb", title="CB", jsonl_path=p_cb, head_id="cb1", deleted_at=_iso_utc(shifted_now - 3600), turns=[("tcb", "completed", _iso_utc(t1 + 20), _iso_utc(t1 + 20), "cb1")])
 
-        # (6) Clean candidate for Step 6 retained-file drift tests!
+        # (6) Clean candidate for Step 4/5 retained-file drift tests!
         u_drift = "88888888-1111-4111-8111-000000000009"
         p_drift = _write_pi_session(
             self.pi_home, slug, u_drift, header_ts=_iso_utc(t0), mtime=old,
@@ -1962,7 +1962,8 @@ class TestPiCleanup(unittest.TestCase):
                 conn_ob.close()
             self.assertIn(u_ob, ps_ob.protected_uuids, f"outbox shape {label!r} failed to protect {u_ob}")
 
-        # Multiline summaryText in a live context_handoff must also protect the referenced Pi session!
+        # Multiline summaryText in a live context_handoff must also protect the referenced Pi session,
+        # even when a subsequent handoff row h2 references h1 via handoffIds (no cache overwrite)!
         u_ho = "dddd0000-1111-4111-8111-000000000099"
         p_ho = _write_pi_session(self.pi_home, slug, u_ho, header_ts=_iso_utc(old_ts - 10), mtime=old_ts)
         _add_pi_thread(db, tid="t-ob-ho", title="OB Handoff", jsonl_path=p_ho, head_id="h0", deleted_at=old_iso)
@@ -1971,6 +1972,10 @@ class TestPiCleanup(unittest.TestCase):
         c.execute(
             "INSERT INTO orchestration_v2_projection_context_handoffs (context_handoff_id, thread_id, to_provider_thread_id, status, payload_json) VALUES (?, ?, ?, ?, ?)",
             ("ho-ml-1", "t-live-ho", None, "pending", json.dumps({"summaryText": f"Prior session:\n{p_ho}\ncontinue"})),
+        )
+        c.execute(
+            "INSERT INTO orchestration_v2_projection_context_handoffs (context_handoff_id, thread_id, to_provider_thread_id, status, payload_json) VALUES (?, ?, ?, ?, ?)",
+            ("ho-ml-2", "t-live-ho2", None, "pending", json.dumps({"handoffIds": ["ho-ml-1"], "summaryText": "empty"})),
         )
         c.commit()
         c.close()
@@ -2042,6 +2047,8 @@ class TestPiCleanup(unittest.TestCase):
             ("bad_utf8", f'{{"type":"session","cwd":"\xff","parentSession":"{p_par}"}}\n'.encode("latin-1")),
             ("bom", b"\xef\xbb\xbf" + json.dumps({"type": "session", "version": 3, "parentSession": str(p_par)}).encode("utf-8") + b"\n"),
             ("deep_nest", (f'{{"parentSession":"{p_par}","x":' + "[" * 1500 + "]" * 1500 + "}\n").encode("utf-8")),
+            ("esc_trunc", b'{"\\u0070arentSession":"/x/\\u002ejsonl"\n'),
+            ("blank_line0", f'\n{{"type":"session","version":3,"parentSession":"{p_par}"}}\n'.encode("utf-8")),
         ):
             corrupt_hdr_path.write_bytes(raw_hdr)
             os.utime(corrupt_hdr_path, (old_ts, old_ts))
@@ -2142,6 +2149,53 @@ class TestPiCleanup(unittest.TestCase):
             self.assertEqual(rev_set.approved, [])
             self.assertEqual(len(rev_set.blocked), 1)
             (ud / "settings.json").unlink()
+
+            # 7b) T3 settings.json mutated during first _scan_pi_disk (adding --session-dir) OR Pi settings.json mutated in Step 4 -> ContractError!
+            orig_scan_pi_r3 = mod._scan_pi_disk
+            scan_r3_cnt = [0]
+            def _mutate_t3_settings_on_scan1(*a, **kw):
+                scan_r3_cnt[0] += 1
+                res = orig_scan_pi_r3(*a, **kw)
+                if scan_r3_cnt[0] == 1:
+                    (ud / "settings.json").write_text(
+                        json.dumps({"providerInstances": {"pi": {"driver": "pi", "enabled": True, "config": {"launchArgs": ["--session-dir", "/tmp/custom-s"]}}}}),
+                        encoding="utf-8",
+                    )
+                return res
+            c = sqlite3.connect(db)
+            c.execute("UPDATE orchestration_v2_projection_provider_threads SET provider='pi' WHERE thread_id='t-r2-sp'")
+            c.commit()
+            c.close()
+            rep_s2, _ = mod.build_pi_plan(t3, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=24.0, tr=tr_en)
+            cand_s2 = next(s for s in rep_s2.sessions if s.uuid == u_sp)
+            with mock.patch.object(mod, "_scan_pi_disk", side_effect=_mutate_t3_settings_on_scan1), \
+                    mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)):
+                with self.assertRaises(mod.ContractError):
+                    mod.reverify_pi_before_execute(t3, tr_en, [cand_s2], pi_home=self.pi_home, min_age_hours=24.0)
+            (ud / "settings.json").unlink()
+
+            def _mutate_pi_settings_in_step4():
+                (self.pi_home / "settings.json").write_text(json.dumps({"sessionDir": "/tmp/custom-pi-s"}), encoding="utf-8")
+                return (set(), set(), None)
+            with mock.patch.object(mod, "_detect_active_pi_cwds", side_effect=_mutate_pi_settings_in_step4):
+                with self.assertRaises(mod.ContractError):
+                    mod.reverify_pi_before_execute(t3, tr_en, [cand_s2], pi_home=self.pi_home, min_age_hours=24.0)
+            (self.pi_home / "settings.json").unlink()
+
+            # 7c) Parent modified between _load_pi_parent_user_msgs and post-read lstat -> blocked immediately!
+            orig_load_pmsgs = mod._load_pi_parent_user_msgs
+            def _mutate_parent_after_read(path):
+                res = orig_load_pmsgs(path)
+                if path == p_par.resolve():
+                    path.write_text(json.dumps({"type": "session", "version": 3, "id": u_par, "timestamp": _iso_utc(old_ts - 20)}) + "\n", encoding="utf-8")
+                return res
+            with mock.patch.object(mod, "_load_pi_parent_user_msgs", side_effect=_mutate_parent_after_read), \
+                    mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)):
+                rev_pmut = mod.reverify_pi_before_execute(t3, tr_en, [cand_child], pi_home=self.pi_home, min_age_hours=24.0)
+            self.assertEqual(rev_pmut.approved, [])
+            self.assertEqual(len(rev_pmut.blocked), 1)
+            p_par.write_bytes(p_par_bak)
+            os.utime(p_par, (old_ts, old_ts))
 
         # 8) Claude companion-only (session-env/ only) post-check catches live session resume during purity check!
         cl_h = self.tmp / "claude_comp"

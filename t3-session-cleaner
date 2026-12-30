@@ -7602,8 +7602,8 @@ def _load_pi_state(
                             _maybe_collect_path(vs)
         return tids_r, ptids_r, psids_r, hids_r, paths_r
 
-    handoff_refs_by_hid: Dict[str, Tuple[List[str], List[str], List[str], List[str], Optional[str]]] = {}
-    handoff_uuids_by_hid: Dict[str, Set[str]] = {}
+    handoff_refs_by_hid: Dict[str, List[Tuple[int, List[str], List[str], List[str], List[str], Optional[str]]]] = {}
+    handoff_uuids_by_row: Dict[int, Set[str]] = {}
 
     def _protect_by_ids(
         tag: str,
@@ -7630,18 +7630,16 @@ def _load_pi_state(
                 if h in seen_hids:
                     continue
                 seen_hids.add(h)
-                href = handoff_refs_by_hid.get(h)
-                if href is not None:
-                    ht, hpt, hps, hpaths, hpjson = href
+                for r_idx, ht, hpt, hps, hpaths, hpjson in handoff_refs_by_hid.get(h, ()):
                     q_tids.extend(ht)
                     q_ptids.extend(hpt)
                     q_psids.extend(hps)
-                    hu = handoff_uuids_by_hid.get(h)
+                    hu = handoff_uuids_by_row.get(r_idx)
                     if hu is None:
                         hu = _pi_extract_all_uuids(hpjson)
                         for pstr in hpaths:
                             hu.update(_pi_extract_all_uuids(pstr))
-                        handoff_uuids_by_hid[h] = hu
+                        handoff_uuids_by_row[r_idx] = hu
                     for pstr in hpaths:
                         cp_h = canon_p(pstr)
                         if cp_h is not None and cp_h[1].endswith(".jsonl"):
@@ -7691,10 +7689,10 @@ def _load_pi_state(
 
     # Index context_handoffs first so outbox/live_handoff_ids reverse lookup can follow handoff IDs cleanly.
     handoff_rows = []
-    for hid_col, tid, to_ptid_col, status, pjson in cur.execute(
+    for row_idx, (hid_col, tid, to_ptid_col, status, pjson) in enumerate(cur.execute(
         "SELECT context_handoff_id, thread_id, to_provider_thread_id, status, payload_json "
         "FROM orchestration_v2_projection_context_handoffs"
-    ):
+    )):
         payload = _parse_json_strict(pjson, f"context_handoffs({tid})")
         t_r, pt_r, ps_r, h_r, p_r = _extract_id_refs(payload)
         if to_ptid_col and isinstance(to_ptid_col, str) and to_ptid_col.strip():
@@ -7704,9 +7702,10 @@ def _load_pi_state(
             if isinstance(cand_h, str) and cand_h.strip():
                 hids_row.add(cand_h.strip())
         all_t = [t for t in (tid, *t_r) if t]
+        h_entry = (row_idx, all_t, list(pt_r), list(ps_r), list(p_r), pjson)
         for h in hids_row:
-            handoff_refs_by_hid[h] = (all_t, list(pt_r), list(ps_r), list(p_r), pjson)
-        handoff_rows.append((tid, to_ptid_col, status, hids_row, all_t, pt_r, ps_r, p_r, pjson))
+            handoff_refs_by_hid.setdefault(h, []).append(h_entry)
+        handoff_rows.append((row_idx, tid, to_ptid_col, status, hids_row, all_t, pt_r, ps_r, p_r, pjson))
 
     # Protect subagents on non-deleted threads OR any non-terminal subagent row (e.g. waiting/running).
     for tid, _provider, sub_ptid, sub_child_tid, sub_status, pjson in cur.execute(
@@ -7735,7 +7734,7 @@ def _load_pi_state(
     _protect_by_ids("@note_active", "", ptids=(live_fork_ptids | protected_ptids_extra), hids=live_handoff_ids)
 
     # Non-terminal handoffs (including 'failed') OR handoffs referenced by / targeting live/missing threads.
-    for tid, to_ptid_col, status, hids_row, all_t, pt_r, ps_r, p_r, pjson in handoff_rows:
+    for row_idx, tid, to_ptid_col, status, hids_row, all_t, pt_r, ps_r, p_r, pjson in handoff_rows:
         to_ptid_s = to_ptid_col.strip() if isinstance(to_ptid_col, str) and to_ptid_col.strip() else ""
         to_tid = tid_by_ptid.get(to_ptid_s, "") if to_ptid_s else ""
         referenced_by_live = (
@@ -7745,11 +7744,18 @@ def _load_pi_state(
             or (bool(to_tid) and to_tid not in ps.deleted_threads)
         )
         if referenced_by_live:
-            # When hids_row is non-empty, handoff_uuids_by_hid caches _pi_extract_all_uuids(pjson); fall back to raw_text only if hids_row is empty.
+            ho_title = ps.live_threads.get(tid, ("", None))[0]
+            hu_own = handoff_uuids_by_row.get(row_idx)
+            if hu_own is None:
+                hu_own = _pi_extract_all_uuids(pjson)
+                for pstr in p_r:
+                    hu_own.update(_pi_extract_all_uuids(pstr))
+                handoff_uuids_by_row[row_idx] = hu_own
+            for u in hu_own:
+                protect_uuid(u, "@note_handoff", ho_title)
             _protect_by_ids(
-                "@note_handoff", ps.live_threads.get(tid, ("", None))[0],
+                "@note_handoff", ho_title,
                 tids=all_t, ptids=pt_r, psids=ps_r, hids=hids_row, path_strs=p_r,
-                raw_text=(None if hids_row else pjson),
             )
 
     for src_tid, dst_tid, status, pjson in cur.execute(
@@ -7993,10 +7999,11 @@ def _scan_pi_disk(
                     hdr = None
                 if hdr is None:
                     header_corrupt_uuids = frozenset(_pi_extract_all_uuids(first_raw.decode("utf-8", errors="ignore")))
-                    if not header_corrupt_uuids and (
-                        b"parentSession" in first_raw or (b"parent" in first_raw and b"\\u00" in first_raw)
-                    ):
+                    if not header_corrupt_uuids and (b"parentSession" in first_raw or b"\\u00" in first_raw):
                         header_corrupt_ambiguous = True
+            elif cst.st_size > len(first_raw):
+                # Leading blank line with subsequent content could precede a real header on line 2.
+                header_corrupt_ambiguous = True
 
             is_fragment = (hdr is None) or (hdr.get("type") != "session")
             if is_fragment and tr is not None:
@@ -8321,7 +8328,7 @@ def _load_pi_parent_user_msgs(path: Path) -> Optional[Dict[str, float]]:
 def _verify_pi_candidate_full(
     info: dict,
     pi_state: PiState,
-    parent_msgs_cache: Dict[Path, Optional[Dict[str, float]]],
+    parent_msgs_cache: Dict[Path, Tuple[Dict[str, float], Tuple[int, int, int, int, int]]],
     *,
     tr: Optional[Translator] = None,
 ) -> Tuple[Optional[str], Optional[Tuple[int, int, int, int]], str]:
@@ -8347,18 +8354,33 @@ def _verify_pi_candidate_full(
         if p_cp is None or p_cp == canon:
             return (tr("rev_pi_parent") if tr else "invalid parentSession"), None, ""
         p_path = p_cp[0] / p_cp[1]
-        if p_path.is_symlink() or not p_path.is_file():
+        try:
+            pst_pre = p_path.lstat()
+        except OSError:
+            return (tr("rev_pi_parent") if tr else "parentSession missing"), None, ""
+        if stat.S_ISLNK(pst_pre.st_mode) or not stat.S_ISREG(pst_pre.st_mode):
             return (tr("rev_pi_parent") if tr else "parentSession missing"), None, ""
         try:
             if os.path.samefile(p_path, fp):
                 return (tr("rev_pi_parent") if tr else "self-referential parentSession"), None, ""
         except OSError:
             return (tr("rev_pi_parent") if tr else "parentSession stat error"), None, ""
-        if p_path not in parent_msgs_cache:
-            parent_msgs_cache[p_path] = _load_pi_parent_user_msgs(p_path)
-        parent_user_msgs = parent_msgs_cache[p_path]
-        if parent_user_msgs is None:
-            return (tr("rev_pi_parent") if tr else "parentSession unreadable"), None, ""
+        p_sig_pre = (pst_pre.st_dev, pst_pre.st_ino, pst_pre.st_size, pst_pre.st_mtime_ns, pst_pre.st_ctime_ns)
+        cached_p = parent_msgs_cache.get(p_path)
+        if cached_p is None or cached_p[1] != p_sig_pre:
+            loaded_p = _load_pi_parent_user_msgs(p_path)
+            try:
+                pst_post = p_path.lstat()
+                p_sig_post = (pst_post.st_dev, pst_post.st_ino, pst_post.st_size, pst_post.st_mtime_ns, pst_post.st_ctime_ns)
+                if stat.S_ISLNK(pst_post.st_mode) or not stat.S_ISREG(pst_post.st_mode) or p_sig_post != p_sig_pre:
+                    loaded_p = None
+            except OSError:
+                loaded_p = None
+            if loaded_p is None:
+                parent_msgs_cache.pop(p_path, None)
+                return (tr("rev_pi_parent") if tr else "parentSession unreadable"), None, ""
+            parent_msgs_cache[p_path] = (loaded_p, p_sig_pre)
+        parent_user_msgs = parent_msgs_cache[p_path][0]
 
     turns = pi_state.turns_by_path.get(canon, [])
     turn_native_ids = {t.native_turn_id for t in turns if t.native_turn_id}
@@ -8636,7 +8658,7 @@ def build_pi_plan(
     # Narrow verification (blobs + turn purity) on candidates surviving header closure BEFORE spawning ps/lsof cwd probe.
     prelim_deleted: Dict[Tuple[Path, str], dict] = {}
     blob_canon_by_session: Dict[Tuple[Path, str], Tuple[Path, str]] = {}
-    parent_msgs_cache: Dict[Path, Optional[Dict[str, float]]] = {}
+    parent_msgs_cache: Dict[Path, Tuple[Dict[str, float], Tuple[int, int, int, int, int]]] = {}
     verified_meta: Dict[Tuple[Path, str], dict] = {}
 
     for canon in raw_prelim_canons:
@@ -8711,7 +8733,7 @@ def build_pi_plan(
         if not cooldown_24h and not cwd_busy:
             actionable_canons.add(canon)
 
-    parse_cache: Dict[Tuple[Path, int, int, int, int, int], Tuple[FrozenSet[Tuple[Path, str]], FrozenSet[str], bool, bool]] = {}
+    parse_cache: Dict[Tuple[Path, int, int, int, int, int], Tuple[FrozenSet[str], FrozenSet[str], bool, bool]] = {}
     surviving_actionable, closure_err = _compute_pi_retained_closure(
         all_entries, actionable_canons, blob_canon_by_session, parse_cache,
     )
@@ -8852,6 +8874,8 @@ def reverify_pi_before_execute(
     if not chosen:
         return ReverifyResult(approved=[], blocked=[])
     userdata_dir = t3_home / "userdata"
+    settings_path = userdata_dir / "settings.json"
+    settings_sig1 = _file_stat_sig(settings_path)
     raw_home, disable_err, _ = resolve_pi_home(t3_home, pi_home)
     if disable_err is not None:
         raise ContractError(disable_err, diag=format_diag(code="pi_config"))
@@ -8872,8 +8896,6 @@ def reverify_pi_before_execute(
         raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err)))
 
     db_ident1 = _resolved_db_ident(db_path)
-    settings_path = userdata_dir / "settings.json"
-    settings_sig1 = _file_stat_sig(settings_path)
     conn = open_readonly_sqlite(db_path)
     try:
         conn.execute("BEGIN")
@@ -8890,8 +8912,8 @@ def reverify_pi_before_execute(
         # Step 2: per-candidate stat, blobs, 24h floor, and full-file turn purity checks.
         now = time.time()
         floor_secs = max(PI_GUARD_SECS, max(0.0, min_age_hours) * 3600.0)
-        parent_msgs_cache: Dict[Path, Optional[Dict[str, float]]] = {}
-        stage_ok: List[Tuple[SessionRecord, Tuple[Path, str], dict, Optional[Path], Dict[str, Tuple[int, int, int, int]], List[Tuple[int, float, float]], Optional[Tuple[int, int, int, int]], Tuple[int, int, int, int], Optional[float], Set[str], Optional[Tuple[Path, Tuple[int, int, int, int, int]]]]] = []
+        parent_msgs_cache: Dict[Path, Tuple[Dict[str, float], Tuple[int, int, int, int, int]]] = {}
+        stage_ok: List[Tuple[SessionRecord, Tuple[Path, str], dict, Optional[Path], Dict[str, Tuple[int, int, int, int]], List[Tuple[int, float, float]], Optional[Tuple[int, int, int, int]], Tuple[int, int, int, int], Optional[float], Set[str], Optional[Tuple[str, Path, Tuple[int, int, int, int, int]]]]] = []
         blob_canon_by_session: Dict[Tuple[Path, str], Tuple[Path, str]] = {}
 
         for s in chosen:
@@ -8944,20 +8966,30 @@ def reverify_pi_before_execute(
             if purity_err is not None or verified_sig is None:
                 blocked.append((s, purity_err or tr("rev_pi_purity")))
                 continue
-            parent_dep: Optional[Tuple[Path, Tuple[int, int, int, int, int]]] = None
+            parent_dep: Optional[Tuple[str, Path, Tuple[int, int, int, int, int]]] = None
             if info["parent_session"]:
-                p_cp = _pi_canon_path(info["parent_session"])
-                if p_cp is not None:
-                    p_path = p_cp[0] / p_cp[1]
-                    try:
-                        pst_p = p_path.lstat()
-                        if stat.S_ISLNK(pst_p.st_mode) or not stat.S_ISREG(pst_p.st_mode):
-                            blocked.append((s, tr("rev_pi_parent")))
-                            continue
-                        parent_dep = (p_path, (pst_p.st_dev, pst_p.st_ino, pst_p.st_size, pst_p.st_mtime_ns, pst_p.st_ctime_ns))
-                    except OSError:
+                p_raw = info["parent_session"]
+                p_cp = _pi_canon_path(p_raw)
+                if p_cp is None:
+                    blocked.append((s, tr("rev_pi_parent")))
+                    continue
+                p_path = p_cp[0] / p_cp[1]
+                cached_p = parent_msgs_cache.get(p_path)
+                if cached_p is None:
+                    blocked.append((s, tr("rev_pi_parent")))
+                    continue
+                try:
+                    pst_p = p_path.lstat()
+                    cur_p_sig = (pst_p.st_dev, pst_p.st_ino, pst_p.st_size, pst_p.st_mtime_ns, pst_p.st_ctime_ns)
+                    if stat.S_ISLNK(pst_p.st_mode) or not stat.S_ISREG(pst_p.st_mode) or cur_p_sig != cached_p[1]:
+                        parent_msgs_cache.pop(p_path, None)
                         blocked.append((s, tr("rev_pi_parent")))
                         continue
+                    parent_dep = (p_raw, p_path, cached_p[1])
+                except OSError:
+                    parent_msgs_cache.pop(p_path, None)
+                    blocked.append((s, tr("rev_pi_parent")))
+                    continue
             if blobs_dir is not None:
                 blob_canon_by_session[cp] = (blobs_dir.parent.resolve(), blobs_dir.name)
             stage_ok.append((s, cp, info, blobs_dir, blobs_fps, blobs_stats, bdir_sig, verified_sig, all_del_ts, all_ref_tids, parent_dep))
@@ -8986,15 +9018,14 @@ def reverify_pi_before_execute(
         # Step 4: live Pi process cwd/env probe right before Step 5 delta check (covers processes started during closure).
         active_cwds, active_env_tids, proc_err = _detect_active_pi_cwds()
 
-        # Step 5: authoritative DB data_version + settings.json delta check + lightweight disk delta check.
+        # Step 5: authoritative DB data_version + T3/Pi settings.json delta check + lightweight disk delta check.
+        raw_home2, disable_err2, _ = resolve_pi_home(t3_home, pi_home)
+        if disable_err2 is not None:
+            raise ContractError(disable_err2, diag=format_diag(code="pi_config"))
+        if raw_home2 != raw_home:
+            raise ContractError("Pi home changed during re-verification", diag=format_diag(code="pi_config"))
         settings_sig2 = _file_stat_sig(settings_path)
         settings_changed = settings_sig2 != settings_sig1
-        if settings_changed:
-            raw_home2, disable_err2, _ = resolve_pi_home(t3_home, pi_home)
-            if disable_err2 is not None:
-                raise ContractError(disable_err2, diag=format_diag(code="pi_config"))
-            if raw_home2 != raw_home:
-                raise ContractError("Pi home changed during re-verification", diag=format_diag(code="pi_config"))
         db_path2 = _find_state_db(userdata_dir)
         db_ident2 = _resolved_db_ident(db_path2)
         pi_state_chk = pi_state
@@ -9080,16 +9111,22 @@ def reverify_pi_before_execute(
                     eff_del_ts = all_del_ts
                     need_purity_recheck = False
                     if parent_dep is not None:
-                        p_dep_path, p_dep_sig = parent_dep
-                        try:
-                            pst_p2 = p_dep_path.lstat()
-                            cur_p_sig = (pst_p2.st_dev, pst_p2.st_ino, pst_p2.st_size, pst_p2.st_mtime_ns, pst_p2.st_ctime_ns)
-                            if stat.S_ISLNK(pst_p2.st_mode) or not stat.S_ISREG(pst_p2.st_mode) or cur_p_sig != p_dep_sig:
-                                parent_msgs_cache.pop(p_dep_path, None)
-                                need_purity_recheck = True
-                        except OSError:
+                        p_dep_raw, p_dep_path, p_dep_sig = parent_dep
+                        p_cp2 = _pi_canon_path(p_dep_raw)
+                        p_path2 = (p_cp2[0] / p_cp2[1]) if p_cp2 is not None else None
+                        if p_path2 is None or p_path2 != p_dep_path:
                             parent_msgs_cache.pop(p_dep_path, None)
                             need_purity_recheck = True
+                        else:
+                            try:
+                                pst_p2 = p_path2.lstat()
+                                cur_p_sig = (pst_p2.st_dev, pst_p2.st_ino, pst_p2.st_size, pst_p2.st_mtime_ns, pst_p2.st_ctime_ns)
+                                if stat.S_ISLNK(pst_p2.st_mode) or not stat.S_ISREG(pst_p2.st_mode) or cur_p_sig != p_dep_sig:
+                                    parent_msgs_cache.pop(p_dep_path, None)
+                                    need_purity_recheck = True
+                            except OSError:
+                                parent_msgs_cache.pop(p_dep_path, None)
+                                need_purity_recheck = True
                     if pi_state_chk is not pi_state:
                         sess_ok2, all_del_ts2, all_ref_tids2 = _pi_sessions_verified_deleted(pi_state_chk, cp)
                         eff_del_ts = all_del_ts2
