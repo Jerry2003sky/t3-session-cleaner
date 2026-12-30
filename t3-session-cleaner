@@ -4338,6 +4338,18 @@ def trash_profile_bundle(
         raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err)))
     ensure_trash_available(root_dir, for_backup=False, tr=tr, provider=provider)
 
+    if provider == "antigravity":
+        try:
+            pst_r = root_dir.parent.lstat()
+            ast_r = root_dir.lstat()
+            if (
+                stat.S_ISLNK(pst_r.st_mode) or not stat.S_ISDIR(pst_r.st_mode)
+                or stat.S_ISLNK(ast_r.st_mode) or not stat.S_ISDIR(ast_r.st_mode)
+            ):
+                raise ContractError(f"Antigravity profile root is a symlink or invalid directory: {escape_display_path(str(root_dir))}")
+        except OSError as exc:
+            raise ContractError(f"Cannot verify Antigravity profile root: {sanitize_display_text(str(exc))}")
+
     suffix = spec.bundle_suffix(root_dir, multi_profile)
     staging_parent, bundle_dir = create_staging_bundle(root_dir, f"t3-session-cleaner-{ts}{suffix}", provider=provider)
     root_resolved = root_dir.resolve()
@@ -5523,6 +5535,7 @@ def _probe_profiles_idle_for_agy(t3_home: Path, acp_dirs: Set[Path]) -> Set[Path
     userdata_dir = t3_home / "userdata"
     valid_acps = {acp for _pname, acp in discover_antigravity_profiles(userdata_dir)}
     verified_acps: Set[Path] = set()
+    ident_before: Dict[Path, Tuple[int, int, int, int]] = {}
     for acp in acp_dirs:
         if acp not in valid_acps:
             continue
@@ -5536,6 +5549,7 @@ def _probe_profiles_idle_for_agy(t3_home: Path, acp_dirs: Set[Path]) -> Set[Path
         except OSError:
             continue
         verified_acps.add(acp)
+        ident_before[acp] = (pst.st_dev, pst.st_ino, ast.st_dev, ast.st_ino)
     if not verified_acps:
         return set()
     owner_db = userdata_dir / OWNER_LOCK_FILENAME
@@ -5559,6 +5573,18 @@ def _probe_profiles_idle_for_agy(t3_home: Path, acp_dirs: Set[Path]) -> Set[Path
             continue
         proc_busy, proc_err = proc_map.get(acp.parent, (False, None))
         if proc_busy or proc_err is not None:
+            continue
+        # Re-verify profile & ACP directories were not swapped to symlinks or other dirs during probe.
+        try:
+            pst2 = acp.parent.lstat()
+            ast2 = acp.lstat()
+            if (
+                stat.S_ISLNK(pst2.st_mode) or not stat.S_ISDIR(pst2.st_mode)
+                or stat.S_ISLNK(ast2.st_mode) or not stat.S_ISDIR(ast2.st_mode)
+                or (pst2.st_dev, pst2.st_ino, ast2.st_dev, ast2.st_ino) != ident_before[acp]
+            ):
+                continue
+        except OSError:
             continue
         idle.add(acp)
     return idle
@@ -5752,7 +5778,12 @@ def _read_claude_jsonl_meta(path: Path) -> Tuple[Set[str], Set[str], str, str, b
         if tail_start > read_end:
             tail_lines = tail_lines[1:]
         for raw_ln in tail_lines:
-            if b'"custom-title"' not in raw_ln and b'"entrypoint"' not in raw_ln and b'"forkedFrom"' not in raw_ln:
+            if (
+                b'"custom-title"' not in raw_ln
+                and b'"entrypoint"' not in raw_ln
+                and b'"forkedFrom"' not in raw_ln
+                and b"\\u00" not in raw_ln
+            ):
                 continue
             try:
                 d = json.loads(raw_ln.rstrip(b"\r").decode("utf-8", errors="replace"))
@@ -5783,44 +5814,40 @@ def _scan_claude_jsonl_fork_parents(
     path: Path,
     *,
     start: int = 0,
-    end: Optional[int] = None,
 ) -> Tuple[Set[str], bool]:
-    """Stream a Claude .jsonl (or unread byte gap [start, end)) for mid-file forkedFrom pointers; returns (parents, failed)."""
+    """Stream a Claude .jsonl from byte offset `start` to EOF for forkedFrom pointers (incl. unicode-escaped keys); returns (parents, failed)."""
     fork_parents: Set[str] = set()
     needle = b'"forkedFrom"'
+    esc_needle = b"\\u00"
     chunk_size = 4 * 1024 * 1024
     try:
         with path.open("rb") as fh:
             if start > 0:
                 fh.seek(start)
-            # Fast 4 MiB chunk pre-check avoids per-line Python overhead and 1 MiB tail+chunk reallocation.
+            # Fast 4 MiB chunk pre-check avoids per-line Python overhead and tail+chunk reallocation.
             found = False
             tail = b""
-            remaining = (end - start) if end is not None else None
-            while remaining is None or remaining > 0:
-                to_read = chunk_size if remaining is None else min(chunk_size, remaining)
-                chunk = fh.read(to_read)
+            while True:
+                chunk = fh.read(chunk_size)
                 if not chunk:
                     break
-                if remaining is not None:
-                    remaining -= len(chunk)
-                if needle in chunk:
+                if needle in chunk or esc_needle in chunk:
                     found = True
                     break
-                if tail and needle in (tail + chunk[:16]):
-                    found = True
-                    break
+                if tail:
+                    boundary = tail + chunk[:16]
+                    if needle in boundary or esc_needle in boundary:
+                        found = True
+                        break
                 tail = chunk[-16:] if len(chunk) >= 16 else (tail + chunk)[-16:]
             if not found:
                 return fork_parents, False
             fh.seek(start)
             while True:
-                if end is not None and fh.tell() >= end:
-                    break
                 raw_line = fh.readline()
                 if not raw_line:
                     break
-                if needle not in raw_line:
+                if needle not in raw_line and esc_needle not in raw_line:
                     continue
                 try:
                     d = json.loads(raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"))
@@ -6725,9 +6752,9 @@ def reverify_claude_before_execute(
                 del_comp_roots.add(comp_proj_dir)
     ref_uids = _find_referenced_claude_companions(root_resolved, del_comp_cands, verified_del_jsonls, del_comp_roots)
 
-    # Re-verify T3 state, live sessions, and companion mtime right after ref scan (or whenever any companion dir is queued).
+    # Re-verify T3 state, live sessions, and companion mtime whenever any companion dir is queued (independent of projects/ ref scan).
     measured_cache: Dict[str, Tuple[int, float]] = {}
-    if del_comp_cands:
+    if has_any_comp_dirs:
         _, st2 = _open_verified_t3_state(t3_home / "userdata")
         live2, probe_err2 = _detect_live_claude_sessions(root_resolved)
         active2 = set(st2.claude_active_heads) | set(st2.claude_active_subagents) | set(st2.claude_pending_uuids)
@@ -6770,20 +6797,6 @@ def reverify_claude_before_execute(
             ref_uids = ref_uids | set(del_comp_cands)
             post_kept = _apply_chain_guard(post_kept)
         verified = post_kept
-    elif has_any_comp_dirs:
-        # Lightweight companion mtime check when only session-env/ or file-history/ companions exist (no full projects/ ref scan).
-        post_kept = []
-        for item in verified:
-            s, cur, jp = item
-            if cur.category == "DELETED" and any(p.suffix != ".jsonl" for p in cur.paths):
-                m_res = measure_paths(cur.paths)
-                measured_cache[s.uuid] = m_res
-                if m_res[1] > s.latest_mtime:
-                    blocked.append((s, tr("rev_modified")))
-                    expected_stats.pop(jp.resolve(), None)
-                    continue
-            post_kept.append(item)
-        verified = _apply_chain_guard(post_kept)
 
     approved: List[SessionRecord] = []
     for s, cur, _jsonl_path in verified:
@@ -6846,8 +6859,12 @@ def _pi_canon_path(raw: Optional[object], dir_cache: Optional[Dict[str, Path]] =
     s = raw.strip()
     if not s or not os.path.isabs(s):
         return None
-    norm = os.path.normpath(s)
-    parent_s, name = os.path.split(norm)
+    if "/." not in s and not s.endswith("."):
+        parent_s, name = os.path.split(s.rstrip("/"))
+    else:
+        # Preserve symlink-before-'..' semantics (Path collapses '.' but never collapses '..').
+        p = Path(s)
+        parent_s, name = str(p.parent), p.name
     if not name or name in (".", ".."):
         return None
     if dir_cache is not None:
@@ -6855,7 +6872,7 @@ def _pi_canon_path(raw: Optional[object], dir_cache: Optional[Dict[str, Path]] =
         if cached is not None:
             return cached, name
     try:
-        parent = Path(os.path.realpath(parent_s)) if os.path.exists(parent_s) else Path(parent_s)
+        parent = Path(os.path.realpath(parent_s))
     except OSError:
         parent = Path(parent_s)
     if dir_cache is not None:
@@ -7524,13 +7541,15 @@ def _load_pi_state(
         stack: List[object] = [payload]
 
         def _maybe_collect_path(vs: str) -> None:
-            if len(vs) <= 4096 and "\n" not in vs and (".jsonl" in vs or "-blobs" in vs):
+            if os.path.isabs(vs) and "\n" not in vs and (vs.endswith(".jsonl") or "-blobs" in vs):
                 paths_r.append(vs)
 
         while stack:
             cur_obj = stack.pop()
             if isinstance(cur_obj, dict):
                 for k, v in cur_obj.items():
+                    if isinstance(k, str) and k:
+                        _maybe_collect_path(k.strip())
                     if isinstance(v, str) and v:
                         vs = v.strip()
                         if not vs:
@@ -7551,18 +7570,24 @@ def _load_pi_state(
                                     s_it = item.strip()
                                     ptids_r.append(s_it)
                                     _maybe_collect_path(s_it)
+                                elif isinstance(item, (dict, list)):
+                                    stack.append(item)
                         elif k == "providerSessionIds":
                             for item in v:
                                 if isinstance(item, str) and item.strip():
                                     s_it = item.strip()
                                     psids_r.append(s_it)
                                     _maybe_collect_path(s_it)
+                                elif isinstance(item, (dict, list)):
+                                    stack.append(item)
                         elif k == "handoffIds":
                             for item in v:
                                 if isinstance(item, str) and item.strip():
                                     s_it = item.strip()
                                     hids_r.append(s_it)
                                     _maybe_collect_path(s_it)
+                                elif isinstance(item, (dict, list)):
+                                    stack.append(item)
                         else:
                             stack.append(v)
                     elif isinstance(v, dict):
@@ -7577,7 +7602,7 @@ def _load_pi_state(
                             _maybe_collect_path(vs)
         return tids_r, ptids_r, psids_r, hids_r, paths_r
 
-    handoff_refs_by_hid: Dict[str, Tuple[List[str], List[str], List[str], List[str]]] = {}
+    handoff_refs_by_hid: Dict[str, Tuple[List[str], List[str], List[str], List[str], Optional[str]]] = {}
     handoff_uuids_by_hid: Dict[str, Set[str]] = {}
 
     def _protect_by_ids(
@@ -7589,6 +7614,7 @@ def _load_pi_state(
         psids: Iterable[str] = (),
         hids: Iterable[str] = (),
         path_strs: Iterable[str] = (),
+        raw_text: Optional[str] = None,
     ) -> None:
         seen_tids: Set[str] = set()
         seen_ptids: Set[str] = set()
@@ -7606,13 +7632,13 @@ def _load_pi_state(
                 seen_hids.add(h)
                 href = handoff_refs_by_hid.get(h)
                 if href is not None:
-                    ht, hpt, hps, hpaths = href
+                    ht, hpt, hps, hpaths, hpjson = href
                     q_tids.extend(ht)
                     q_ptids.extend(hpt)
                     q_psids.extend(hps)
                     hu = handoff_uuids_by_hid.get(h)
                     if hu is None:
-                        hu = set()
+                        hu = _pi_extract_all_uuids(hpjson)
                         for pstr in hpaths:
                             hu.update(_pi_extract_all_uuids(pstr))
                         handoff_uuids_by_hid[h] = hu
@@ -7659,6 +7685,9 @@ def _load_pi_state(
                 protect_path(cp_p, tag, title)
             for u in _pi_extract_all_uuids(pstr):
                 protect_uuid(u, tag, title)
+        if raw_text:
+            for u in _pi_extract_all_uuids(raw_text):
+                protect_uuid(u, tag, title)
 
     # Index context_handoffs first so outbox/live_handoff_ids reverse lookup can follow handoff IDs cleanly.
     handoff_rows = []
@@ -7676,8 +7705,8 @@ def _load_pi_state(
                 hids_row.add(cand_h.strip())
         all_t = [t for t in (tid, *t_r) if t]
         for h in hids_row:
-            handoff_refs_by_hid[h] = (all_t, list(pt_r), list(ps_r), list(p_r))
-        handoff_rows.append((tid, to_ptid_col, status, hids_row, all_t, pt_r, ps_r, p_r))
+            handoff_refs_by_hid[h] = (all_t, list(pt_r), list(ps_r), list(p_r), pjson)
+        handoff_rows.append((tid, to_ptid_col, status, hids_row, all_t, pt_r, ps_r, p_r, pjson))
 
     # Protect subagents on non-deleted threads OR any non-terminal subagent row (e.g. waiting/running).
     for tid, _provider, sub_ptid, sub_child_tid, sub_status, pjson in cur.execute(
@@ -7694,9 +7723,11 @@ def _load_pi_state(
             t_r.append(sub_child_tid.strip())
         if sub_ptid and isinstance(sub_ptid, str) and sub_ptid.strip():
             pt_r.append(sub_ptid.strip())
-        _protect_by_ids("@note_subagent", title, tids=[tid, *t_r], ptids=pt_r, psids=ps_r, hids=h_r, path_strs=p_r)
+        _protect_by_ids(
+            "@note_subagent", title, tids=[tid, *t_r], ptids=pt_r, psids=ps_r, hids=h_r, path_strs=p_r, raw_text=pjson,
+        )
         for key in ("nativeThreadId", "childSessionId"):
-            cp = _pi_canon_path(payload.get(key))
+            cp = canon_p(payload.get(key))
             if cp is not None and cp[1].endswith(".jsonl"):
                 protect_path(cp, "@note_subagent", title)
 
@@ -7704,7 +7735,7 @@ def _load_pi_state(
     _protect_by_ids("@note_active", "", ptids=(live_fork_ptids | protected_ptids_extra), hids=live_handoff_ids)
 
     # Non-terminal handoffs (including 'failed') OR handoffs referenced by / targeting live/missing threads.
-    for tid, to_ptid_col, status, hids_row, all_t, pt_r, ps_r, p_r in handoff_rows:
+    for tid, to_ptid_col, status, hids_row, all_t, pt_r, ps_r, p_r, pjson in handoff_rows:
         to_ptid_s = to_ptid_col.strip() if isinstance(to_ptid_col, str) and to_ptid_col.strip() else ""
         to_tid = tid_by_ptid.get(to_ptid_s, "") if to_ptid_s else ""
         referenced_by_live = (
@@ -7714,9 +7745,11 @@ def _load_pi_state(
             or (bool(to_tid) and to_tid not in ps.deleted_threads)
         )
         if referenced_by_live:
+            # When hids_row is non-empty, handoff_uuids_by_hid caches _pi_extract_all_uuids(pjson); fall back to raw_text only if hids_row is empty.
             _protect_by_ids(
                 "@note_handoff", ps.live_threads.get(tid, ("", None))[0],
                 tids=all_t, ptids=pt_r, psids=ps_r, hids=hids_row, path_strs=p_r,
+                raw_text=(None if hids_row else pjson),
             )
 
     for src_tid, dst_tid, status, pjson in cur.execute(
@@ -7727,7 +7760,9 @@ def _load_pi_state(
             payload = _parse_json_strict(pjson, f"context_transfers({src_tid})")
             t_r, pt_r, ps_r, h_r, p_r = _extract_id_refs(payload)
             title = ps.live_threads.get(dst_tid, ("", None))[0] or ps.live_threads.get(src_tid, ("", None))[0]
-            _protect_by_ids("@note_transfer", title, tids=[src_tid, dst_tid, *t_r], ptids=pt_r, psids=ps_r, hids=h_r, path_strs=p_r)
+            _protect_by_ids(
+                "@note_transfer", title, tids=[src_tid, dst_tid, *t_r], ptids=pt_r, psids=ps_r, hids=h_r, path_strs=p_r, raw_text=pjson,
+            )
 
     for tid, status, pjson in cur.execute(
         "SELECT thread_id, status, payload_json FROM orchestration_v2_effect_outbox"
@@ -7735,7 +7770,10 @@ def _load_pi_state(
         if status not in PI_TERMINAL_OUTBOX_STATUSES:
             payload = _parse_json_strict(pjson, f"effect_outbox({tid})")
             t_r, pt_r, ps_r, h_r, p_r = _extract_id_refs(payload)
-            _protect_by_ids("@note_outbox", ps.live_threads.get(tid, ("", None))[0], tids=[tid, *t_r], ptids=pt_r, psids=ps_r, hids=h_r, path_strs=p_r)
+            _protect_by_ids(
+                "@note_outbox", ps.live_threads.get(tid, ("", None))[0],
+                tids=[tid, *t_r], ptids=pt_r, psids=ps_r, hids=h_r, path_strs=p_r, raw_text=pjson,
+            )
 
     return ps
 
@@ -7780,9 +7818,9 @@ def _detect_active_pi_cwds() -> Tuple[Set[str], Set[str], Optional[str]]:
         try:
             ps_res = subprocess.run(
                 ["/bin/ps", "-axo", "pid=,comm=,args="],
-                capture_output=True, text=True, errors="replace", env=utf8_env, check=False,
+                capture_output=True, text=True, errors="replace", env=utf8_env, check=False, timeout=15,
             )
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             return cwds, thread_ids, f"ps failed: {sanitize_display_text(str(exc))}"
         if ps_res.returncode != 0:
             return cwds, thread_ids, f"ps exited {ps_res.returncode}"
@@ -7804,9 +7842,9 @@ def _detect_active_pi_cwds() -> Tuple[Set[str], Set[str], Optional[str]]:
         try:
             lres = subprocess.run(
                 [lsof_bin, "-n", "-P", "-a", "-d", "cwd", "-Fn", "-p", ",".join(str(p) for p in pi_pids)],
-                capture_output=True, text=True, errors="replace", env=utf8_env, check=False,
+                capture_output=True, text=True, errors="replace", env=utf8_env, check=False, timeout=15,
             )
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             return cwds, thread_ids, f"lsof failed: {sanitize_display_text(str(exc))}"
         found_pids: Set[int] = set()
         cur_pid: Optional[int] = None
@@ -7935,8 +7973,10 @@ def _scan_pi_disk(
                 continue
             if cst.st_dev != root_dev or cst.st_uid != euid:
                 return resolved_root, root_dev, {}, set(), set(), info_warnings, f"File boundary/owner violation: {escape_display_path(str(child))}"
-            # Read header line with 1 MiB cap; oversize headers fail closed (could hide parentSession), while empty/corrupt lines stay protected fragments.
+            # Read header line with 1 MiB cap; oversize headers fail closed (could hide parentSession), while corrupt lines salvage parent UUIDs.
             hdr: Optional[dict] = None
+            header_corrupt_uuids: FrozenSet[str] = frozenset()
+            header_corrupt_ambiguous = False
             try:
                 with child.open("rb") as fh:
                     first_raw = fh.readline(PI_FIRST_LINE_MAX_BYTES + 1)
@@ -7951,6 +7991,12 @@ def _scan_pi_disk(
                         hdr = parsed_hdr
                 except (UnicodeDecodeError, ValueError, RecursionError):
                     hdr = None
+                if hdr is None:
+                    header_corrupt_uuids = frozenset(_pi_extract_all_uuids(first_raw.decode("utf-8", errors="ignore")))
+                    if not header_corrupt_uuids and (
+                        b"parentSession" in first_raw or (b"parent" in first_raw and b"\\u00" in first_raw)
+                    ):
+                        header_corrupt_ambiguous = True
 
             is_fragment = (hdr is None) or (hdr.get("type") != "session")
             if is_fragment and tr is not None:
@@ -7972,6 +8018,8 @@ def _scan_pi_disk(
                 "header_ts": parse_iso_utc(hdr_d.get("timestamp")) if isinstance(hdr_d.get("timestamp"), str) else None,
                 "cwd": hdr_d.get("cwd") if isinstance(hdr_d.get("cwd"), str) else "",
                 "parent_session": hdr_d.get("parentSession") if isinstance(hdr_d.get("parentSession"), str) else "",
+                "header_corrupt_uuids": header_corrupt_uuids,
+                "header_corrupt_ambiguous": header_corrupt_ambiguous,
                 "size": cst.st_size,
                 "mtime": cst.st_mtime,
                 "ctime": cst.st_ctime,
@@ -8165,21 +8213,21 @@ def _get_pi_spill_refs_cached(
     return spill_dirs, corrupt_uids, (unres or resolve_bad), False
 
 
-def _pi_header_parent_refs(info: dict) -> Tuple[Optional[Tuple[Path, str]], Optional[str]]:
-    """Extract canonical parentSession path and filename UUID from already-parsed line-0 header."""
-    if info.get("is_fragment"):
-        return None, None
+def _pi_header_parent_refs(info: dict) -> Tuple[Optional[Tuple[Path, str]], Optional[str], FrozenSet[str], bool]:
+    """Extract canonical parentSession path, filename UUID, salvaged corrupt-header UUIDs, and ambiguous flag from line-0 header."""
+    corrupt_uuids: FrozenSet[str] = info.get("header_corrupt_uuids") or frozenset()
+    corrupt_ambig = bool(info.get("header_corrupt_ambiguous"))
     ps_raw = info.get("parent_session")
     if not isinstance(ps_raw, str) or not ps_raw.strip():
-        return None, None
-    return _pi_canon_path(ps_raw), _pi_extract_filename_uuid(Path(ps_raw.strip()).name)
+        return None, None, corrupt_uuids, corrupt_ambig
+    return _pi_canon_path(ps_raw), _pi_extract_filename_uuid(Path(ps_raw.strip()).name), corrupt_uuids, corrupt_ambig
 
 
 def _compute_pi_header_closure(
     all_entries: Dict[Tuple[Path, str], dict],
     approved_canons: Set[Tuple[Path, str]],
 ) -> Set[Tuple[Path, str]]:
-    """Phase A (zero body I/O): iteratively rescue candidates referenced by retained line-0 parentSession."""
+    """Phase A (zero body I/O): iteratively rescue candidates referenced by retained line-0 parentSession (incl. salvaged corrupt headers)."""
     approved = set(approved_canons)
     while approved:
         retained = set(all_entries.keys()) - approved
@@ -8190,11 +8238,17 @@ def _compute_pi_header_closure(
                 approved_by_uid.setdefault(u, []).append(ac)
         rescued: Set[Tuple[Path, str]] = set()
         for rc in retained:
-            parent_cp, parent_uid = _pi_header_parent_refs(all_entries[rc])
+            parent_cp, parent_uid, corrupt_uuids, corrupt_ambig = _pi_header_parent_refs(all_entries[rc])
+            if corrupt_ambig:
+                rescued.update(approved)
+                break
             if parent_cp is not None and parent_cp in approved:
                 rescued.add(parent_cp)
             if parent_uid is not None and parent_uid in approved_by_uid:
                 rescued.update(approved_by_uid[parent_uid])
+            for cu in corrupt_uuids:
+                if cu in approved_by_uid:
+                    rescued.update(approved_by_uid[cu])
         if not rescued:
             break
         approved -= rescued
@@ -8205,7 +8259,7 @@ def _compute_pi_retained_closure(
     all_entries: Dict[Tuple[Path, str], dict],
     approved_canons: Set[Tuple[Path, str]],
     blob_canon_by_session: Dict[Tuple[Path, str], Tuple[Path, str]],
-    parse_cache: Optional[Dict[Tuple[Path, int, int, int, int, int], Tuple[FrozenSet[Tuple[Path, str]], FrozenSet[str], bool, bool]]] = None,
+    parse_cache: Optional[Dict[Tuple[Path, int, int, int, int, int], Tuple[FrozenSet[str], FrozenSet[str], bool, bool]]] = None,
 ) -> Tuple[Set[Tuple[Path, str]], Optional[str]]:
     """Two-phase convergent closure: Phase A uses line-0 parentSession (0 body I/O); Phase B scans body spillPath ONLY if surviving candidates own -blobs/."""
     approved = _compute_pi_header_closure(all_entries, approved_canons)
@@ -8247,7 +8301,7 @@ def _load_pi_parent_user_msgs(path: Path) -> Optional[Dict[str, float]]:
     try:
         with path.open("rb") as fh:
             for raw_ln in fh:
-                if b'"user"' not in raw_ln:
+                if b'"user"' not in raw_ln and b"\\u00" not in raw_ln:
                     continue
                 d = json.loads(raw_ln.decode("utf-8"))
                 if not isinstance(d, dict):
@@ -8765,11 +8819,24 @@ def _resolved_db_ident(db_path: Path) -> Optional[Tuple[int, int]]:
         return None
 
 
+def _file_stat_sig(path: Path) -> Optional[Tuple[int, int, int, int, int]]:
+    """Return resolved file stat signature (dev, ino, size, mtime_ns, ctime_ns), None if absent, or sentinel on error."""
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return (-1, -1, -1, -1, -1)
+
+
 def _pi_turns_sig(pi_state: PiState, cp: Tuple[Path, str]) -> Tuple[Tuple[str, str, Optional[float], Optional[float], Optional[str]], ...]:
-    return tuple(sorted(
+    rows = [
         (t.thread_id, t.status, t.started_at, t.completed_at, t.native_turn_id)
         for t in pi_state.turns_by_path.get(cp, ())
-    ))
+    ]
+    rows.sort(key=lambda r: (r[0], r[1], r[2] is None, r[2] or 0.0, r[3] is None, r[3] or 0.0, r[4] is None, r[4] or ""))
+    return tuple(rows)
 
 
 def reverify_pi_before_execute(
@@ -8805,6 +8872,8 @@ def reverify_pi_before_execute(
         raise OwnerMismatchError(tr("err_owner_mismatch_apply", err=sanitize_display_text(owner_err)))
 
     db_ident1 = _resolved_db_ident(db_path)
+    settings_path = userdata_dir / "settings.json"
+    settings_sig1 = _file_stat_sig(settings_path)
     conn = open_readonly_sqlite(db_path)
     try:
         conn.execute("BEGIN")
@@ -8822,7 +8891,7 @@ def reverify_pi_before_execute(
         now = time.time()
         floor_secs = max(PI_GUARD_SECS, max(0.0, min_age_hours) * 3600.0)
         parent_msgs_cache: Dict[Path, Optional[Dict[str, float]]] = {}
-        stage_ok: List[Tuple[SessionRecord, Tuple[Path, str], dict, Optional[Path], Dict[str, Tuple[int, int, int, int]], List[Tuple[int, float, float]], Optional[Tuple[int, int, int, int]], Tuple[int, int, int, int], Optional[float], Set[str]]] = []
+        stage_ok: List[Tuple[SessionRecord, Tuple[Path, str], dict, Optional[Path], Dict[str, Tuple[int, int, int, int]], List[Tuple[int, float, float]], Optional[Tuple[int, int, int, int]], Tuple[int, int, int, int], Optional[float], Set[str], Optional[Tuple[Path, Tuple[int, int, int, int, int]]]]] = []
         blob_canon_by_session: Dict[Tuple[Path, str], Tuple[Path, str]] = {}
 
         for s in chosen:
@@ -8875,9 +8944,23 @@ def reverify_pi_before_execute(
             if purity_err is not None or verified_sig is None:
                 blocked.append((s, purity_err or tr("rev_pi_purity")))
                 continue
+            parent_dep: Optional[Tuple[Path, Tuple[int, int, int, int, int]]] = None
+            if info["parent_session"]:
+                p_cp = _pi_canon_path(info["parent_session"])
+                if p_cp is not None:
+                    p_path = p_cp[0] / p_cp[1]
+                    try:
+                        pst_p = p_path.lstat()
+                        if stat.S_ISLNK(pst_p.st_mode) or not stat.S_ISREG(pst_p.st_mode):
+                            blocked.append((s, tr("rev_pi_parent")))
+                            continue
+                        parent_dep = (p_path, (pst_p.st_dev, pst_p.st_ino, pst_p.st_size, pst_p.st_mtime_ns, pst_p.st_ctime_ns))
+                    except OSError:
+                        blocked.append((s, tr("rev_pi_parent")))
+                        continue
             if blobs_dir is not None:
                 blob_canon_by_session[cp] = (blobs_dir.parent.resolve(), blobs_dir.name)
-            stage_ok.append((s, cp, info, blobs_dir, blobs_fps, blobs_stats, bdir_sig, verified_sig, all_del_ts, all_ref_tids))
+            stage_ok.append((s, cp, info, blobs_dir, blobs_fps, blobs_stats, bdir_sig, verified_sig, all_del_ts, all_ref_tids, parent_dep))
 
         if not stage_ok:
             return ReverifyResult(approved=[], blocked=blocked)
@@ -8903,7 +8986,15 @@ def reverify_pi_before_execute(
         # Step 4: live Pi process cwd/env probe right before Step 5 delta check (covers processes started during closure).
         active_cwds, active_env_tids, proc_err = _detect_active_pi_cwds()
 
-        # Step 5: authoritative DB data_version delta check + lightweight disk delta check (never looping on unrelated live chats).
+        # Step 5: authoritative DB data_version + settings.json delta check + lightweight disk delta check.
+        settings_sig2 = _file_stat_sig(settings_path)
+        settings_changed = settings_sig2 != settings_sig1
+        if settings_changed:
+            raw_home2, disable_err2, _ = resolve_pi_home(t3_home, pi_home)
+            if disable_err2 is not None:
+                raise ContractError(disable_err2, diag=format_diag(code="pi_config"))
+            if raw_home2 != raw_home:
+                raise ContractError("Pi home changed during re-verification", diag=format_diag(code="pi_config"))
         db_path2 = _find_state_db(userdata_dir)
         db_ident2 = _resolved_db_ident(db_path2)
         pi_state_chk = pi_state
@@ -8915,7 +9006,7 @@ def reverify_pi_before_execute(
             try:
                 dv_row2 = conn.execute("PRAGMA data_version").fetchone()
                 dv2 = int(dv_row2[0]) if dv_row2 is not None else -2
-                if dv2 != dv1:
+                if dv2 != dv1 or settings_changed:
                     _verify_t3_schema(conn, db_path)
                     pi_state_chk = _load_pi_state(conn, db_path, userdata_dir, disk_canons=set(all_entries.keys()))
             finally:
@@ -8959,7 +9050,7 @@ def reverify_pi_before_execute(
     shrank = False
     now2 = time.time()
     for item in after_closure:
-        s, cp, info, blobs_dir, blobs_fps, blobs_stats, bdir_sig, verified_sig, all_del_ts, all_ref_tids = item
+        s, cp, info, blobs_dir, blobs_fps, blobs_stats, bdir_sig, verified_sig, all_del_ts, all_ref_tids, parent_dep = item
         f_uid = info["filename_uuid"]
         sess_cwd = _pi_norm_cwd(info["cwd"])
         reason = ""
@@ -8987,6 +9078,18 @@ def reverify_pi_before_execute(
                     reason = tr("rev_modified")
                 else:
                     eff_del_ts = all_del_ts
+                    need_purity_recheck = False
+                    if parent_dep is not None:
+                        p_dep_path, p_dep_sig = parent_dep
+                        try:
+                            pst_p2 = p_dep_path.lstat()
+                            cur_p_sig = (pst_p2.st_dev, pst_p2.st_ino, pst_p2.st_size, pst_p2.st_mtime_ns, pst_p2.st_ctime_ns)
+                            if stat.S_ISLNK(pst_p2.st_mode) or not stat.S_ISREG(pst_p2.st_mode) or cur_p_sig != p_dep_sig:
+                                parent_msgs_cache.pop(p_dep_path, None)
+                                need_purity_recheck = True
+                        except OSError:
+                            parent_msgs_cache.pop(p_dep_path, None)
+                            need_purity_recheck = True
                     if pi_state_chk is not pi_state:
                         sess_ok2, all_del_ts2, all_ref_tids2 = _pi_sessions_verified_deleted(pi_state_chk, cp)
                         eff_del_ts = all_del_ts2
@@ -9001,9 +9104,11 @@ def reverify_pi_before_execute(
                         ):
                             reason = tr("rev_active")
                         elif new_orphan_turns or _pi_turns_sig(pi_state_chk, cp) != _pi_turns_sig(pi_state, cp):
-                            purity_err2, vsig2, _ = _verify_pi_candidate_full(info2, pi_state_chk, parent_msgs_cache, tr=tr)
-                            if purity_err2 is not None or vsig2 != verified_sig:
-                                reason = purity_err2 or tr("rev_pi_purity")
+                            need_purity_recheck = True
+                    if not reason and need_purity_recheck:
+                        purity_err2, vsig2, _ = _verify_pi_candidate_full(info2, pi_state_chk, parent_msgs_cache, tr=tr)
+                        if purity_err2 is not None or vsig2 != verified_sig:
+                            reason = purity_err2 or tr("rev_pi_purity")
                     if not reason:
                         # Always re-verify 24h floor on latest mtime/ctime (catches chmod ctime changes even when DB is unchanged).
                         lm2 = max([info2["mtime"]] + [mt for _, mt, _ in bstats2])
@@ -9019,7 +9124,7 @@ def reverify_pi_before_execute(
     if not post_ok:
         return ReverifyResult(approved=[], blocked=blocked)
 
-    # Check only newly appeared or modified retained files (and re-close if any candidate was blocked or newly referenced).
+    # Check newly appeared/modified retained files AND live symlink resolution for cached spill paths.
     surv_set = {item[1] for item in post_ok}
     need_reclose = shrank
     if not need_reclose:
@@ -9029,14 +9134,28 @@ def reverify_pi_before_execute(
             if rc in surv_set:
                 continue
             prev = all_entries.get(rc)
-            if prev is not None and (
+            unchanged = prev is not None and (
                 prev["dev"], prev["ino"], prev["size"], prev["mtime_ns"], prev["ctime_ns"]
             ) == (
                 info2["dev"], info2["ino"], info2["size"], info2["mtime_ns"], info2["ctime_ns"]
-            ):
+            )
+            if unchanged:
+                if surv_blobs:
+                    ckey = (info2["path"], info2["dev"], info2["ino"], info2["size"], info2["mtime_ns"], info2["ctime_ns"])
+                    cached_sp = parse_cache.get(ckey)
+                    if cached_sp is not None and cached_sp[0]:
+                        sp_dirs, res_bad = _resolve_spill_paths_live(cached_sp[0])
+                        if res_bad or any(sd in surv_blobs for sd in sp_dirs):
+                            need_reclose = True
+                            break
                 continue
-            p_cp, p_uid = _pi_header_parent_refs(info2)
-            if (p_cp is not None and p_cp in surv_set) or (p_uid is not None and p_uid in surv_uids):
+            p_cp, p_uid, p_corrupt_uids, p_corrupt_ambig = _pi_header_parent_refs(info2)
+            if (
+                p_corrupt_ambig
+                or (p_cp is not None and p_cp in surv_set)
+                or (p_uid is not None and p_uid in surv_uids)
+                or bool(p_corrupt_uids & surv_uids)
+            ):
                 need_reclose = True
                 break
             if surv_blobs:
@@ -9066,7 +9185,7 @@ def reverify_pi_before_execute(
     expected_stats: Dict[Path, Tuple[int, int, int, int]] = {}
     move_plans: Dict[Tuple[str, Path, str], List[Path]] = {}
     blob_fingerprints: Dict[Path, Dict[str, Tuple[int, int, int, int]]] = {}
-    for s, _cp, info, blobs_dir, blobs_fps, blobs_stats, _bdir_sig, verified_sig, _del_ts, _ref_tids in post_ok:
+    for s, _cp, info, blobs_dir, blobs_fps, blobs_stats, _bdir_sig, verified_sig, _del_ts, _ref_tids, _pdep in post_ok:
         jp_res = info["path"].resolve()
         ordered_paths = [jp_res]
         expected_stats[jp_res] = verified_sig
@@ -9561,7 +9680,7 @@ def _scan_enabled_specs(
             results[idx] = _run_one(sp, acc)
         for idx, fut in futs:
             results[idx] = fut.result()
-    except KeyboardInterrupt:
+    except BaseException:
         for _idx, fut in futs:
             fut.cancel()
         pool.shutdown(wait=False)
@@ -11687,8 +11806,6 @@ def run_interactive_menu(
     access_map: Optional[Dict[str, ProviderAccess]] = None,
     init_provider_prefs: Optional[Dict[str, TuiProviderPref]] = None,
     loaded_providers: Optional[Set[str]] = None,
-    cached_state: Optional[T3State] = None,
-    cached_state_db: Optional[Path] = None,
 ) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("ERROR: interactive UI requires a TTY.", file=sys.stderr)
@@ -11759,14 +11876,20 @@ def run_interactive_menu(
         init_loaded = set(loaded_providers)
 
     def _is_cacheable_reports(reps: Sequence[ProfileReport]) -> bool:
-        return not any(r.scan_error or r.owner_mismatch_error or r.probe_failed for r in reps)
+        for r in reps:
+            if r.scan_error or r.owner_mismatch_error or r.probe_failed or r.lsof_error or r.staging_error:
+                return False
+            if r.index is not None and (
+                r.index.proc_error or r.index.summaries_read_error or r.index.index_visibility_error
+            ):
+                return False
+        return True
 
     provider_cache: Dict[str, List[ProfileReport]] = {}
     for pk in init_loaded:
         pk_reps = [r for r in reports if r.provider == pk]
         if _is_cacheable_reports(pk_reps):
             provider_cache[pk] = pk_reps
-    cached_db_ident: Optional[Tuple[int, int]] = _resolved_db_ident(cached_state_db) if cached_state_db is not None else None
     snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
     auto_job = AutoJob() if is_remote_ssh_session() else read_auto_job()
     auto_cfg_cache: Optional[AutoSettings] = (
@@ -11918,22 +12041,16 @@ def run_interactive_menu(
             return [ProfileReport(pkey, spec.display_name, fallback, scan_error=str(exc), scan_diag=diag)]
 
     def reload_plan(only_providers: Optional[Set[str]] = None) -> None:
-        nonlocal reports, snap, cached_state, cached_state_db, cached_db_ident
+        nonlocal reports, snap
         enabled_keys = [sp.key for sp in PROVIDER_SPECS if prefs[sp.key].enabled and sp.key not in cli_disabled_keys]
         enabled_set = set(enabled_keys)
         if not enabled_keys:
             provider_cache.clear()
-            cached_state = None
-            cached_state_db = None
-            cached_db_ident = None
             reports = []
             snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
             return
         to_scan = [pk for pk in enabled_keys if (only_providers is None or pk in only_providers or pk not in provider_cache)]
         scanned_map: Dict[str, List[ProfileReport]] = {}
-        new_state = cached_state
-        new_state_db = cached_state_db
-        new_db_ident = cached_db_ident
         if to_scan:
             async_ps: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None
             if len(to_scan) >= 2 and "antigravity" in to_scan and "claude" in to_scan and platform_family() == "darwin":
@@ -11942,10 +12059,8 @@ def run_interactive_menu(
                 if to_scan == ["pi"]:
                     new_state_db = _verify_state_db_only(t3_home / "userdata")
                     new_state = None
-                    new_db_ident = _resolved_db_ident(new_state_db)
                 else:
                     new_state_db, new_state = _open_verified_t3_state(t3_home / "userdata")
-                    new_db_ident = _resolved_db_ident(new_state_db)
                 shared_ps = _darwin_finish_ps_snapshot(*async_ps) if async_ps is not None else None
                 async_ps = None
             finally:
@@ -11969,7 +12084,7 @@ def run_interactive_menu(
                         scanned_map[pk] = _scan_one_provider(pk, state=new_state, state_db=new_state_db, ps_snapshot=shared_ps)
                     for pk, fut in futs:
                         scanned_map[pk] = fut.result()
-                except KeyboardInterrupt:
+                except BaseException:
                     for _pk, fut in futs:
                         fut.cancel()
                     pool.shutdown(wait=False)
@@ -11977,14 +12092,13 @@ def run_interactive_menu(
                 else:
                     pool.shutdown(wait=True)
 
-        # Commit cache and state updates atomically only after scans complete cleanly.
+        # Commit cache updates atomically only after scans complete cleanly.
         for pk in list(provider_cache):
             if pk not in enabled_set or only_providers is None or pk in only_providers:
                 provider_cache.pop(pk, None)
         for pk, pk_reps in scanned_map.items():
             if _is_cacheable_reports(pk_reps):
                 provider_cache[pk] = pk_reps
-        cached_state, cached_state_db, cached_db_ident = new_state, new_state_db, new_db_ident
         fresh_reports: List[ProfileReport] = []
         for pk in enabled_keys:
             if pk in scanned_map:
@@ -11997,7 +12111,7 @@ def run_interactive_menu(
 
     def refresh_antigravity_index_only() -> None:
         """Refresh only Antigravity index/busy/owner state before index-only confirm; falls back to full AG scan on topology drift."""
-        nonlocal reports, snap, cached_state, cached_state_db, cached_db_ident
+        nonlocal reports, snap
         state_db, state = _open_verified_t3_state(t3_home / "userdata")
         _, idx_reps = build_plan(
             t3_home, include_superseded=True, include_unknown=True,
@@ -12010,8 +12124,6 @@ def run_interactive_menu(
             # Profile topology changed (added/removed): fall back to full Antigravity scan so sessions stay accurate.
             reload_plan(only_providers={"antigravity"})
             return
-        cached_state_db, cached_state = state_db, state
-        cached_db_ident = _resolved_db_ident(state_db)
         updated_agy: List[ProfileReport] = []
         for rep in existing_agy:
             fresh = idx_by_root[rep.root]
@@ -15760,8 +15872,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     init_tui_prefs: Optional[Dict[str, TuiProviderPref]] = None
     loaded_tui_provs: Set[str] = set()
-    tui_state: Optional[T3State] = None
-    tui_state_db: Optional[Path] = None
     try:
         if is_tui:
             async_ps_tui: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None
@@ -15769,7 +15879,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 async_ps_tui = _darwin_start_ps_async()
             try:
                 state_db, state = _open_verified_t3_state(t3_home / "userdata")
-                tui_state_db, tui_state = state_db, state
                 shared_ps_tui = _darwin_finish_ps_snapshot(*async_ps_tui) if async_ps_tui is not None else None
                 async_ps_tui = None
             finally:
@@ -15873,8 +15982,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             access_map=access_map,
             init_provider_prefs=init_tui_prefs,
             loaded_providers=loaded_tui_provs,
-            cached_state=tui_state,
-            cached_state_db=tui_state_db,
         )
 
     print_report(reports, args, st, tr, t3_home, access_map=access_map)
