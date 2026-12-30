@@ -1775,7 +1775,7 @@ class TestPiCleanup(unittest.TestCase):
         #     (a) Unchecking all scopes in drawer + Enter disables provider, preserves remembered scopes, keeps zero vertical jitter
         for lang_d, dis_warn, dis_key, off_hint, en_hint, en_key in (
             ("zh", "按 Enter 将停用此 Provider", "停用", "当前未启用；勾选后按 Enter 启用", "按 Enter 启用此 Provider", "启用"),
-            ("en", "press Enter to disable this provider", "Disable", "Off: select scopes + Enter", "Press Enter to enable this provider", "Enable"),
+            ("en", "press Enter to disable this provider", "Disable", "Off: pick scopes + Enter", "Press Enter to enable this provider", "Enable"),
         ):
             pref_dis = mod.TuiProviderPref(True, {"deleted", "superseded"})
             dis_frames: List[str] = []
@@ -1999,6 +1999,41 @@ class TestPiCleanup(unittest.TestCase):
                 captured_prefs[0]["antigravity"].scopes, exp_scopes,
                 f"legacy empty scopes broadened under {extra_flag}: {captured_prefs[0]['antigravity'].scopes}",
             )
+
+        #     (f) Failed Space-enable on legacy all-false Antigravity must roll back in-memory empty scopes,
+        #         so toggling another provider afterward MUST NOT persist Antigravity default scopes!
+        space_fail_calls = {"n": 0}
+
+        def _fail_ag_once(*a, **kw):
+            space_fail_calls["n"] += 1
+            if space_fail_calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_open_state(*a, **kw)
+
+        # All 3 providers start disabled (legacy all-false in cfg_file) -> default_cursor lands on slot 0 (AG):
+        # Space (fails with OperationalError -> must revert AG scopes to set()) -> down to Claude (1), Space (succeeds & saves config.json) -> q
+        sp_rb_keys = iter(["space", "down", "space", "q"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(sp_rb_keys)), \
+                mock.patch.object(mod, "_open_verified_t3_state", side_effect=_fail_ag_once):
+            rc_sp_rb = mod.run_interactive_menu(t3, [], args_rb, mod.Style(False), mod.Translator("en"))
+        self.assertEqual(rc_sp_rb, 0)
+        saved_after_sp = json.loads(cfg_file.read_text(encoding="utf-8"))["tui_providers"]
+        self.assertEqual(
+            saved_after_sp["antigravity"],
+            {"enabled": False, "deleted": False, "superseded": False, "unknown": False, "index": False},
+            "failed Space-enable must not leak default scopes into subsequent cross-provider config save",
+        )
+        self.assertTrue(saved_after_sp["claude"]["enabled"])
+        # Subsequent -i --prune-summaries MUST still keep only {"index"} (never broadened with deleted!)
+        recheck_prefs: List[Dict[str, mod.TuiProviderPref]] = []
+        with mock.patch.object(mod, "run_interactive_menu", side_effect=lambda _t3, _r, _a, _s, _tr, **kw: (recheck_prefs.append(kw["init_provider_prefs"]), 0)[1]):
+            self.assertEqual(mod.main(["-i", "--t3-home", str(t3), "--skip-lsof", "--lang", "en", "--prune-summaries"]), 0)
+        self.assertEqual(recheck_prefs[0]["antigravity"].scopes, {"index"})
 
         #     (e) All-disabled -n prints empty-provider message (not Antigravity missing), and 74-col header keeps meta!
         buf_all_off = io.StringIO()
