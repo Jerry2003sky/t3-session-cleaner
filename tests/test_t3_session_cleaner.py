@@ -1384,7 +1384,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("aaaa1111", r.stdout)
         self.assertIn("cccc3333", r.stderr)
-        self.assertIn("moved 1 session(s) to Trash, freed 4.0 KB.", r.stdout)
+        self.assertIn("moved 1 session(s) (4.0 KB) to Trash; empty Trash to free space.", r.stdout)
         self.assertNotIn("moved 2 session(s)", r.stdout)
         for acp in acps:
             c = sqlite3.connect(acp / "conversation_summaries.db")
@@ -1942,7 +1942,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         home0 = strip_ansi(caps[0].split("\x1b[H")[-1])
-        self.assertIn("清理可清项", home0)
+        self.assertIn("立即清理", home0)
         self.assertBoxAligned(caps[0], 92, "deep-home-zh")
 
         conf = strip_ansi(caps[2].split("\x1b[H")[-1])
@@ -1952,7 +1952,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         home_mid = strip_ansi(caps[3].split("\x1b[H")[-1])
         self.assertIn("无残留文件", home_mid)
         self.assertIn("2 条索引", home_mid)
-        self.assertIn("并同步清理 1 条索引", home_mid)
+        self.assertIn("清理 1 条索引", home_mid)
         self.assertBoxAligned(caps[3], 92, "deep-mid-zh")
 
         home_end = strip_ansi(caps[5].split("\x1b[H")[-1])
@@ -1999,7 +1999,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 (b"y", "1 idx"),
                 (b"j\r", "Select Sessions"),
                 (b" \r", "Also remove 1 matching summaries.db"),
-                (b"y", "removed 1 index"),
+                (b"y", "pruned 1 index"),
                 (b"k\r", "Back up and prune ~1 stale index"),
                 (b"y", "Pruned 1 stale index"),
                 b"q",
@@ -2012,7 +2012,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertIn("Also remove 1 matching summaries.db", strip_ansi(caps[5].split("\x1b[H")[-1]))
         home_after_custom = strip_ansi(caps[6].split("\x1b[H")[-1])
         self.assertIn("1 idx", home_after_custom)
-        self.assertIn("removed 1 index", home_after_custom)
+        self.assertIn("pruned 1 index", home_after_custom)
         self.assertIn("Pruned 1 stale index", strip_ansi(caps[8].split("\x1b[H")[-1]))
 
         self.assertFalse((acp / "conversations" / f"{del_old[0]}.db").exists())
@@ -2182,7 +2182,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertIn("All Local Sessions", strip_ansi(caps[1]))
-        self.assertIn("Clean eligible", strip_ansi(caps[2].split("\x1b[H")[-1]))
+        self.assertIn("Clean now", strip_ansi(caps[2].split("\x1b[H")[-1]))
         self.assertIn("Exited without changing any files.", strip_ansi("".join(caps)))
         self.assertNotIn("Traceback", "".join(caps))
 
@@ -4441,9 +4441,9 @@ class TestT3SessionCleaner(unittest.TestCase):
             env=self.env,
             steps=[
                 (b"kkk\r", "Antigravity · Scope"),  # open Antigravity drawer
-                (b"j jj \r", "Clean eligible"),     # Superseded ON (j space), Stale index OFF (jj space), return
-                (b"jjj\r", "Confirm Cleanup"),      # move to Clean eligible and confirm
-                (b"y", "Clean eligible"),
+                (b"j jj \r", "Clean now"),          # Superseded ON (j space), Stale index OFF (jj space), return
+                (b"jjj\r", "Confirm Cleanup"),      # move to Clean now and confirm
+                (b"y", "Clean now"),
                 (b"q", None),
             ],
         )
@@ -4920,7 +4920,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             return strip_ansi(buf.decode("utf-8", errors="replace"))
 
         try:
-            pty_drain(expect="Clean eligible", timeout=5.0)
+            pty_drain(expect="Clean now", timeout=5.0)
             os.write(master, b"\r")
             pty_drain(expect="Confirm Cleanup", timeout=4.0)
             os.write(master, b"y")
@@ -5126,7 +5126,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             ],
         )
         self.assertEqual(rc_tui, 0, "\n".join(strip_ansi(c) for c in caps_tui))
-        for index, label in enumerate(("Clean eligible", "Select manually"), 1):
+        for index, label in enumerate(("Clean now", "Select manually"), 1):
             frame = strip_ansi(caps_tui[index].split("\x1b[H")[-1])
             self.assertIn("❯ " + label, frame)
             self.assertIn("".join(disabled.split()), "".join(frame.split()))
@@ -7068,7 +7068,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc_loc20, 0)
         loc20_txt = strip_ansi(caps_loc20[1])
-        self.assertIn("Move bundled folder to Trash", loc20_txt)
+        self.assertIn("Move to Trash · 5 session(s)", loc20_txt)
         self.assertIn("Cancel and go back", loc20_txt)
         self.assertGreaterEqual(loc20_txt.count("• 22222222"), 4, loc20_txt)
 
@@ -7081,7 +7081,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(rc_rem22, 0)
         rem22_txt = strip_ansi(caps_rem22[1])
-        self.assertIn("Move bundled folder to Trash", rem22_txt)
+        self.assertIn("Move to Trash · 4 session(s)", rem22_txt)
         self.assertIn("Cancel and go back", rem22_txt)
         self.assertBoxAligned(caps_rem22[1], 74, "narrow remote long-path confirm")
 
@@ -7293,7 +7293,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertTrue(p2_db.exists(), "profile 2 session opened during profile 1 trash must remain intact")
         self.assertIn("Blocked by live re-check", res.stdout)
         self.assertIn("open by process", res.stdout)
-        self.assertIn("moved 1 session(s) to Trash", res.stdout)
+        self.assertIn("moved 1 session(s) (2.0 KB) to Trash", res.stdout)
         c1 = sqlite3.connect(acps[0] / "conversation_summaries.db")
         c2 = sqlite3.connect(acps[1] / "conversation_summaries.db")
         try:
@@ -7332,7 +7332,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
         self.assertFalse((acps_ok[0] / "conversations" / f"{del_ok[0]}.db").exists())
         self.assertFalse(p2_ok.exists())
-        self.assertIn("moved 2 session(s) to Trash", res_ok.stdout)
+        self.assertIn("moved 2 session(s) (4.0 KB) to Trash", res_ok.stdout)
 
         # ContractError during second profile re-check aborts subsequent writes with exit 2 while preserving profile 1 result.
         t_ce = self.root / "t_mp_ce"
@@ -7564,7 +7564,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         )
         self.assertEqual(r_dry.returncode, 0, r_dry.stdout + r_dry.stderr)
         self.assertIn("Index read failed", r_dry.stdout)
-        p0_section = r_dry.stdout.split("Profile cccc3333")[0]
+        p0_section = r_dry.stdout.split("Antigravity · cccc3333")[0]
         self.assertNotIn("Stale index: clean", p0_section)
 
         _, reps_bad = mod.build_plan(t, include_superseded=False, include_unknown=True, min_age_hours=24, skip_lsof=True)
@@ -9427,7 +9427,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             cols=92,
             rows=26,
             steps=[
-                (b"\r", "确认清理"),
+                (b"\r", "移入废纸篓 · 1 个会话"),
                 confirm_and_spam_keys,
                 (b"r", "已重新扫描磁盘与运行状态"),
                 b"q",
@@ -9905,9 +9905,9 @@ class TestT3SessionCleaner(unittest.TestCase):
                 (b"\r", "返回勾选页"),
                 (b"\r", "自定义勾选"),
                 # Esc from picker -> back to home, then Enter custom again -> default pre-selection restored
-                (b"\x1b", "清理可清项"),
-                (b"\r", "默认预选 2 项"),
-                (b"\x1b", "清理可清项"),
+                (b"\x1b", "立即清理"),
+                (b"\r", "已预选 2 项"),
+                (b"\x1b", "立即清理"),
                 b"q",
             ],
         )
@@ -9922,14 +9922,14 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertIn("自定义勾选", ret_frame)
             self.assertIn("已选 1 项", ret_frame)
             self.assertIn("隐藏活跃", ret_frame)
-            self.assertIn("同步删索引: 关", ret_frame)
+            self.assertIn("同步索引 关", ret_frame)
             cursor_lines = [ln for ln in ret_frame.splitlines() if "❯" in ln]
             self.assertTrue(any("Deleted 2" in ln for ln in cursor_lines), cursor_lines)
         # Step 8: Re-entering from home restores default pre-selection and active hidden
         reenter_frame = strip_ansi(caps[8].split("\x1b[H")[-1])
-        self.assertIn("默认预选 2 项", reenter_frame)
+        self.assertIn("已预选 2 项", reenter_frame)
         self.assertIn("显示活跃", reenter_frame)
-        self.assertIn("同步删索引: 开", reenter_frame)
+        self.assertIn("同步索引 开", reenter_frame)
 
     def test_tui_cooldown_notice_default_preselect_and_index_only_copy(self):
         # Verify: (1) Deep clean 74-col zh/en menu desc includes cooldown without truncation,
@@ -9957,21 +9957,21 @@ class TestT3SessionCleaner(unittest.TestCase):
         for lang, exp_clean, exp_cd, exp_pre, exp_idx_body, exp_idx_ok, bad_idx in (
             (
                 "zh",
-                "清理可清项",
+                "立即清理",
                 "其中 1 项仍在冷静期内（<24h）",
-                "默认预选 1 项",
+                "已预选 1 项",
                 "备份后清理 summaries.db 约 1 条失效索引",
                 "确认备份并清理失效索引",
                 ("同步清理", "打包移入废纸篓"),
             ),
             (
                 "en",
-                "Clean eligible",
+                "Clean now",
                 "1 of these still in cooldown (<24h)",
                 "Pre-selected 1",
                 "Back up and prune ~1 stale index entries in summaries.db",
                 "Back up and prune stale index",
-                ("Single Trash bundle", "Move bundled folder to Trash"),
+                ("Single Trash bundle", "Move to Trash ·"),
             ),
         ):
             rc, caps = run_pty(
@@ -10039,7 +10039,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 # Send split ESC[ + 60ms + A: must move cursor up (to Deleted 1), NOT trigger 'a' (select all)
                 send_split_up,
                 # Standalone Esc must return immediately to home menu
-                (b"\x1b", "清理可清项"),
+                (b"\x1b", "立即清理"),
                 b"q",
             ],
         )
@@ -10049,7 +10049,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         cursor_lines = [ln for ln in after_split.splitlines() if "❯" in ln]
         self.assertTrue(any("Deleted 1" in ln for ln in cursor_lines), cursor_lines)
         home_after_esc = strip_ansi(caps[4].split("\x1b[H")[-1])
-        self.assertIn("清理可清项", home_after_esc)
+        self.assertIn("立即清理", home_after_esc)
 
     @staticmethod
     def _frame(capture: str) -> list:
@@ -10126,7 +10126,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         restored = self._frame(caps[8])
         self.assertEqual(restored, self._frame(caps[2]), "page state must survive a too-small window")
         self.assertIn("窗口过小（92×19）", strip_ansi(caps[9]))
-        self.assertIn("清理可清项", strip_ansi(caps[13]))
+        self.assertIn("立即清理", strip_ansi(caps[13]))
         self.assertTrue(target.exists())
 
     def test_tui_unknown_window_size_still_usable(self):
@@ -10137,7 +10137,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.env, cols=0, rows=0, steps=[(b"\r", "确认执行清理"), (b"\x1b", "已取消操作"), b"q"],
         )
         self.assertEqual(rc, 0)
-        self.assertIn("清理可清项", strip_ansi(caps[0]))
+        self.assertIn("立即清理", strip_ansi(caps[0]))
 
     def test_tui_index_only_confirm_counts_ready_and_busy_rows_separately(self):
         t = self.root / "t_tui_idx_mixed"
@@ -10218,7 +10218,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 picker = "\n".join(self._frame(caps[4]))
                 exp_prof = profile if cols >= 84 else profile[:8]
                 self.assertIn(f"22222222-2222-2222-2222-000000000016 · Antigravity · {exp_prof}", picker)
-                self.assertGreater(picker.count("超长标题"), 12)  # two detail lines, not just the truncated row
+                self.assertGreater(picker.count("超长标题"), 12 if rows >= 24 else 6)
                 self.assertIn("…", picker)
 
         snap = mod.build_menu_snapshot(
@@ -10274,7 +10274,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         rc, caps = run_pty(
             cmd, env, cols=92, rows=26,
-            steps=[(light, "清理可清项"), (b"\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), dark, b"x", b"\x1b", b"q"],
+            steps=[(light, "立即清理"), (b"\x1b[B\r", "自定义勾选"), (b"n", "已选 0 项"), dark, b"x", b"\x1b", b"q"],
         )
         self.assertEqual(rc, 0)
         self.assertEqual(caps[0].count(ask), 1)
@@ -10344,7 +10344,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                         self.assertRegex(strip_ansi(ln), r"^     ❯ ")
                         self.assertEqual((disp_w(ln.split(band_on)[0]), disp_w(ln)), (4, right - 2))
                     if page == "menu":
-                        self.assertIn("  │" + "─" * (right - 4) + "│", [strip_ansi(ln) for ln in raw])
+                        self.assertTrue(any(("─" in strip_ansi(ln) and "━" in strip_ansi(ln)) for ln in raw))
                     if page in ("picker", "view"):
                         titled = [disp_w(ln.rstrip()) for ln in raw if "long title" in ln and band_on not in ln]
                         self.assertTrue(titled)
@@ -10670,6 +10670,82 @@ class TestT3SessionCleaner(unittest.TestCase):
                 post_trash_warnings=pt_warns,
             )
         self.assertTrue(pt_warns and bname_ok in pt_warns[0])
+
+    def test_tui_confirm_advisory_preservation_and_result_stability(self):
+        mod = load_module()
+        st, tr = mod.Style(False), mod.Translator("en")
+        root = self.root / "t_s7"
+        chosen = [
+            mod.SessionRecord("claude", "Claude Code", root, f"k{i}", f"44444444-0000-0000-0000-00000000000{i}",
+                              "DELETED" if i < 3 else "SUPERSEDED", "@note_deleted_on:12-20", f"[app] Chat {i}",
+                              [], 1024 * (i + 1), 0.0)
+            for i in range(6)
+        ]
+        # 74x20 with 6 sessions + both Claude deleted & superseded advisories + index line:
+        # list must paginate BEFORE truncating safety advisories, badge width must fit 'Superseded', index uses '+'.
+        frames: List[List[str]] = []
+        keys = iter(["pgdn", "esc"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: frames.append(list(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys)):
+            confirmed, _ = mod.tui_confirm_cleanup(
+                chosen, prune_summaries=True, orphan_summary_count=2, can_toggle_prune=True,
+                st=st, tr=tr,
+            )
+        self.assertFalse(confirmed)
+        self.assertEqual(len(frames), 2)
+        for frame in frames:
+            self.assertLessEqual(len(frame), 20, frame)
+            joined = " ".join(ln.strip().strip("│").strip() for ln in frame if "│" in ln)
+            # Full safety advisories stay intact (not truncated to ellipsis)!
+            self.assertIn("no longer resumable in Claude Code; restore via restore.sh in Trash.", joined)
+            self.assertIn("run restore.sh before rolling back past 2 compactions.", joined)
+            self.assertNotIn("Superse…", joined)
+            self.assertIn("+ Also remove 2 matching summaries.db", joined)
+            self.assertIn("Move to Trash · 6 session(s)", "\n".join(frame))
+        self.assertTrue(any("↓ +" in ln for ln in frames[0]))
+        self.assertTrue(any("↑ +" in ln for ln in frames[1]))
+
+        # Result page: height stays constant across scroll, error title omits "Trash · Restorable".
+        outcome_err = mod.CleanupOutcome(
+            exit_code=1, has_errors=True,
+            display_items=[("err", f"Failed item {i}: permission denied") for i in range(25)],
+        )
+        res_frames: List[List[str]] = []
+        rkeys = iter(["down", "pgdn", "esc"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: res_frames.append(list(lines))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(rkeys)):
+            mod.tui_show_cleanup_result(outcome_err, st=st, tr=tr)
+        self.assertEqual(len({len(f) for f in res_frames}), 1, [len(f) for f in res_frames])
+        self.assertNotIn("Restorable", "\n".join(res_frames[0]))
+
+        # View all sessions: counts sum exactly to len(all_sessions) (no buffer+deleted/locked overlap)
+        # AND 74-col EN with all 6 categories stays strictly inside the 74-col card border!
+        v_sessions = [
+            mod.SessionRecord("antigravity", "p", root, "k0", "00000000-0000-0000-0000-000000000000", "ACTIVE", "@note_active", "Act", [], 1024, 0.0),
+            mod.SessionRecord("antigravity", "p", root, "k1", "00000000-0000-0000-0000-000000000001", "DELETED", "@note_deleted_on:12-20", "Del", [], 1024, 0.0),
+            mod.SessionRecord("antigravity", "p", root, "k2", "00000000-0000-0000-0000-000000000002", "SUPERSEDED", "@note_super", "Sup", [], 1024, 0.0),
+            mod.SessionRecord("antigravity", "p", root, "k3", "00000000-0000-0000-0000-000000000003", "UNKNOWN", "@note_unknown", "Unk", [], 1024, 0.0),
+            mod.SessionRecord("claude", "Claude Code", root, "k4", "00000000-0000-0000-0000-000000000004", "DELETED", "", "BufDelLocked", [], 1024, 0.0, locked=True, rollback_buffer=True),
+            mod.SessionRecord("antigravity", "p", root, "k5", "00000000-0000-0000-0000-000000000005", "DELETED", "", "Lock", [], 1024, 0.0, locked=True),
+        ]
+        v_reps = [mod.ProfileReport("antigravity", "p", root, v_sessions[:4] + [v_sessions[5]]), mod.ProfileReport("claude", "Claude Code", root, [v_sessions[4]])]
+        v_frames: List[List[str]] = []
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, *a, **kw: v_frames.append(list(lines))), \
+                mock.patch.object(mod, "read_key", return_value="esc"):
+            mod.tui_view_all_sessions(v_reps, st, tr)
+        self.assertEqual(len(v_frames), 1)
+        vf = v_frames[0]
+        self.assertLessEqual(len(vf), 20, vf)
+        box_lines = [ln for ln in vf if "│" in ln]
+        for bl in box_lines:
+            self.assertEqual(mod.display_width(bl), 72, bl)  # exact 74-col box border width, zero overflow!
+        joined_box = " ".join(ln.strip().strip("│").strip() for ln in box_lines)
+        counts = [int(m) for m in re.findall(r"(?:Active|Deleted|Superseded|Unlinked|Buffer|Locked) (\d+)", joined_box)]
+        self.assertEqual(len(counts), 6, joined_box)
+        self.assertEqual(sum(counts), len(v_sessions), (counts, joined_box))
 
 
 if __name__ == "__main__":

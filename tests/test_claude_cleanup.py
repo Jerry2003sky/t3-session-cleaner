@@ -565,7 +565,7 @@ class TestClaudeCleanup(unittest.TestCase):
         home_txt = base.strip_ansi(caps[0])
         self.assertNotIn("Prune index", home_txt)
         self.assertIn("Superseded", home_txt)
-        confirm_joined = "".join(
+        confirm_joined = " ".join(
             line.strip().strip("│").strip() for line in base.strip_ansi(caps[3]).splitlines() if "│" in line
         )
         self.assertIn("no longer resumable in Claude Code", confirm_joined)
@@ -1039,7 +1039,7 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
             self.env, cols=74, rows=20,
             steps=[
-                (b"kk ", "旧版会话"),       # default Clean (3) -> kk Claude (1) -> Space enables Claude!
+                (b"kk ", "● Claude Code"),  # default Clean (3) -> kk Claude (1) -> Space enables Claude!
                 (b"jjj", "❯ 自定义勾选"),   # slot 1 -> 2 -> 3 -> 4 (Custom)
                 (b"\r", "Space 勾选"),
                 (b"\x1b", "自动清理"),
@@ -1053,7 +1053,7 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
         )
         self.assertEqual(rc, 0)
-        self.assertIn("未启用 · Space 开启", base.strip_ansi(caps[0]))
+        self.assertIn("○ Claude Code  未启用", base.strip_ansi(caps[0]))
         plain_custom = base.strip_ansi(caps[3])
         self.assertIn("○ 旧版", plain_custom)
         self.assertNotIn("◉ 旧版", plain_custom)
@@ -1363,7 +1363,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 steps=[
                     (b"jjj", tr("act_auto")),
                     (b"\r", tr("auto_claude")),
-                    (b"jjjj ", tr("prov_enabled_short")),  # slot 4 = Claude Code -> Space enables
+                    (b"jjjj ", "● Claude Code"),  # slot 4 = Claude Code -> Space enables
                     (b"\r", tr("drawer_title", name="Claude Code")),  # Enter opens shared Scope Drawer
                     (b" \r", tr("m_del_old")),  # toggle Deleted ON and return
                     b"\x1b",
@@ -1376,7 +1376,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 self.assertLessEqual(len(frame.split("\n")), 20)
             # Mixed env initial home frame shows Claude Off without scanning ~/.claude at startup!
             if lang == "en":
-                self.assertIn("Off · Space to enable", base.strip_ansi(caps_clamp[0]))
+                self.assertIn("○ Claude Code  Off", base.strip_ansi(caps_clamp[0]))
 
         # (5) TUI --claude forks launches with Claude enabled (Superseded), 'r' preserves user's scope,
         #     Space toggles Claude off/on cleanly, custom selector groups providers and does NOT pre-select forks,
@@ -1388,7 +1388,7 @@ class TestClaudeCleanup(unittest.TestCase):
             ],
             self.env, cols=74, rows=20,
             steps=[
-                (b"r", "Superseded"),        # 'r' refresh MUST preserve Claude Superseded scope
+                (b"r", "Rescanned"),         # 'r' refresh MUST preserve Claude Superseded scope
                 (b"kk ", "Off · Space"),     # Claude row -> Space turns off
                 (b" ", "Superseded"),        # Space turns back on lazily
                 (b"jjj\r", "Select Sessions"),  # slot 1 -> 4 (Custom)
@@ -1400,11 +1400,12 @@ class TestClaudeCleanup(unittest.TestCase):
         )
         self.assertEqual(rc_cyc, 0)
         self.assertIn("Superseded", base.strip_ansi(caps_cyc[0]))
+        self.assertIn("Superseded", base.strip_ansi(caps_cyc[1]))
         sel_forks = base.strip_ansi(caps_cyc[4])
         self.assertIn("── Antigravity", sel_forks)
         self.assertIn("── Claude Code", sel_forks)
-        self.assertIn("○ Previous", sel_forks)
-        self.assertNotIn("◉ Previous", sel_forks)
+        self.assertIn("○ Superseded", sel_forks)
+        self.assertNotIn("◉ Superseded", sel_forks)
         # Only the 1 Antigravity deleted session (22222222) is pre-selected!
         self.assertIn("Pre-selected 1", sel_forks)
         # After pressing 's' + PgDn, active Claude head (c_head) IS shown!
@@ -1816,7 +1817,7 @@ class TestClaudeCleanup(unittest.TestCase):
             rc_ssh_tui = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
         self.assertEqual(rc_ssh_tui, 0)
         # Started at 'Off' (did NOT load saved "all"), toggled on with Space, showed remote notice, and left config.json untouched!
-        self.assertIn("○ Claude Code  Off · Space to enable", base.strip_ansi(ssh_frames[0]))
+        self.assertIn("○ Claude Code  Off", base.strip_ansi(ssh_frames[0]))
         self.assertIn("● Claude Code", base.strip_ansi(ssh_frames[-1]))
         self.assertIn("this run only", base.strip_ansi(ssh_frames[-1]))
         self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["tui_claude"], "all")
@@ -1848,7 +1849,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 mock.patch.object(sys.stdin, "isatty", return_value=True), \
                 mock.patch.object(sys.stdout, "isatty", return_value=True), \
                 mock.patch.object(mod, "_term_size", return_value=(100, 28)), \
-                mock.patch.object(mod, "paint_screen"), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda lines, stage="": stages_painted.append(stage) if stage else None), \
                 mock.patch.object(mod, "read_key", side_effect=_next_key):
             rc_lazy = mod.main(["--t3-home", str(self.t3_home), "-i", "--lang", "en"])
         self.assertEqual(rc_lazy, 0)
@@ -1978,11 +1979,11 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertTrue(by_u[s2].rollback_buffer and by_u[s2].is_protected)
         self.assertTrue(by_u[d1].rollback_buffer and by_u[d1].is_protected)
         self.assertTrue(by_u[y1].rollback_buffer and by_u[y1].hard_block_reason == "claude_cooldown")
-        # Badge is Buffer/orange even if locked
-        self.assertEqual(mod.session_badge(by_u[s2], mod.Translator("en")), ("Buffer", "orange"))
-        self.assertEqual(mod.session_badge(by_u[d1], mod.Translator("zh")), ("缓冲", "orange"))
+        # Badge is Buffer/cyan even if locked
+        self.assertEqual(mod.session_badge(by_u[s2], mod.Translator("en")), ("Buffer", "cyan"))
+        self.assertEqual(mod.session_badge(by_u[d1], mod.Translator("zh")), ("缓冲", "cyan"))
         by_u[s2].locked = True
-        self.assertEqual(mod.session_badge(by_u[s2], mod.Translator("en")), ("Buffer", "orange"))
+        self.assertEqual(mod.session_badge(by_u[s2], mod.Translator("en")), ("Buffer", "cyan"))
         snap_all = mod.build_menu_snapshot([rep], claude_scope="all", has_claude_hint=True)
         self.assertIn(s2, {s.uuid for s in snap_all.active})
         self.assertIn(d1, {s.uuid for s in snap_all.active})

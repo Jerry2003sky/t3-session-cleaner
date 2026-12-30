@@ -1333,7 +1333,7 @@ class TestPiCleanup(unittest.TestCase):
                 "-n", "--no-color", "--lang", "en", "--pi", "deleted", "--skip-lsof",
             ])
         self.assertEqual(rc_mix, 1, buf_mix.getvalue())
-        self.assertIn("Profile ", buf_mix.getvalue())  # Antigravity report still rendered!
+        self.assertIn("Antigravity · ", buf_mix.getvalue())  # Antigravity report still rendered!
         self.assertIn("Pi", buf_mix.getvalue())
 
         buf_pi_only = io.StringIO()
@@ -1475,8 +1475,8 @@ class TestPiCleanup(unittest.TestCase):
 
         # (1) Bilingual 74x20, 80x24, 100x36: parallel Provider rows, divider preservation, Space lazy-scan, Scope Drawer
         for lang, clean_lbl, pi_note, empty_lbl, pi_total_hint, cl_total_hint in (
-            ("zh", "清理可清项", "旧版为 T3 回滚目标永久受保护", "未选范围", "5 个会话", "7 个会话"),
-            ("en", "Clean eligible", "Superseded Pi files are protected rollback targets", "No scope", "5 sessions", "7 sessions"),
+            ("zh", "立即清理", "旧版为 T3 回滚目标永久受保护", "未选范围", "5 个会话", "7 个会话"),
+            ("en", "Clean now", "rollback targets", "No scope", "5 sessions", "7 sessions"),
         ):
             for cols, rows in ((74, 20), (80, 24), (100, 36)):
                 cfg_file = self.cfg_home / "t3-session-cleaner" / "config.json"
@@ -1511,7 +1511,7 @@ class TestPiCleanup(unittest.TestCase):
                 )
                 self.assertEqual(rc, 0, f"[{lang}-{cols}x{rows}]")
                 home_lines = assert_aligned(caps[0], cols, rows, f"home-{lang}-{cols}x{rows}")
-                self.assertTrue(any("│─" in ln for ln in home_lines), f"[{lang}-{cols}x{rows}] missing box_divider")
+                self.assertTrue(any(("─" in ln and "━" in ln) or "  ───" in ln for ln in home_lines), f"[{lang}-{cols}x{rows}] missing two-segment bar")
                 self.assertIn("Antigravity", "\n".join(home_lines))
                 self.assertIn("Claude Code", "\n".join(home_lines))
                 self.assertIn("Pi", "\n".join(home_lines))
