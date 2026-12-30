@@ -346,6 +346,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_quick_y": "快捷确认",
         "k_toggle": "勾选",
         "k_apply": "应用",
+        "k_enable": "启用",
+        "k_disable": "停用",
         "k_discard": "放弃",
         "k_discard_changes": "放弃修改",
         "k_all_del": "全选已删",
@@ -592,12 +594,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_clean_desc": "清理上方已启用的范围",
         "act_clean_desc_idx": "清理上方范围，含失效索引",
         "act_clean_desc_idx_only": "仅清理失效索引",
-        "act_clean_empty_desc": "请先启用 Provider 并选择范围",
+        "act_clean_empty_desc": "请先启用 Provider",
         "home_prov_hint": "配置 Provider",
         "home_not_scanned": "未扫描",
         "home_enable_hint": "请启用 Provider",
         "prov_off_short": "未启用",
-        "prov_off_hint": "未启用 · Space 开启",
+        "prov_off_hint": "未启用 · Space 启用",
         "prov_cli_disabled": "已由命令行停用",
         "prov_blocked_short": "⚠ 不可用",
         "prov_clean_short": "已干净",
@@ -606,20 +608,21 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_title": "{name} · 清理范围",
         "drawer_selected_cnt": "已选 {n} / {total}",
         "drawer_not_scanned": "未扫描",
-        "drawer_disabled_hint": "此 Provider 当前未启用，返回后按 Space 开启。",
-        "drawer_desc_agy_del": "超过冷静期的已删对话；关闭此项可仅清理失效索引",
-        "drawer_desc_agy_idx": "清理既有失效索引（agy 运行时跳过）；关闭后清会话仍默认同步对应行",
+        "drawer_disabled_hint": "当前未启用；勾选后按 Enter 启用，或返回按 Space 恢复上次范围。",
+        "drawer_enable_hint": "按 Enter 启用此 Provider 并应用所选范围。",
+        "drawer_desc_agy_del": "超过冷静期的已删对话；取消勾选此项可仅清理失效索引",
+        "drawer_desc_agy_idx": "清理既有失效索引（agy 运行时跳过）；不勾选时清会话仍同步对应行",
         "drawer_desc_pi_del": "纯 T3 已删对话（强制 24h 冷静期；旧版为 T3 回滚目标永久受保护）",
         "drawer_ready_stat": "就绪 {n}",
         "drawer_cool_stat": "冷静期 {n}",
         "drawer_busy_stat": "占用 {n}",
         "drawer_none_stat": "0 项",
-        "drawer_empty_warn": "当前未勾选任何范围，返回后该 Provider 将无可执行项。",
+        "drawer_empty_warn": "未勾选任何范围，按 Enter 将停用此 Provider。",
         "k_prov_toggle": "启停",
         "k_prov_scope": "范围",
         "stage_provider_scan": "正在扫描 {name} 会话…",
         "notice_no_clean": "当前已启用范围内没有可清理的项目。",
-        "notice_enable_provider": "请先在上方选中 Provider 并按 Space 启用及配置范围。",
+        "notice_enable_provider": "请先启用至少一个 Provider。",
         "notice_prov_cli_disabled": "{name} 已由命令行参数停用，无法在当前会话启用。",
         "cli_all_disabled": "未启用任何 Provider。",
         "notice_remote_prov_temp": "远程会话：Provider 设置仅本次生效（不写入远端配置）。",
@@ -629,7 +632,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_pi_home": "Pi 目录：{path}",
         "auto_warn_pi_home": "当前任务使用另一个 Pi 目录：{path}；保存后改为本目录。",
         "auto_warn_pi_home_missing": "已启用 Pi 但当前定时任务未固定 --pi-home，运行期将拒清 Pi；请重新保存以修复。",
-        "auto_err_no_scope": "请至少启用一个 Provider，并确保每个已启用的 Provider 至少勾选一项范围。",
+        "auto_err_no_scope": "请至少启用一个 Provider。",
         "bar_reclaimable_scope": "可释放",
         "auto_del_desc": "超过冷静期的已删对话",
     },
@@ -757,6 +760,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_quick_y": "Quick yes",
         "k_toggle": "Toggle",
         "k_apply": "Apply",
+        "k_enable": "Enable",
+        "k_disable": "Disable",
         "k_discard": "Discard",
         "k_discard_changes": "Discard changes",
         "k_all_del": "All deleted",
@@ -1017,7 +1022,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_title": "{name} · Scope",
         "drawer_selected_cnt": "{n} of {total} selected",
         "drawer_not_scanned": "Not scanned",
-        "drawer_disabled_hint": "Provider is disabled; press Space on Home to enable.",
+        "drawer_disabled_hint": "Off: pick scopes + Enter, or go back and press Space to restore.",
+        "drawer_enable_hint": "Press Enter to enable this provider with selected scopes.",
         "drawer_desc_agy_del": "Deleted threads past cooldown; turn off for index-only prune",
         "drawer_desc_agy_idx": "Prune stale index rows (skipped if agy runs); session cleanup still syncs matching rows",
         "drawer_desc_pi_del": "Pure T3 deleted chats (24h floor; superseded Pi files are protected rollback targets)",
@@ -1025,12 +1031,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_cool_stat": "{n} cooldown",
         "drawer_busy_stat": "{n} busy",
         "drawer_none_stat": "0 items",
-        "drawer_empty_warn": "No scopes selected; this provider will have nothing eligible.",
+        "drawer_empty_warn": "No scopes selected; press Enter to disable this provider.",
         "k_prov_toggle": "Toggle",
         "k_prov_scope": "Scope",
         "stage_provider_scan": "Scanning {name} sessions…",
         "notice_no_clean": "No eligible items in the enabled provider scopes.",
-        "notice_enable_provider": "Enable at least one provider above with Space and select a scope.",
+        "notice_enable_provider": "Enable at least one provider first.",
         "notice_prov_cli_disabled": "{name} was disabled by CLI flag and cannot be enabled in this session.",
         "cli_all_disabled": "No providers enabled.",
         "notice_remote_prov_temp": "Remote session: provider changes apply to this run only.",
@@ -1040,7 +1046,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_pi_home": "Pi dir: {path}",
         "auto_warn_pi_home": "The current job uses another Pi dir: {path}. Saving switches it to this one.",
         "auto_warn_pi_home_missing": "Pi is enabled but the scheduled job lacks --pi-home; Pi will be refused until you re-save.",
-        "auto_err_no_scope": "Enable at least one provider and keep at least one scope selected per enabled provider.",
+        "auto_err_no_scope": "Enable at least one provider.",
         "bar_reclaimable_scope": "Reclaimable",
         "auto_del_desc": "Deleted threads past cooldown",
     },
@@ -1130,6 +1136,17 @@ _TUI_PROVIDER_SCOPE_KEYS: Dict[str, Tuple[str, ...]] = {
     "pi": ("deleted",),
 }
 
+_TUI_PROVIDER_DEFAULT_SCOPES: Dict[str, Tuple[str, ...]] = {
+    "antigravity": ("deleted", "index"),
+    "claude": ("superseded",),
+    "pi": ("deleted",),
+}
+
+
+def _default_provider_scopes(pkey: str) -> Set[str]:
+    """Return the default enabled scope set for one registered provider."""
+    return set(_TUI_PROVIDER_DEFAULT_SCOPES[pkey])
+
 
 def load_saved_tui_providers(*, allow_legacy_claude: bool = True) -> Dict[str, TuiProviderPref]:
     """Load per-provider TUI preferences; drops invalid provider entries individually and optionally falls back to legacy tui_claude."""
@@ -1148,15 +1165,16 @@ def load_saved_tui_providers(*, allow_legacy_claude: bool = True) -> Dict[str, T
                 continue
             if any(type(entry[k]) is not bool for k in expected_keys):
                 continue
-            out[pkey] = TuiProviderPref(
-                enabled=bool(entry["enabled"]),
-                scopes={sk for sk in scope_keys if entry[sk]},
-            )
+            scopes = {sk for sk in scope_keys if entry[sk]}
+            enabled = bool(entry["enabled"])
+            if not scopes:
+                enabled = False
+            out[pkey] = TuiProviderPref(enabled=enabled, scopes=scopes)
     if allow_legacy_claude and "tui_providers" not in data and "claude" not in out:
         legacy = data.get("tui_claude")
         if isinstance(legacy, str) and legacy in CLAUDE_SCOPES:
             if legacy == "off":
-                out["claude"] = TuiProviderPref(False, {"superseded"})
+                out["claude"] = TuiProviderPref(False, _default_provider_scopes("claude"))
             else:
                 out["claude"] = TuiProviderPref(True, set(_claude_str_to_scopes(legacy)))
     return out
@@ -9385,7 +9403,7 @@ def _claude_scan(
             raise
         rep = ProfileReport(
             "claude", CLAUDE_PROFILE_LABEL, _safe_claude_fallback_root(access.home_override),
-            scan_error=str(exc), scan_diag=format_diag(exc),
+            scan_error=str(exc) or type(exc).__name__, scan_diag=format_diag(exc),
         )
     return [rep] if rep is not None else []
 
@@ -9579,7 +9597,7 @@ def _pi_scan(
         fallback = access.home_override if access.home_override is not None else (Path.home() / ".pi" / "agent")
         rep = ProfileReport(
             "pi", PI_PROFILE_LABEL, fallback,
-            scan_error=str(exc), scan_diag=exc.diag or format_diag(exc),
+            scan_error=str(exc) or type(exc).__name__, scan_diag=exc.diag or format_diag(exc),
         )
     except Exception as exc:
         if access.apply:
@@ -9587,7 +9605,7 @@ def _pi_scan(
         fallback = access.home_override if access.home_override is not None else (Path.home() / ".pi" / "agent")
         rep = ProfileReport(
             "pi", PI_PROFILE_LABEL, fallback,
-            scan_error=str(exc), scan_diag=getattr(exc, "diag", "") or format_diag(exc),
+            scan_error=str(exc) or type(exc).__name__, scan_diag=getattr(exc, "diag", "") or format_diag(exc),
         )
     return [rep] if rep is not None else []
 
@@ -11183,9 +11201,9 @@ def build_menu_snapshot(
 ) -> MenuSnapshot:
     if provider_prefs is None:
         prefs: Dict[str, TuiProviderPref] = {
-            "antigravity": TuiProviderPref(True, {"deleted", "index"}),
-            "claude": TuiProviderPref(claude_scope != "off", set(_claude_str_to_scopes(claude_scope)) or {"superseded"}),
-            "pi": TuiProviderPref(any(r.provider == "pi" for r in reports), {"deleted"}),
+            "antigravity": TuiProviderPref(True, _default_provider_scopes("antigravity")),
+            "claude": TuiProviderPref(claude_scope != "off", set(_claude_str_to_scopes(claude_scope)) or _default_provider_scopes("claude")),
+            "pi": TuiProviderPref(any(r.provider == "pi" for r in reports), _default_provider_scopes("pi")),
         }
     else:
         prefs = {
@@ -11515,9 +11533,10 @@ def tui_provider_scope_drawer(
     st: Style,
     tr: Translator,
 ) -> bool:
-    """Full-screen shared scope drawer for one Provider; applies on Enter and discards on Esc/q."""
-    initial_scopes = set(pref.scopes)
-    draft_scopes = set(pref.scopes)
+    """Full-screen shared scope drawer for one Provider; syncs enable state on Enter and discards on Esc/q."""
+    initial_enabled = bool(pref.enabled)
+    initial_scopes = set(pref.scopes) if initial_enabled else set()
+    draft_scopes = set(initial_scopes)
     cursor = 0
     scope_desc_keys: Dict[Tuple[str, str], str] = {
         ("antigravity", "deleted"): "auto_del_desc" if auto_mode else "drawer_desc_agy_del",
@@ -11536,7 +11555,7 @@ def tui_provider_scope_drawer(
         row_w = inner_w - 6
         defs = spec.scope_defs
         cursor = max(0, min(cursor, len(defs) - 1)) if defs else 0
-        dirty = draft_scopes != initial_scopes
+        dirty = (draft_scopes != initial_scopes) or (initial_enabled and not draft_scopes)
         title = st.accent("◆ ") + st.hi(tr("drawer_title", name=spec.display_name))
         cnt_lbl = st.subtle(tr("drawer_selected_cnt", n=len(draft_scopes), total=len(defs)))
         buf = [
@@ -11553,7 +11572,7 @@ def tui_provider_scope_drawer(
             if auto_mode:
                 buf.append(box_focus_row(st, f"{dot} {lbl}", inner_w, focused=is_cur))
             else:
-                right_raw = _drawer_scope_stat(spec, sd, rep_list, snap, tr, enabled=pref.enabled)
+                right_raw = _drawer_scope_stat(spec, sd, rep_list, snap, tr, enabled=initial_enabled)
                 avail_r = max(8, row_w - lbl_w - 4)
                 right = (st.soft if is_cur else st.subtle)(truncate_width(right_raw, avail_r))
                 gap = " " * max(2, row_w - 2 - lbl_w - display_width(right))
@@ -11572,15 +11591,22 @@ def tui_provider_scope_drawer(
             for _ in range(max_desc_h - len(cur_desc)):
                 buf.append(box_row(st, "", inner_w))
         if not draft_scopes:
-            for wl in wrap_display_lines("⚠ " + tr("drawer_empty_warn"), body_w):
-                buf.append(box_row(st, st.yellow(wl), inner_w))
-        elif (not pref.enabled) and (not auto_mode):
-            for wl in wrap_display_lines(tr("drawer_disabled_hint"), body_w):
-                buf.append(box_row(st, st.dim(wl), inner_w))
+            if initial_enabled:
+                for wl in wrap_display_lines("⚠ " + tr("drawer_empty_warn"), body_w):
+                    buf.append(box_row(st, st.yellow(wl), inner_w))
+            else:
+                for wl in wrap_display_lines(tr("drawer_disabled_hint"), body_w):
+                    buf.append(box_row(st, st.soft(wl), inner_w))
+        elif not initial_enabled:
+            for wl in wrap_display_lines(tr("drawer_enable_hint"), body_w):
+                buf.append(box_row(st, st.soft(wl), inner_w))
+        else:
+            buf.append(box_row(st, "", inner_w))
         buf.extend([box_bottom(st, inner_w), ""])
         if dirty:
+            enter_key = "k_disable" if not draft_scopes else ("k_enable" if not initial_enabled else "k_apply")
             fp = [
-                ("↑↓", tr("k_move")), ("Space", tr("k_toggle")), ("Enter", tr("k_apply")),
+                ("↑↓", tr("k_move")), ("Space", tr("k_toggle")), ("Enter", tr(enter_key)),
                 ("l", tr("k_lang")), ("Esc", tr("k_discard")),
             ]
         else:
@@ -11596,11 +11622,17 @@ def tui_provider_scope_drawer(
 
         k = read_key()
         if k == "enter":
-            if draft_scopes != initial_scopes:
-                pref.scopes.clear()
-                pref.scopes.update(draft_scopes)
+            if not dirty:
+                return False
+            if not draft_scopes:
+                pref.enabled = False
+                if not pref.scopes:
+                    pref.scopes.update(_default_provider_scopes(spec.key))
                 return True
-            return False
+            pref.enabled = True
+            pref.scopes.clear()
+            pref.scopes.update(draft_scopes)
+            return True
         if k in ("esc", "q", "ctrl_c"):
             return False
         if k == "l":
@@ -11682,9 +11714,9 @@ def _render_home_card(
     eff_stats = snap.provider_stats
     if not eff_prefs:
         eff_prefs = {
-            "antigravity": TuiProviderPref(True, {"deleted", "index"}),
-            "claude": TuiProviderPref(snap.claude_scope != "off", set(_claude_str_to_scopes(snap.claude_scope)) or {"superseded"}),
-            "pi": TuiProviderPref(False, {"deleted"}),
+            "antigravity": TuiProviderPref(True, _default_provider_scopes("antigravity")),
+            "claude": TuiProviderPref(snap.claude_scope != "off", set(_claude_str_to_scopes(snap.claude_scope)) or _default_provider_scopes("claude")),
+            "pi": TuiProviderPref(False, _default_provider_scopes("pi")),
         }
         agy_idx_key = ""
         if snap.owner_mismatch_error:
@@ -11860,24 +11892,35 @@ def run_interactive_menu(
     pi_home = getattr(args, "pi_home", None)
 
     if init_provider_prefs is not None:
-        prefs: Dict[str, TuiProviderPref] = {
-            k: TuiProviderPref(v.enabled and (k not in cli_disabled_keys), set(v.scopes))
-            for k, v in init_provider_prefs.items()
-        }
+        prefs: Dict[str, TuiProviderPref] = {}
+        for k, v in init_provider_prefs.items():
+            sc = set(v.scopes)
+            en = bool(v.enabled) and (k not in cli_disabled_keys) and bool(sc)
+            prefs[k] = TuiProviderPref(en, sc)
     else:
         has_agy = ("antigravity" not in cli_disabled_keys) and any(r.provider == "antigravity" for r in reports)
         has_claude = ("claude" not in cli_disabled_keys) and any(r.provider == "claude" for r in reports)
         cli_claude = _resolved_claude_arg(args)
         saved_provs = load_saved_tui_providers()
-        agy_scopes = {"deleted", "index"}
+        explicit_enable_set = set(getattr(args, "enable", None) or ())
+        explicit_agy_scope_cli = bool(
+            getattr(args, "include_superseded", False)
+            or getattr(args, "include_unknown", False)
+            or getattr(args, "prune_summaries", False)
+        )
+        agy_scopes = set(saved_provs["antigravity"].scopes) if "antigravity" in saved_provs else _default_provider_scopes("antigravity")
         if getattr(args, "include_superseded", False):
             agy_scopes.add("superseded")
         if getattr(args, "include_unknown", False):
             agy_scopes.add("unknown")
+        if getattr(args, "prune_summaries", False):
+            agy_scopes.add("index")
         if "antigravity" in cli_disabled_keys:
             agy_pref = TuiProviderPref(False, agy_scopes)
-        elif "antigravity" in saved_provs and not (getattr(args, "include_superseded", False) or getattr(args, "include_unknown", False)):
-            agy_pref = TuiProviderPref(saved_provs["antigravity"].enabled, set(saved_provs["antigravity"].scopes))
+        elif "antigravity" in explicit_enable_set or explicit_agy_scope_cli:
+            agy_pref = TuiProviderPref(True, agy_scopes or _default_provider_scopes("antigravity"))
+        elif "antigravity" in saved_provs:
+            agy_pref = TuiProviderPref(saved_provs["antigravity"].enabled, agy_scopes)
         else:
             agy_pref = TuiProviderPref(True, agy_scopes)
 
@@ -11886,27 +11929,30 @@ def run_interactive_menu(
             or cli_claude is not None or _resolved_pi_arg(args) is not None
         )
         if "claude" in cli_disabled_keys:
-            cld_pref = TuiProviderPref(False, {"superseded"})
+            cld_pref = TuiProviderPref(False, _default_provider_scopes("claude"))
         elif init_claude_scope is not None:
-            cld_pref = TuiProviderPref(init_claude_scope != "off", set(_claude_str_to_scopes(init_claude_scope)) or {"superseded"})
+            cld_pref = TuiProviderPref(init_claude_scope != "off", set(_claude_str_to_scopes(init_claude_scope)) or _default_provider_scopes("claude"))
         elif cli_claude is not None:
-            cld_pref = TuiProviderPref(cli_claude != "off", set(_claude_str_to_scopes(cli_claude)) or {"superseded"})
+            cld_pref = TuiProviderPref(cli_claude != "off", set(_claude_str_to_scopes(cli_claude)) or _default_provider_scopes("claude"))
+        elif "claude" in explicit_enable_set or (access_map is not None and access_map.get("claude") and access_map["claude"].apply):
+            acc_c = access_map.get("claude") if access_map is not None else None
+            cld_pref = TuiProviderPref(True, (set(acc_c.scopes) if acc_c and acc_c.scopes else _default_provider_scopes("claude")))
         elif "claude" in saved_provs:
             cld_pref = TuiProviderPref(saved_provs["claude"].enabled, set(saved_provs["claude"].scopes))
         elif (not any_explicit_prov_cli) and (has_claude or claude_hint_available) and agy_pref.enabled and not has_agy:
-            cld_pref = TuiProviderPref(True, {"superseded"})
+            cld_pref = TuiProviderPref(True, _default_provider_scopes("claude"))
         else:
-            cld_pref = TuiProviderPref(False, {"superseded"})
+            cld_pref = TuiProviderPref(False, _default_provider_scopes("claude"))
 
         cli_pi = _resolved_pi_arg(args)
         if "pi" in cli_disabled_keys:
-            pi_pref = TuiProviderPref(False, {"deleted"})
-        elif cli_pi == "deleted" or (access_map is not None and access_map.get("pi") and access_map["pi"].apply):
-            pi_pref = TuiProviderPref(True, {"deleted"})
+            pi_pref = TuiProviderPref(False, _default_provider_scopes("pi"))
+        elif cli_pi == "deleted" or "pi" in explicit_enable_set or (access_map is not None and access_map.get("pi") and access_map["pi"].apply):
+            pi_pref = TuiProviderPref(True, _default_provider_scopes("pi"))
         elif "pi" in saved_provs:
             pi_pref = TuiProviderPref(saved_provs["pi"].enabled, set(saved_provs["pi"].scopes))
         else:
-            pi_pref = TuiProviderPref(False, {"deleted"})
+            pi_pref = TuiProviderPref(False, _default_provider_scopes("pi"))
 
         prefs = {"antigravity": agy_pref, "claude": cld_pref, "pi": pi_pref}
 
@@ -12034,10 +12080,17 @@ def run_interactive_menu(
 
     last_home_page: List[str] = []
     last_home_footer_len = 1
+    last_home_lang = ""
+    last_home_size: Tuple[int, int] = (0, 0)
 
     def paint_footer_stage(msg: str) -> None:
         try:
-            if last_home_page and not _tui_too_small():
+            if (
+                last_home_page
+                and not _tui_too_small()
+                and tr.lang == last_home_lang
+                and _term_size() == last_home_size
+            ):
                 line = f"     {st.accent('•')} {st.soft(truncate_width(msg, max(12, term_width() - 8)))}"
                 foot = [line] + [""] * max(0, last_home_footer_len - 1)
                 paint_screen(last_home_page[:-last_home_footer_len] + foot, msg)
@@ -12074,13 +12127,15 @@ def run_interactive_menu(
                 min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
                 probe_index=True, tr=tr, ps_snapshot=ps_snapshot,
             )
+        except ContractError:
+            raise
         except Exception as exc:
             diag = getattr(exc, "diag", "") or format_diag(exc)
             fallback = (
                 _safe_claude_fallback_root(claude_home) if pkey == "claude"
                 else ((pi_home if pi_home is not None else (Path.home() / ".pi" / "agent")) if pkey == "pi" else t3_home)
             )
-            return [ProfileReport(pkey, spec.display_name, fallback, scan_error=str(exc), scan_diag=diag)]
+            return [ProfileReport(pkey, spec.display_name, fallback, scan_error=str(exc) or type(exc).__name__, scan_diag=diag)]
 
     def reload_plan(only_providers: Optional[Set[str]] = None) -> None:
         nonlocal reports, snap
@@ -12251,11 +12306,86 @@ def run_interactive_menu(
             return None, 2
         except Exception as exc:
             add_diag(format_diag(exc))
-            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
+            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc) or type(exc).__name__)))
         finally:
             _flush_tty_input()
         show_res = outcome if (outcome.has_warnings or outcome.has_errors or outcome.exit_code != 0) else None
         return show_res, None
+
+    def _disable_provider_in_menu(spec: ProviderSpec) -> None:
+        nonlocal reports
+        pref = prefs[spec.key]
+        pref.enabled = False
+        if not pref.scopes:
+            pref.scopes.update(_default_provider_scopes(spec.key))
+        cur_p_reps = [r for r in reports if r.provider == spec.key]
+        if _is_cacheable_reports(cur_p_reps):
+            provider_cache[spec.key] = cur_p_reps
+        else:
+            provider_cache.pop(spec.key, None)
+        reports = [r for r in reports if r.provider != spec.key]
+
+    def _enable_provider_in_menu(
+        spec: ProviderSpec, *, prev_scopes: Optional[Set[str]] = None
+    ) -> Tuple[bool, Optional[int]]:
+        nonlocal reports, status_notice
+        pref = prefs[spec.key]
+        rollback_scopes = set(pref.scopes) if prev_scopes is None else set(prev_scopes)
+        if not pref.scopes:
+            pref.scopes.update(_default_provider_scopes(spec.key))
+        if spec.key in provider_cache:
+            pref.enabled = True
+            new_reps: List[ProfileReport] = []
+            for sp_ord in PROVIDER_SPECS:
+                if not prefs[sp_ord.key].enabled:
+                    continue
+                if sp_ord.key == spec.key:
+                    new_reps.extend(provider_cache[spec.key])
+                else:
+                    new_reps.extend(r for r in reports if r.provider == sp_ord.key)
+            reports = new_reps
+            return True, None
+        pref.enabled = False
+        try:
+            paint_footer_stage(tr("stage_provider_scan", name=spec.display_name))
+            p_reps = _scan_one_provider(spec.key)
+            if _is_cacheable_reports(p_reps):
+                provider_cache[spec.key] = p_reps
+            else:
+                provider_cache.pop(spec.key, None)
+            pref.enabled = True
+            new_reps = []
+            for sp_ord in PROVIDER_SPECS:
+                if not prefs[sp_ord.key].enabled:
+                    continue
+                if sp_ord.key == spec.key:
+                    new_reps.extend(p_reps)
+                else:
+                    new_reps.extend(r for r in reports if r.provider == sp_ord.key)
+            reports = new_reps
+            note_report_diags(p_reps)
+            return True, None
+        except KeyboardInterrupt:
+            pref.enabled = False
+            pref.scopes.clear()
+            pref.scopes.update(rollback_scopes)
+            session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
+            return False, 130
+        except ContractError as exc:
+            pref.enabled = False
+            pref.scopes.clear()
+            pref.scopes.update(rollback_scopes)
+            fail_contract(exc)
+            return False, 2
+        except Exception as exc:
+            pref.enabled = False
+            pref.scopes.clear()
+            pref.scopes.update(rollback_scopes)
+            add_diag(format_diag(exc))
+            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc) or type(exc).__name__)))
+            return False, None
+        finally:
+            _flush_tty_input()
 
     fatal_rc: Optional[int] = None
 
@@ -12323,6 +12453,8 @@ def run_interactive_menu(
                     page = drop_blanks(page, len(page) - rows)
             last_home_page = list(page)
             last_home_footer_len = len(footer_lines)
+            last_home_lang = tr.lang
+            last_home_size = _term_size()
             paint_screen(page)
 
             k = read_key()
@@ -12362,7 +12494,7 @@ def run_interactive_menu(
                     break
                 except Exception as exc:
                     add_diag(format_diag(exc))
-                    status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
+                    status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc) or type(exc).__name__)))
                 finally:
                     _flush_tty_input()
                 continue
@@ -12380,70 +12512,36 @@ def run_interactive_menu(
                     status_notice = ("warn", tr("notice_prov_cli_disabled", name=spec.display_name))
                     continue
                 if k == "space":
+                    ok = True
                     if not pref.enabled:
-                        if spec.key in provider_cache:
-                            pref.enabled = True
-                            new_reps: List[ProfileReport] = []
-                            for sp_ord in PROVIDER_SPECS:
-                                if not prefs[sp_ord.key].enabled:
-                                    continue
-                                if sp_ord.key == spec.key:
-                                    new_reps.extend(provider_cache[spec.key])
-                                else:
-                                    new_reps.extend(r for r in reports if r.provider == sp_ord.key)
-                            reports = new_reps
-                        else:
-                            try:
-                                paint_footer_stage(tr("stage_provider_scan", name=spec.display_name))
-                                p_reps = _scan_one_provider(spec.key)
-                                if _is_cacheable_reports(p_reps):
-                                    provider_cache[spec.key] = p_reps
-                                else:
-                                    provider_cache.pop(spec.key, None)
-                                pref.enabled = True
-                                new_reps = []
-                                for sp_ord in PROVIDER_SPECS:
-                                    if not prefs[sp_ord.key].enabled:
-                                        continue
-                                    if sp_ord.key == spec.key:
-                                        new_reps.extend(p_reps)
-                                    else:
-                                        new_reps.extend(r for r in reports if r.provider == sp_ord.key)
-                                reports = new_reps
-                                note_report_diags(p_reps)
-                            except KeyboardInterrupt:
-                                session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
-                                fatal_rc = 130
-                                break
-                            except ContractError as exc:
-                                fail_contract(exc)
-                                fatal_rc = 2
-                                break
-                            except Exception as exc:
-                                pref.enabled = False
-                                add_diag(format_diag(exc))
-                                status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
-                            finally:
-                                _flush_tty_input()
+                        ok, err_rc = _enable_provider_in_menu(spec)
+                        if err_rc is not None:
+                            fatal_rc = err_rc
+                            break
                     else:
-                        pref.enabled = False
-                        cur_p_reps = [r for r in reports if r.provider == spec.key]
-                        if _is_cacheable_reports(cur_p_reps):
-                            provider_cache[spec.key] = cur_p_reps
-                        else:
-                            provider_cache.pop(spec.key, None)
-                        reports = [r for r in reports if r.provider != spec.key]
+                        _disable_provider_in_menu(spec)
                     snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
-                    if status_notice is None:
+                    if ok:
                         persist_prefs_or_notice()
                 elif k == "enter":
+                    was_enabled = pref.enabled
+                    prev_scopes = set(pref.scopes)
                     p_reps = [r for r in reports if r.provider == spec.key]
                     changed = tui_provider_scope_drawer(
                         spec, pref, rep_list=p_reps, snap=snap, auto_mode=False, st=st, tr=tr,
                     )
                     if changed:
+                        ok = True
+                        if pref.enabled and not was_enabled:
+                            ok, err_rc = _enable_provider_in_menu(spec, prev_scopes=prev_scopes)
+                            if err_rc is not None:
+                                fatal_rc = err_rc
+                                break
+                        elif (not pref.enabled) and was_enabled:
+                            _disable_provider_in_menu(spec)
                         snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
-                        persist_prefs_or_notice()
+                        if ok:
+                            persist_prefs_or_notice()
                 continue
 
             if k != "enter":
@@ -12498,7 +12596,7 @@ def run_interactive_menu(
                             break
                         except Exception as exc:
                             add_diag(format_diag(exc))
-                            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc))))
+                            status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc) or type(exc).__name__)))
                             continue
                         finally:
                             _flush_tty_input()
@@ -13973,6 +14071,18 @@ def _apply_prefs_to_auto_settings(draft: AutoSettings, prefs: Dict[str, TuiProvi
     draft.pi_deleted = "deleted" in pp.scopes
 
 
+def _auto_prefs_equal(a: Dict[str, TuiProviderPref], b: Dict[str, TuiProviderPref]) -> bool:
+    if a.keys() != b.keys():
+        return False
+    for pk in a:
+        pa, pb = a[pk], b[pk]
+        if pa.enabled != pb.enabled:
+            return False
+        if pa.enabled and pa.scopes != pb.scopes:
+            return False
+    return True
+
+
 def _validate_auto_draft_prefs(prefs: Dict[str, TuiProviderPref]) -> Optional[str]:
     if not any(p.enabled for p in prefs.values()):
         return "no provider enabled"
@@ -14011,8 +14121,14 @@ def tui_auto_clean(
         elif key == "ignore_cooldown":
             draft.ignore_cooldown = not draft.ignore_cooldown
 
+    def _effective_auto_prefs() -> Dict[str, TuiProviderPref]:
+        return {
+            pk: (saved_prefs[pk] if (not draft_prefs[pk].enabled and not saved_prefs[pk].enabled) else draft_prefs[pk])
+            for pk in draft_prefs
+        }
+
     while True:
-        _apply_prefs_to_auto_settings(draft, draft_prefs)
+        _apply_prefs_to_auto_settings(draft, _effective_auto_prefs())
         daily = draft.mode == "daily"
         global_rows = [
             ("mode", tr("auto_mode"), tr("auto_mode_daily" if daily else "auto_mode_interval"), "" if daily else tr("auto_mode_interval_desc")),
@@ -14036,7 +14152,7 @@ def tui_auto_clean(
         body_w = inner_w - 4
 
         is_dirty = (
-            draft_prefs != saved_prefs
+            not _auto_prefs_equal(draft_prefs, saved_prefs)
             or draft.mode != saved.mode
             or draft.time != saved.time
             or draft.every != saved.every
@@ -14125,12 +14241,7 @@ def tui_auto_clean(
             if k in ("space", "left", "right"):
                 pref.enabled = not pref.enabled
                 if pref.enabled and not pref.scopes:
-                    if pkey == "claude":
-                        pref.scopes.add("superseded")
-                    elif pkey == "pi":
-                        pref.scopes.add("deleted")
-                    elif pkey == "antigravity":
-                        pref.scopes.update({"deleted", "index"})
+                    pref.scopes.update(_default_provider_scopes(pkey))
                 error = ""
             elif k == "enter":
                 tui_provider_scope_drawer(sp, pref, auto_mode=True, st=st, tr=tr)
@@ -14148,7 +14259,7 @@ def tui_auto_clean(
                     if _validate_auto_draft_prefs(draft_prefs) is not None:
                         error = tr("auto_err_no_scope")
                         continue
-                    _apply_prefs_to_auto_settings(draft, draft_prefs)
+                    _apply_prefs_to_auto_settings(draft, _effective_auto_prefs())
                     if draft.validate_scopes() is not None:
                         error = tr("auto_err_no_scope")
                         continue
@@ -15936,7 +16047,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.enable or args.disable or _resolved_claude_arg(args) is not None or _resolved_pi_arg(args) is not None
             )
 
-            agy_scopes_init = set(saved_provs["antigravity"].scopes) if "antigravity" in saved_provs else {"deleted", "index"}
+            explicit_agy_scope_cli = bool(args.include_superseded or args.include_unknown or args.prune_summaries)
+            agy_scopes_init = set(saved_provs["antigravity"].scopes) if "antigravity" in saved_provs else _default_provider_scopes("antigravity")
             if args.include_superseded:
                 agy_scopes_init.add("superseded")
             if args.include_unknown:
@@ -15945,8 +16057,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 agy_scopes_init.add("index")
             if agy_acc.explicit_disable:
                 agy_pref = TuiProviderPref(False, agy_scopes_init)
-            elif "antigravity" in explicit_enable_set or args.include_superseded or args.include_unknown or args.prune_summaries:
-                agy_pref = TuiProviderPref(True, agy_scopes_init)
+            elif "antigravity" in explicit_enable_set or explicit_agy_scope_cli:
+                agy_pref = TuiProviderPref(True, agy_scopes_init or _default_provider_scopes("antigravity"))
             elif "antigravity" in saved_provs:
                 agy_pref = TuiProviderPref(saved_provs["antigravity"].enabled, agy_scopes_init)
             else:
@@ -15954,24 +16066,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             has_agy_profiles = bool(discover_antigravity_profiles(t3_home / "userdata")) if agy_pref.enabled else False
             if cld_acc.explicit_disable:
-                cld_pref = TuiProviderPref(False, {"superseded"})
+                cld_pref = TuiProviderPref(False, _default_provider_scopes("claude"))
             elif cld_acc.apply:
-                cld_pref = TuiProviderPref(True, set(cld_acc.scopes) or {"superseded"})
+                cld_pref = TuiProviderPref(True, set(cld_acc.scopes) or _default_provider_scopes("claude"))
             elif "claude" in saved_provs:
                 cld_pref = TuiProviderPref(saved_provs["claude"].enabled, set(saved_provs["claude"].scopes))
             elif (not any_explicit_prov_cli) and has_claude_hint and agy_pref.enabled and not has_agy_profiles:
-                cld_pref = TuiProviderPref(True, {"superseded"})
+                cld_pref = TuiProviderPref(True, _default_provider_scopes("claude"))
             else:
-                cld_pref = TuiProviderPref(False, {"superseded"})
+                cld_pref = TuiProviderPref(False, _default_provider_scopes("claude"))
 
             if pi_acc.explicit_disable:
-                pi_pref = TuiProviderPref(False, {"deleted"})
+                pi_pref = TuiProviderPref(False, _default_provider_scopes("pi"))
             elif pi_acc.apply:
-                pi_pref = TuiProviderPref(True, {"deleted"})
+                pi_pref = TuiProviderPref(True, _default_provider_scopes("pi"))
             elif "pi" in saved_provs:
                 pi_pref = TuiProviderPref(saved_provs["pi"].enabled, set(saved_provs["pi"].scopes))
             else:
-                pi_pref = TuiProviderPref(False, {"deleted"})
+                pi_pref = TuiProviderPref(False, _default_provider_scopes("pi"))
 
             init_tui_prefs = {"antigravity": agy_pref, "claude": cld_pref, "pi": pi_pref}
             tui_specs: List[Tuple[ProviderSpec, ProviderAccess]] = []

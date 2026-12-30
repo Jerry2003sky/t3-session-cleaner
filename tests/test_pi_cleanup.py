@@ -1588,9 +1588,9 @@ class TestPiCleanup(unittest.TestCase):
             return lines
 
         # (1) Bilingual 74x20, 80x24, 100x36: parallel Provider rows, divider preservation, Space lazy-scan, Scope Drawer
-        for lang, clean_lbl, pi_note, empty_lbl, pi_total_hint, cl_total_hint in (
-            ("zh", "立即清理", "旧版为 T3 回滚目标永久受保护", "未选范围", "5 个会话", "7 个会话"),
-            ("en", "Clean now", "rollback targets", "No scope", "5 sessions", "7 sessions"),
+        for lang, clean_lbl, pi_note, off_lbl, pi_total_hint, cl_total_hint in (
+            ("zh", "立即清理", "旧版为 T3 回滚目标永久受保护", "未启用 · Space 启用", "5 个会话", "7 个会话"),
+            ("en", "Clean now", "rollback targets", "Off · Space to enable", "5 sessions", "7 sessions"),
         ):
             for cols, rows in ((74, 20), (80, 24), (100, 36)):
                 cfg_file = self.cfg_home / "t3-session-cleaner" / "config.json"
@@ -1605,14 +1605,14 @@ class TestPiCleanup(unittest.TestCase):
                     cols=cols,
                     rows=rows,
                     steps=[
-                        # Default cursor is Clean eligible (slot 3); move up 1 to Pi (slot 2) and Space to lazy-scan Pi (total 2 -> 5)!
+                        # Default cursor is Clean now (slot 3); move up 1 to Pi (slot 2) and Space to lazy-scan Pi (total 2 -> 5)!
                         (b"k ", pi_total_hint),
-                        # Enter on Pi -> Scope Drawer shows rollback note; toggle Deleted off + Enter -> Home shows empty scope
+                        # Enter on Pi -> Scope Drawer shows rollback note; unchecking Deleted + Enter disables Pi (grey Off, total 5 -> 2)
                         (b"\r", pi_note),
-                        (b" \r", empty_lbl),
-                        # Re-open Pi drawer, toggle Deleted back ON + Enter
+                        (b" \r", off_lbl),
+                        # Re-open disabled Pi drawer (starts 0/1 unchecked), check Deleted + Enter re-enables Pi (total 2 -> 5)!
                         (b"\r", pi_note),
-                        (b" \r", clean_lbl),
+                        (b" \r", pi_total_hint),
                         # Move up to Claude (slot 1), Space to enable (total 5 -> 7), Enter -> Scope Drawer, Esc cancels cleanly
                         (b"k ", cl_total_hint),
                         (b"\r", "Claude Code"),
@@ -1631,6 +1631,8 @@ class TestPiCleanup(unittest.TestCase):
                 self.assertIn("Pi", "\n".join(home_lines))
                 # Verify Pi & Claude Scope Drawers also fit cleanly
                 assert_aligned(caps[2], cols, rows, f"pi-drawer-{lang}-{cols}x{rows}")
+                assert_aligned(caps[3], cols, rows, f"pi-disabled-home-{lang}-{cols}x{rows}")
+                assert_aligned(caps[4], cols, rows, f"pi-off-drawer-{lang}-{cols}x{rows}")
                 assert_aligned(caps[7], cols, rows, f"cl-drawer-{lang}-{cols}x{rows}")
                 assert_aligned(caps[9], cols, rows, f"ag-drawer-{lang}-{cols}x{rows}")
                 saved = json.loads(cfg_file.read_text(encoding="utf-8"))
@@ -1768,6 +1770,270 @@ class TestPiCleanup(unittest.TestCase):
                 )
             self.assertLessEqual(len(worst_painted[-1]), 20, f"[{lang_w}] confirm overflowed 20 rows: {len(worst_painted[-1])}")
             assert_aligned("\n".join(worst_painted[-1]), 74, 20, f"worst-confirm-{lang_w}-74x20")
+
+        # (6) Unified Provider drawer <-> enable state contract (ZH & EN, zero vertical jitter, rollback, persistence, legacy CLI):
+        #     (a) Unchecking all scopes in drawer + Enter disables provider, preserves remembered scopes, keeps zero vertical jitter
+        for lang_d, dis_warn, dis_key, off_hint, en_hint, en_key in (
+            ("zh", "按 Enter 将停用此 Provider", "停用", "当前未启用；勾选后按 Enter 启用", "按 Enter 启用此 Provider", "启用"),
+            ("en", "press Enter to disable this provider", "Disable", "Off: pick scopes + Enter", "Press Enter to enable this provider", "Enable"),
+        ):
+            pref_dis = mod.TuiProviderPref(True, {"deleted", "superseded"})
+            dis_frames: List[str] = []
+            dis_keys = iter(["space", "down", "space", "enter"])
+            with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                    mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: dis_frames.append("\n".join(buf))), \
+                    mock.patch.object(mod, "read_key", side_effect=lambda: next(dis_keys)):
+                changed_dis = mod.tui_provider_scope_drawer(
+                    mod.CLAUDE_SPEC, pref_dis, auto_mode=False, st=mod.Style(False), tr=mod.Translator(lang_d),
+                )
+            self.assertTrue(changed_dis)
+            self.assertFalse(pref_dis.enabled)
+            self.assertEqual(pref_dis.scopes, {"deleted", "superseded"})
+            self.assertIn(dis_warn, dis_frames[-1])
+            self.assertIn(dis_key, dis_frames[-1])
+            # Zero vertical jitter between enabled (2/2, 1/2) and empty-warning (0/2) frames!
+            self.assertEqual(
+                len(assert_aligned(dis_frames[0], 74, 20, f"drawer-on-{lang_d}")),
+                len(assert_aligned(dis_frames[-1], 74, 20, f"drawer-disable-{lang_d}")),
+                f"[{lang_d}] drawer height jumped when unchecking last scope",
+            )
+
+            # Opening a disabled provider starts at 0/N; unchanged Enter keeps disabled; checking scope + Enter enables
+            pref_off = mod.TuiProviderPref(False, {"superseded"})
+            off_frames: List[str] = []
+            with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                    mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: off_frames.append("\n".join(buf))), \
+                    mock.patch.object(mod, "read_key", return_value="enter"):
+                changed_noop = mod.tui_provider_scope_drawer(
+                    mod.CLAUDE_SPEC, pref_off, auto_mode=False, st=mod.Style(False), tr=mod.Translator(lang_d),
+                )
+            self.assertFalse(changed_noop)
+            self.assertFalse(pref_off.enabled)
+            self.assertEqual(pref_off.scopes, {"superseded"})
+            self.assertIn(off_hint, off_frames[0])
+            off_h = len(assert_aligned(off_frames[0], 74, 20, f"drawer-off-noop-{lang_d}"))
+
+            en_frames: List[str] = []
+            en_keys = iter(["space", "enter"])
+            with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                    mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: en_frames.append("\n".join(buf))), \
+                    mock.patch.object(mod, "read_key", side_effect=lambda: next(en_keys)):
+                changed_en = mod.tui_provider_scope_drawer(
+                    mod.CLAUDE_SPEC, pref_off, auto_mode=False, st=mod.Style(False), tr=mod.Translator(lang_d),
+                )
+            self.assertTrue(changed_en)
+            self.assertTrue(pref_off.enabled)
+            self.assertEqual(pref_off.scopes, {"deleted"})
+            self.assertIn(en_hint, en_frames[-1])
+            self.assertIn(en_key, en_frames[-1])
+            self.assertEqual(off_h, len(assert_aligned(en_frames[-1], 74, 20, f"drawer-enable-{lang_d}")))
+
+        #     (b) Drawer-driven disable on Home persists enabled=False with remembered scopes to config.json immediately!
+        cfg_file.unlink(missing_ok=True)
+        # Cursor starts at slot 3 (Clean now) -> up*3 to Antigravity (0, enabled with deleted+index)
+        # -> Enter -> Space (off deleted) -> down*3 -> Space (off index) -> Enter (disables AG!) -> q
+        dis_persist_keys = iter(["up", "up", "up", "enter", "space", "down", "down", "down", "space", "enter", "q"])
+        args_dp = mod.build_arg_parser().parse_args(["--t3-home", str(t3), "--pi-home", str(pi_h), "--skip-lsof", "--lang", "en"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(dis_persist_keys)):
+            _, ag_reps_dp = mod.build_plan(t3, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True)
+            rc_dp = mod.run_interactive_menu(t3, ag_reps_dp, args_dp, mod.Style(False), mod.Translator("en"))
+        self.assertEqual(rc_dp, 0)
+        persisted_dis = json.loads(cfg_file.read_text(encoding="utf-8"))["tui_providers"]["antigravity"]
+        self.assertEqual(persisted_dis, {"enabled": False, "deleted": True, "superseded": False, "unknown": False, "index": True})
+
+        #     (c) Failed drawer-enable rolls back BOTH enabled AND prev_scopes (generic error + KeyboardInterrupt + Antigravity ContractError)
+        cfg_file.write_text(json.dumps({
+            "lang": "en",
+            "tui_providers": {
+                "antigravity": {"enabled": True, "deleted": True, "superseded": False, "unknown": False, "index": True},
+                "claude": {"enabled": False, "deleted": True, "superseded": True},
+                "pi": {"enabled": False, "deleted": True},
+            },
+        }), encoding="utf-8")
+        _, ag_reps_rb = mod.build_plan(t3, include_superseded=False, include_unknown=False, min_age_hours=24.0, skip_lsof=True)
+        real_open_state = mod._open_verified_t3_state
+        scan_calls = {"n": 0}
+
+        def _fail_once_open_state(*a, **kw):
+            scan_calls["n"] += 1
+            if scan_calls["n"] == 1:
+                raise RuntimeError("boom-claude-drawer")
+            return real_open_state(*a, **kw)
+
+        # Move to Claude (slot 1, disabled with remembered {deleted, superseded})
+        # -> Enter (0/2) -> Enter (no-op, MUST NOT scan) -> Enter -> Space (checks deleted only) -> Enter (fails -> rolls back in-memory & disk)
+        # -> Space (2nd scan succeeds and MUST restore remembered {deleted, superseded}, NOT failed {deleted}!) -> q
+        rb_frames: List[str] = []
+        rb_keys = iter(["up", "up", "enter", "enter", "enter", "space", "enter", "space", "q"])
+        args_rb = mod.build_arg_parser().parse_args(["--t3-home", str(t3), "--claude-home", str(cl_h), "--skip-lsof", "--lang", "en"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: rb_frames.append("\n".join(buf))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(rb_keys)), \
+                mock.patch.object(mod, "_open_verified_t3_state", side_effect=_fail_once_open_state):
+            rc_rb = mod.run_interactive_menu(t3, ag_reps_rb, args_rb, mod.Style(False), mod.Translator("en"))
+        self.assertEqual(rc_rb, 0)
+        self.assertEqual(scan_calls["n"], 2, "unchanged Enter must not scan; failed Enter scans once, subsequent Space scans once")
+        self.assertTrue(any("boom-claude-drawer" in f and "○ Claude Code" in f for f in rb_frames))
+        self.assertIn("● Claude Code  Deleted · Superseded", rb_frames[-1], "failed drawer-enable must roll back in-memory prev_scopes")
+        self.assertEqual(mod.load_saved_tui_providers()["claude"], mod.TuiProviderPref(True, {"deleted", "superseded"}))
+
+        # Reset Claude to disabled before KeyboardInterrupt test
+        cfg_file.write_text(json.dumps({
+            "lang": "en",
+            "tui_providers": {
+                "antigravity": {"enabled": True, "deleted": True, "superseded": False, "unknown": False, "index": True},
+                "claude": {"enabled": False, "deleted": True, "superseded": True},
+                "pi": {"enabled": False, "deleted": True},
+            },
+        }), encoding="utf-8")
+
+        # KeyboardInterrupt during drawer-enable exits 130 without persisting enabled=True
+        ki_keys = iter(["up", "up", "enter", "space", "enter"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(ki_keys)), \
+                mock.patch.object(mod, "_open_verified_t3_state", side_effect=KeyboardInterrupt):
+            rc_ki = mod.run_interactive_menu(t3, ag_reps_rb, args_rb, mod.Style(False), mod.Translator("en"))
+        self.assertEqual(rc_ki, 130)
+        self.assertFalse(mod.load_saved_tui_providers()["claude"].enabled)
+
+        # Antigravity scanner ContractError (whitelist circuit breaker) propagates -> exits 2 and MUST NOT persist enabled=True!
+        cfg_file.write_text(json.dumps({
+            "lang": "en",
+            "tui_providers": {
+                "antigravity": {"enabled": False, "deleted": True, "superseded": False, "unknown": False, "index": True},
+                "claude": {"enabled": False, "deleted": False, "superseded": True},
+                "pi": {"enabled": False, "deleted": True},
+            },
+        }), encoding="utf-8")
+        # All 3 providers start disabled -> default_cursor lands directly on slot 0 (Antigravity)!
+        cb_keys = iter(["enter", "space", "enter"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(cb_keys)), \
+                mock.patch.object(mod, "build_plan", side_effect=mod.ContractError("circuit-breaker-tripped")):
+            rc_cb = mod.run_interactive_menu(
+                t3, [], args_rb, mod.Style(False), mod.Translator("en"),
+                init_provider_prefs={
+                    "antigravity": mod.TuiProviderPref(False, {"deleted", "index"}),
+                    "claude": mod.TuiProviderPref(False, {"superseded"}),
+                    "pi": mod.TuiProviderPref(False, {"deleted"}),
+                },
+            )
+        self.assertEqual(rc_cb, 2)
+        self.assertFalse(mod.load_saved_tui_providers()["antigravity"].enabled, "ContractError must not persist enabled=True")
+
+        #     (d) Empty-message RuntimeError() in scanner must still show Blocked and NEVER be cached as Clean!
+        cfg_file.unlink(missing_ok=True)
+        empty_err_calls = {"n": 0}
+
+        def _empty_msg_boom(*_a, **_kw):
+            empty_err_calls["n"] += 1
+            raise RuntimeError()
+
+        em_frames: List[str] = []
+        # Slot 3 (Clean now) -> up to Pi (2) -> Space (fails empty RuntimeError -> Blocked, NOT cached)
+        # -> Space (off) -> Space (must call scanner AGAIN, not reuse cache!) -> q
+        em_keys = iter(["up", "space", "space", "space", "q"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: em_frames.append("\n".join(buf))), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(em_keys)), \
+                mock.patch.object(mod, "build_pi_plan", side_effect=_empty_msg_boom):
+            rc_em = mod.run_interactive_menu(t3, ag_reps_rb, args_dp, mod.Style(False), mod.Translator("en"))
+        self.assertEqual(rc_em, 0)
+        self.assertEqual(empty_err_calls["n"], 2, "empty-message exception report must never be cached")
+        self.assertIn("Blocked", em_frames[-1])
+
+        #     (e) Legacy config.json with all-False scopes normalizes enabled->False WITHOUT fabricating scopes,
+        #         so -i --prune-summaries / --include-superseded / --include-unknown do NOT silently add deleted!
+        cfg_file.write_text(json.dumps({
+            "lang": "en",
+            "tui_providers": {
+                "antigravity": {"enabled": True, "deleted": False, "superseded": False, "unknown": False, "index": False},
+                "claude": {"enabled": False, "deleted": False, "superseded": False},
+                "pi": {"enabled": True, "deleted": False},
+            },
+        }), encoding="utf-8")
+        norm = mod.load_saved_tui_providers()
+        self.assertFalse(norm["antigravity"].enabled)
+        self.assertEqual(norm["antigravity"].scopes, set())
+        self.assertFalse(norm["claude"].enabled)
+        self.assertEqual(norm["claude"].scopes, set())
+        self.assertFalse(norm["pi"].enabled)
+        self.assertEqual(norm["pi"].scopes, set())
+
+        for extra_flag, exp_scopes in (
+            (["--prune-summaries"], {"index"}),
+            (["--include-superseded"], {"superseded"}),
+            (["--include-unknown"], {"unknown"}),
+            (["--enable", "antigravity"], {"deleted", "index"}),
+        ):
+            captured_prefs: List[Dict[str, mod.TuiProviderPref]] = []
+
+            def _capture_menu(_t3, _reps, _args, _st, _tr, **kw):
+                captured_prefs.append(kw["init_provider_prefs"])
+                return 0
+
+            with mock.patch.object(mod, "run_interactive_menu", side_effect=_capture_menu):
+                rc_leg = mod.main(["-i", "--t3-home", str(t3), "--skip-lsof", "--lang", "en", *extra_flag])
+            self.assertEqual(rc_leg, 0, f"failed for {extra_flag}")
+            self.assertTrue(captured_prefs[0]["antigravity"].enabled, f"AG should be enabled for {extra_flag}")
+            self.assertEqual(
+                captured_prefs[0]["antigravity"].scopes, exp_scopes,
+                f"legacy empty scopes broadened under {extra_flag}: {captured_prefs[0]['antigravity'].scopes}",
+            )
+
+        #     (f) Failed Space-enable on legacy all-false Antigravity must roll back in-memory empty scopes,
+        #         so toggling another provider afterward MUST NOT persist Antigravity default scopes!
+        space_fail_calls = {"n": 0}
+
+        def _fail_ag_once(*a, **kw):
+            space_fail_calls["n"] += 1
+            if space_fail_calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_open_state(*a, **kw)
+
+        # All 3 providers start disabled (legacy all-false in cfg_file) -> default_cursor lands on slot 0 (AG):
+        # Space (fails with OperationalError -> must revert AG scopes to set()) -> down to Claude (1), Space (succeeds & saves config.json) -> q
+        sp_rb_keys = iter(["space", "down", "space", "q"])
+        with mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(sp_rb_keys)), \
+                mock.patch.object(mod, "_open_verified_t3_state", side_effect=_fail_ag_once):
+            rc_sp_rb = mod.run_interactive_menu(t3, [], args_rb, mod.Style(False), mod.Translator("en"))
+        self.assertEqual(rc_sp_rb, 0)
+        saved_after_sp = json.loads(cfg_file.read_text(encoding="utf-8"))["tui_providers"]
+        self.assertEqual(
+            saved_after_sp["antigravity"],
+            {"enabled": False, "deleted": False, "superseded": False, "unknown": False, "index": False},
+            "failed Space-enable must not leak default scopes into subsequent cross-provider config save",
+        )
+        self.assertTrue(saved_after_sp["claude"]["enabled"])
+        # Subsequent -i --prune-summaries MUST still keep only {"index"} (never broadened with deleted!)
+        recheck_prefs: List[Dict[str, mod.TuiProviderPref]] = []
+        with mock.patch.object(mod, "run_interactive_menu", side_effect=lambda _t3, _r, _a, _s, _tr, **kw: (recheck_prefs.append(kw["init_provider_prefs"]), 0)[1]):
+            self.assertEqual(mod.main(["-i", "--t3-home", str(t3), "--skip-lsof", "--lang", "en", "--prune-summaries"]), 0)
+        self.assertEqual(recheck_prefs[0]["antigravity"].scopes, {"index"})
 
         #     (e) All-disabled -n prints empty-provider message (not Antigravity missing), and 74-col header keeps meta!
         buf_all_off = io.StringIO()

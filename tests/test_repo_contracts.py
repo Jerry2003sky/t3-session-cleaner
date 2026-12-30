@@ -248,6 +248,13 @@ class TestRepoContracts(unittest.TestCase):
         ]
         self.assertEqual(unused_keys, [], f"unused MESSAGES keys in t3-session-cleaner: {unused_keys}")
 
+    def test_provider_default_scopes_match_specs(self) -> None:
+        for spec in self.mod.PROVIDER_SPECS:
+            spec_keys = tuple(sd.key for sd in spec.scope_defs)
+            spec_defaults = tuple(sd.key for sd in spec.scope_defs if sd.default_on)
+            self.assertEqual(self.mod._TUI_PROVIDER_SCOPE_KEYS[spec.key], spec_keys)
+            self.assertEqual(self.mod._TUI_PROVIDER_DEFAULT_SCOPES[spec.key], spec_defaults)
+
     def test_tracked_files_hygiene_and_no_local_paths(self) -> None:
         try:
             proc = subprocess.run(["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
