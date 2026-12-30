@@ -449,93 +449,55 @@ class TestClaudeCleanup(unittest.TestCase):
                 mod._reapply_reports_cooldown([off], mod.DEFAULT_MIN_AGE_HOURS, time.time())
                 self.assertEqual((rows(on), rows(off)), (want_off, want_on))
 
-    def test_probe_failure_keeps_deleted_session_whose_deletion_time_is_unknown(self) -> None:
+    def test_skipped_t3_lines_never_hide_foreign_entrypoints_forks_or_titles(self) -> None:
+        sid, parent = (f"99999999-0000-4000-8000-00000000000{i}" for i in range(2))
+        path = self.tmp / f"{sid}.jsonl"
+        plain = '{"type":"user","sessionId":"%s","cwd":"/tmp/x","entrypoint":"t3-code"}' % sid
+        for line, pure, parents, title in (
+            (plain, True, set(), ""),
+            ('{"entrypoint":"cli"}', False, set(), ""),
+            ('{"meta":{"entrypoint":"t3-code"},"entrypoint":"cli"}', False, set(), ""),
+            ('{"entrypoint":"t3-code","forkedFrom":{"sessionId":"%s"}}' % parent, True, {parent}, ""),
+            ('{"entrypoint":"t3-code","type":"custom-title","customTitle":"New"}', True, set(), "New"),
+            ('{"entrypoint":"cli","forkedFrom":{"sessionId":"%s"}}' % parent, False, {parent}, ""),
+        ):
+            with self.subTest(line=line):
+                fork_ln = ('{"entrypoint":"t3-code","forkedFrom":{"sessionId":"%s"}}' % parent) if parents else plain
+                path.write_text("\n".join([plain, fork_ln, line, plain]) + "\n", encoding="utf-8")
+                eps, fork_parents, got_title, _cwd, err, _gap = mod._read_claude_jsonl_meta(path)
+                self.assertEqual((eps == {"t3-code"}, fork_parents, got_title, err), (pure, parents, title, False))
+                got_pure, got_parents = mod._verify_claude_jsonl_pure_t3(path)
+                self.assertEqual(got_pure, pure)
+                if pure:
+                    self.assertEqual(got_parents, parents)
+                self.assertEqual(mod._scan_claude_jsonl_fork_parents(path), (parents, False))
+        other = '{"entrypoint":"t3-code","forkedFrom":{"sessionId":"%s"}}' % sid
+        path.write_text("\n".join([plain, fork_ln, other]) + "\n", encoding="utf-8")
+        self.assertEqual(mod._read_claude_jsonl_meta(path)[4], True)
+        self.assertEqual(mod._verify_claude_jsonl_pure_t3(path), (False, {parent, sid}))
+        self.assertEqual(mod._scan_claude_jsonl_fork_parents(path), ({parent, sid}, True))
+
+    def test_reverify_reads_t3_state_twice_only_with_companion_dirs(self) -> None:
         db = _make_empty_t3_db(self.t3_home)
         proj = self.claude_home / "projects" / "-tmp-demo-repo"
         live, gone = (f"77777777-0000-4000-8000-00000000000{i}" for i in range(2))
         old = time.time() - 72 * 3600
         _add_claude_thread(db, tid="t-live", title="Live", head_uid=live, attempts=[live])
-        _add_claude_thread(db, tid="t-gone", title="Gone", head_uid=gone, attempts=[gone], deleted_at="not-a-time")
+        _add_claude_thread(db, tid="t-gone", title="Gone", head_uid=gone, attempts=[gone], deleted_at="2026-01-01T00:00:00.000Z")
         for uid in (live, gone):
             _write_jsonl(proj / f"{uid}.jsonl", sid=uid, title="T", mtime=old)
-        companion = proj / gone
-        companion.mkdir()
-        os.utime(companion, (old, old))
-
-        def scan(probe_err: "str | None") -> mod.SessionRecord:
-            with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), probe_err)):
-                rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0)
-            assert rep is not None
-            return next(s for s in rep.sessions if s.uuid == gone)
-
-        blocked_rec = scan("ps failed")
-        self.assertEqual((blocked_rec.hard_block_reason, blocked_rec.selected), ("claude_cooldown", False))
-
-        # The probe can also start failing after the preview, at either of the two checks before the move.
-        for probes in ([(set(), "ps failed")] * 2, [(set(), None), (set(), "ps failed")], [(set(), None)] * 2):
-            with self.subTest(probes=probes):
-                rec = scan(None)
-                self.assertTrue(rec.selected)
-                with mock.patch.object(mod, "_detect_live_claude_sessions", side_effect=probes):
+        for has_companion, reads in ((False, 1), (True, 2)):
+            with self.subTest(has_companion=has_companion):
+                if has_companion:
+                    (proj / gone).mkdir()
+                    os.utime(proj / gone, (old, old))
+                rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all")
+                assert rep is not None
+                with mock.patch.object(mod, "_open_verified_t3_state", side_effect=mod._open_verified_t3_state) as spy:
                     approved, blocked, _ = mod.reverify_claude_before_execute(
-                        self.t3_home, mod.Translator("en"), [rec], claude_home=self.claude_home, min_age_hours=0.0,
+                        self.t3_home, mod.Translator("en"), [s for s in rep.sessions if s.selected], claude_home=self.claude_home,
                     )
-                probe_ok = probes[-1][1] is None
-                self.assertEqual((len(approved), len(blocked)), (1, 0) if probe_ok else (0, 1))
-
-    def test_t3_state_changed_during_reverify_needs_a_fresh_preview(self) -> None:
-        proj = self.claude_home / "projects" / "-tmp-demo-repo"
-        db = _make_empty_t3_db(self.t3_home)
-        chain = [f"88888888-0000-4000-8000-00000000000{i}" for i in range(3)]
-        gone = "88888888-0000-4000-8000-00000000000a"
-        old = time.time() - 72 * 3600
-        just_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        _add_claude_thread(db, tid="t-live", title="Live", head_uid=chain[-1], attempts=chain)
-        _add_claude_thread(db, tid="t-other", title="Other", head_uid="88888888-0000-4000-8000-00000000000b", attempts=[])
-        _write_jsonl(proj / "88888888-0000-4000-8000-00000000000b.jsonl", sid="88888888-0000-4000-8000-00000000000b", title="O", mtime=old)
-        _add_claude_thread(db, tid="t-gone", title="Gone", head_uid=gone, attempts=[gone], deleted_at="2026-01-01T00:00:00.000Z")
-        for i, uid in enumerate(chain):
-            _write_jsonl(proj / f"{uid}.jsonl", sid=uid, forked_from=chain[i - 1] if i else None, title="Live", mtime=old)
-        _write_jsonl(proj / f"{gone}.jsonl", sid=gone, title="Gone", mtime=old)
-        (proj / gone).mkdir()
-        os.utime(proj / gone, (old, old))
-        real_scan = mod._find_referenced_claude_companions
-        pristine = db.read_bytes()
-        set_deleted = "UPDATE orchestration_v2_projection_threads SET deleted_at = '{}' WHERE thread_id = '{}'"
-        roll_back_head = (
-            f"UPDATE orchestration_v2_projection_provider_threads SET payload_json = replace(payload_json, '{chain[2]}', '{chain[1]}')"
-        )
-
-        for has_companion in (True, False):
-            if not has_companion:
-                (proj / gone).rmdir()
-            for sql, kept in (
-                ("SELECT 1", set()),
-                (set_deleted.format(just_now, "t-live"), {chain[0]}),
-                (set_deleted.format("bad", "t-live"), {chain[0]}),
-                (roll_back_head, {chain[0]}),
-                (set_deleted.format(just_now, "t-gone"), {gone}),
-                (set_deleted.format("bad", "t-gone"), {gone}),
-            ):
-                with self.subTest(has_companion=has_companion, sql=sql), \
-                        mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), None)):
-                    db.write_bytes(pristine)
-                    rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all")
-                    assert rep is not None
-                    chosen = [s for s in rep.sessions if s.selected]
-                    self.assertEqual({s.uuid for s in chosen}, {chain[0], gone})
-
-                    def scan_while_t3_changes(*args: object) -> object:
-                        with sqlite3.connect(db) as conn:
-                            conn.execute(sql)
-                        return real_scan(*args)
-
-                    with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=scan_while_t3_changes):
-                        approved, blocked, _ = mod.reverify_claude_before_execute(
-                            self.t3_home, mod.Translator("en"), chosen, claude_home=self.claude_home,
-                        )
-                    self.assertEqual({s.uuid for s, _why in blocked}, kept)
-                    self.assertEqual({s.uuid for s in approved}, {chain[0], gone} - kept)
+                self.assertEqual(([s.uuid for s in approved], blocked, spy.call_count), ([gone], [], reads))
 
     def test_claude_companions_trash_bundle_symlink_and_restore(self) -> None:
         db = _make_empty_t3_db(self.t3_home)

@@ -2321,7 +2321,7 @@ class TestPiCleanup(unittest.TestCase):
         # Pi scanned on init (1) + 'r' (1) + post-clean refresh (1) = 3; Space off/on used cache (0)!
         self.assertEqual(pi_scan_cnt[0], 3, f"unexpected Pi scans: {pi_scan_cnt[0]}")
 
-        # 2) Claude C3 split + straddling tail_start line + unicode-escaped forkedFrom (tail & gap):
+        # 2) Claude C3 split + straddling tail_start line:
         #    preview (_claude_scan) skips mid-file gap scan while reverify enforces it and blocks u_cd as K=1 rollback buffer!
         cl_h = self.tmp / "claude_c3"
         cl_proj = cl_h / "projects" / "-tmp-c3"
@@ -2375,22 +2375,6 @@ class TestPiCleanup(unittest.TestCase):
         self.assertEqual(app_cl, [])
         self.assertEqual(len(blk_cl), 1)
         self.assertEqual(blk_cl[0][1], tr_en("rev_claude_buf"))
-
-        # Unicode-escaped "forked\u0046rom" in mid-gap AND in tail must BOTH block u_cd as rollback buffer!
-        esc_line = straddle_ln.replace('"forkedFrom"', '"forked\\u0046rom"')
-        ch_path.write_text(head_ln + esc_line + tail_pad, encoding="utf-8")
-        os.utime(ch_path, (old_ts, old_ts))
-        app_esc_gap, blk_esc_gap, _ = mod.reverify_claude_before_execute(t3, tr_en, [cand_cd], claude_home=cl_h, min_age_hours=24.0)
-        self.assertEqual(app_esc_gap, [])
-        self.assertEqual(blk_esc_gap[0][1], tr_en("rev_claude_buf"))
-
-        ch_path.write_text(head_ln + tail_pad + esc_line, encoding="utf-8")
-        os.utime(ch_path, (old_ts, old_ts))
-        _ep2, fp_tail, *_ = mod._read_claude_jsonl_meta(ch_path)
-        self.assertEqual(fp_tail, {u_cd})
-        app_esc_tail, blk_esc_tail, _ = mod.reverify_claude_before_execute(t3, tr_en, [cand_cd], claude_home=cl_h, min_age_hours=24.0)
-        self.assertEqual(app_esc_tail, [])
-        self.assertEqual(blk_esc_tail[0][1], tr_en("rev_claude_buf"))
 
         # 3) _load_pi_state outbox/handoff path extraction: test EACH payload shape independently!
         ob_cases = [

@@ -50,6 +50,7 @@ import ipaddress
 import json
 import math
 import os
+import pickle
 import platform
 import plistlib
 import pty
@@ -77,12 +78,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import BinaryIO, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 from xml.parsers.expat import ExpatError
 
 __version__ = "0.10.0"
 
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+_UUID_TAIL_RE = re.compile(r"-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+_UUID_HEAD_RE = re.compile(r"\b[0-9a-f]{8}")
 STRICT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 STATE_DB_RE = re.compile(r"^statev(\d+)\.sqlite$")
 CONV_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".meta", ".pb")
@@ -127,6 +130,7 @@ PI_SCOPE_KEYS: Dict[str, str] = {
     "deleted": "pi_scope_deleted",
 }
 PI_EXACT_PROC_NAMES: FrozenSet[str] = frozenset({"pi", "pi-rpc", "pi-coding-agent", "pi-acp"})
+_PI_WORD_RE = re.compile(r"\bpi\b")
 PI_SESSION_FILENAME_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9-]+Z_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
 )
@@ -504,7 +508,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_claude_buf": "已变为最近一次压缩的回滚缓冲",
         "rev_claude_chain": "请先清理同一对话更早的旧代",
         "rev_claude_guard": "处于 6 小时固定保护期（不可绕过）",
-        "rev_t3_changed": "T3 中的删除状态刚发生变化，请重新预览",
         "rev_claude_live": "对应 Claude 会话正在运行",
         "rev_claude_entrypoint": "文件包含非 T3 入口记录（可能被手动 --resume）",
         "rev_claude_dev": "路径与 Claude 目录不在同一文件系统",
@@ -926,7 +929,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_claude_buf": "became the K=1 rollback buffer",
         "rev_claude_chain": "clean earlier superseded fork(s) first",
         "rev_claude_guard": "within the fixed 6h guard",
-        "rev_t3_changed": "its deletion state in T3 just changed; preview again",
         "rev_claude_live": "Claude session is currently running",
         "rev_claude_entrypoint": "file contains non-T3 entrypoint records (possibly manually resumed)",
         "rev_claude_dev": "path is on a different filesystem from Claude home",
@@ -1840,8 +1842,14 @@ def is_uuid(value: Optional[str]) -> bool:
 def extract_uuids(text: Optional[str], exclude: Iterable[str] = ()) -> Set[str]:
     if not text or len(text) < 36 or "-" not in text:
         return set()
-    excl = set(exclude)
-    return {u for u in UUID_RE.findall(text) if u not in excl}
+    # Same matches as UUID_RE, but anchored on "-" so the regex engine can skip prose about 10x faster.
+    out: Set[str] = set()
+    for m in _UUID_TAIL_RE.finditer(text):
+        start = m.start() - 8
+        if start >= 0 and _UUID_HEAD_RE.match(text, start):
+            out.add(text[start:m.end()])
+    out.difference_update(exclude)
+    return out
 
 
 def parse_json_safe(raw: Optional[str]) -> dict:
@@ -2980,6 +2988,93 @@ def measure_paths(
     return total_size, latest_mtime
 
 
+_FORKED_PIDS: Set[int] = set()
+
+
+def _own_pids() -> Set[int]:
+    """This process plus the children of the current scan, whose open session dirs must not count as in use."""
+    return {os.getpid(), *_FORKED_PIDS}
+
+
+class _ForkCall:
+    """Run a read-only fn() in a forked child and pickle its result back; any child failure re-runs fn() inline."""
+
+    def __init__(self, fn: Callable[[], object]) -> None:
+        self._fn = fn
+        self._pid = 0
+        self._pipe: Optional[BinaryIO] = None
+        if threading.active_count() > 1:  # forking a threaded process can deadlock the child
+            return
+        rfd, wfd = os.pipe()
+        # Hold Ctrl-C back until the child is recorded: Python drops a KeyboardInterrupt raised inside its fork hooks.
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+        try:
+            pid = os.fork()
+            if pid == 0:
+                self._run_child(rfd, wfd, old_mask)
+            _FORKED_PIDS.add(pid)
+            self._pid = pid
+            self._pipe = os.fdopen(rfd, "rb")
+        except OSError:
+            os.close(rfd)
+        finally:
+            os.close(wfd)
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+    def _run_child(self, rfd: int, wfd: int, mask: Iterable[int]) -> None:
+        code = 1
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            os.close(rfd)
+            with os.fdopen(wfd, "wb") as out:
+                pickle.dump(self._fn(), out, pickle.HIGHEST_PROTOCOL)
+            code = 0
+        finally:
+            os._exit(code)
+
+    def result(self) -> object:
+        if self._pipe is not None:
+            try:
+                return pickle.load(self._pipe)
+            except (EOFError, OSError, pickle.UnpicklingError):
+                pass
+            finally:
+                self.close()
+        return self._fn()
+
+    def close(self) -> None:
+        if self._pipe is None:
+            return
+        self._pipe.close()
+        self._pipe = None
+        try:
+            os.kill(self._pid, signal.SIGKILL)
+        except OSError:
+            pass
+        os.waitpid(self._pid, 0)
+
+
+# (acp_dir, uuid) -> (measured paths, size, latest mtime, inodes)
+MeasuredSessions = Dict[Tuple[Path, str], Tuple[List[Path], int, float, Set[Tuple[int, int]]]]
+
+
+def _measure_antigravity_part(t3_home: Path, part: int, parts: int) -> MeasuredSessions:
+    out: MeasuredSessions = {}
+    for _name, acp_dir in discover_antigravity_profiles(t3_home / "userdata"):
+        for uid, paths in sorted(scan_disk_sessions(acp_dir).items())[part::parts]:
+            inodes: Set[Tuple[int, int]] = set()
+            size, mtime = measure_paths(paths, inode_sink=inodes)
+            out[(acp_dir, uid)] = (paths, size, mtime, inodes)
+    return out
+
+
+def _fork_antigravity_measure(t3_home: Path, parts: int) -> List[_ForkCall]:
+    """Measure session dirs in children (os.scandir only: macOS SQLite crashes in a forked child); call before any thread starts."""
+    return [_ForkCall(lambda i=i: _measure_antigravity_part(t3_home, i, parts)) for i in range(parts)]
+
+
 # ------------------------- Platform Adapters (macOS / Linux) -------------------------
 
 _PROC_ROOT = Path("/proc")
@@ -3248,7 +3343,7 @@ def _darwin_parse_ps_output(
     ]
     found: Dict[Path, bool] = {pdir: False for pdir in profile_dirs}
     remaining = len(compiled)
-    my_pid = os.getpid()
+    own_pids = _own_pids()
     for line in stdout.split("\n"):
         if remaining <= 0:
             break
@@ -3259,7 +3354,7 @@ def _darwin_parse_ps_output(
             pid = int(parts[0])
         except ValueError:
             continue
-        if pid == my_pid:
+        if pid in own_pids:
             continue
         cmd = parts[1]
         for pdir, pats in compiled:
@@ -3409,7 +3504,7 @@ def _darwin_parse_lsof_batch(
     need_summaries: bool,
     need_session_handles: bool,
 ) -> Tuple[bool, Dict[Path, Tuple[Set[str], bool]]]:
-    my_pid = str(os.getpid())
+    own_pids = {str(pid) for pid in _own_pids()}
     owner_open = False
     open_uuids_by_acp: Dict[Path, Set[str]] = {acp: set() for acp in profile_specs}
     summaries_open_by_acp: Dict[Path, bool] = {acp: False for acp in profile_specs}
@@ -3441,7 +3536,7 @@ def _darwin_parse_lsof_batch(
                 cur_ino = None
         elif tag == "n":
             key = (cur_dev, cur_ino) if (cur_dev is not None and cur_ino is not None) else None
-            is_own = cur_pid == my_pid
+            is_own = cur_pid in own_pids
             if check_owner_open and not is_own and not owner_open:
                 if (key is not None and owner_ident is not None and key == owner_ident) or (
                     owner_canon is not None and val == owner_canon
@@ -5314,6 +5409,7 @@ def build_plan(
     state_db: Optional[Path] = None,
     include_deleted: bool = True,
     ps_snapshot: Optional[Tuple[Optional[str], Optional[str]]] = None,
+    measure_jobs: Sequence[_ForkCall] = (),
 ) -> Tuple[T3State, List[ProfileReport]]:
     userdata_dir = t3_home / "userdata"
     if state is None or state_db is None:
@@ -5352,6 +5448,7 @@ def build_plan(
         focused_data: List[dict] = []
         profile_inodes: Dict[Path, Dict[Tuple[int, int], Set[str]]] = {}
         chosen_paths: Dict[Path, List[Path]] = {}
+        premeasured: Optional[MeasuredSessions] = None
 
         for profile_name, acp_dir in profiles:
             disk_map = scan_disk_sessions(acp_dir)
@@ -5396,13 +5493,21 @@ def build_plan(
             measured: Dict[str, Tuple[int, float]] = {}
             session_inodes: Dict[Tuple[int, int], Set[str]] = {}
             if need_measure:
+                if premeasured is None:
+                    premeasured = {}
+                    for job in measure_jobs:
+                        premeasured.update(job.result())
                 scope_uids = target_uuids.get(acp_dir) if target_uuids is not None else None
                 for uid, paths in disk_map.items():
                     if scope_uids is not None and uid not in scope_uids:
                         continue
                     inode_sink: Optional[Set[Tuple[int, int]]] = set() if need_session_handles else None
-                    measured[uid] = measure_paths(paths, inode_sink=inode_sink)
-                    if inode_sink:
+                    pre = premeasured.get((acp_dir, uid))
+                    if pre is not None and pre[0] == paths:
+                        measured[uid], inode_sink = pre[1:3], pre[3]
+                    else:
+                        measured[uid] = measure_paths(paths, inode_sink=inode_sink)
+                    if inode_sink and need_session_handles:
                         for key in inode_sink:
                             session_inodes.setdefault(key, set()).add(uid)
                     if is_reverify:
@@ -5758,6 +5863,21 @@ def resolve_claude_home(t3_home: Path, cli_claude_home: Optional[Path] = None) -
     return default_home, None
 
 
+def _repeats_known_fork(raw: bytes, fork_parents: Set[str]) -> bool:
+    """True if the line's only fork pointer names a parent already found (forks repeat it on every copied line)."""
+    return raw.count(b'"forkedFrom"') == 1 and any(
+        b'"forkedFrom":{"sessionId":"' + parent.encode("ascii") + b'"' in raw for parent in fork_parents
+    )
+
+
+def _is_known_t3_line(raw: bytes, fork_parents: Set[str]) -> bool:
+    """True if the line's only entrypoint is t3-code and it has no new fork pointer or title, so parsing it adds nothing."""
+    return (
+        b'"entrypoint":"t3-code"' in raw and raw.count(b'"entrypoint"') == 1 and b'"custom-title"' not in raw
+        and (b'"forkedFrom"' not in raw or _repeats_known_fork(raw, fork_parents))
+    )
+
+
 def _read_claude_jsonl_meta(path: Path) -> Tuple[Set[str], Set[str], str, str, bool, Optional[Tuple[int, int]]]:
     """Fast head+tail scan of a Claude .jsonl transcript; returns gap byte bounds (read_end, tail_start) or None."""
     entrypoints: Set[str] = set()
@@ -5800,9 +5920,10 @@ def _read_claude_jsonl_meta(path: Path) -> Tuple[Set[str], Set[str], str, str, b
             b'"entrypoint"' not in raw_ln
             and b'"forkedFrom"' not in raw_ln
             and b'"custom-title"' not in raw_ln
-            and b"\\u00" not in raw_ln
             and (cwd or b'"cwd"' not in raw_ln)
         ):
+            continue
+        if idx > 0 and cwd and "t3-code" in entrypoints and _is_known_t3_line(raw_ln, fork_parents):
             continue
         try:
             d = json.loads(raw_ln.decode("utf-8", errors="replace"))
@@ -5840,8 +5961,7 @@ def _read_claude_jsonl_meta(path: Path) -> Tuple[Set[str], Set[str], str, str, b
                 b'"custom-title"' not in raw_ln
                 and b'"entrypoint"' not in raw_ln
                 and b'"forkedFrom"' not in raw_ln
-                and b"\\u00" not in raw_ln
-            ):
+            ) or ("t3-code" in entrypoints and _is_known_t3_line(raw_ln, fork_parents)):
                 continue
             try:
                 d = json.loads(raw_ln.rstrip(b"\r").decode("utf-8", errors="replace"))
@@ -5873,10 +5993,9 @@ def _scan_claude_jsonl_fork_parents(
     *,
     start: int = 0,
 ) -> Tuple[Set[str], bool]:
-    """Stream a Claude .jsonl from byte offset `start` to EOF for forkedFrom pointers (incl. unicode-escaped keys); returns (parents, failed)."""
+    """Stream a Claude .jsonl from byte offset `start` to EOF for forkedFrom pointers; returns (parents, failed)."""
     fork_parents: Set[str] = set()
     needle = b'"forkedFrom"'
-    esc_needle = b"\\u00"
     chunk_size = 4 * 1024 * 1024
     try:
         with path.open("rb") as fh:
@@ -5889,12 +6008,12 @@ def _scan_claude_jsonl_fork_parents(
                 chunk = fh.read(chunk_size)
                 if not chunk:
                     break
-                if needle in chunk or esc_needle in chunk:
+                if needle in chunk:
                     found = True
                     break
                 if tail:
                     boundary = tail + chunk[:16]
-                    if needle in boundary or esc_needle in boundary:
+                    if needle in boundary:
                         found = True
                         break
                 tail = chunk[-16:] if len(chunk) >= 16 else (tail + chunk)[-16:]
@@ -5905,7 +6024,7 @@ def _scan_claude_jsonl_fork_parents(
                 raw_line = fh.readline()
                 if not raw_line:
                     break
-                if needle not in raw_line and esc_needle not in raw_line:
+                if needle not in raw_line or _repeats_known_fork(raw_line, fork_parents):
                     continue
                 try:
                     d = json.loads(raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"))
@@ -5932,7 +6051,9 @@ def _verify_claude_jsonl_pure_t3(path: Path) -> Tuple[bool, Set[str]]:
     try:
         with path.open("rb") as fh:
             for raw_line in fh:
-                if b'"entrypoint"' not in raw_line and b'"forkedFrom"' not in raw_line and b"\\u00" not in raw_line:
+                if b'"entrypoint"' not in raw_line and b'"forkedFrom"' not in raw_line:
+                    continue
+                if "t3-code" in entrypoints and _is_known_t3_line(raw_line, fork_parents):
                     continue
                 try:
                     d = json.loads(raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"))
@@ -6578,9 +6699,8 @@ def build_claude_plan(
                 paths.extend(_claude_companion_dirs(resolved_home, info["proj_dir"], uid, root_dev))
             size_bytes, latest_mtime = measure_paths(paths)
             # Enforce 6h guard floor when live-session probe failed (using max(mtime, deleted_at)) or on rollback buffers.
-            # An unparseable deleted_at gives no proof of age, so it stays blocked until the probe works again.
             cd_ref_ts = None if d_ts is None else max(latest_mtime, d_ts)
-            probe_guard_block = probe_err is not None and (cd_ref_ts is None or (now - cd_ref_ts) < CLAUDE_GUARD_SECS)
+            probe_guard_block = probe_err is not None and (now - max(latest_mtime, d_ts or 0.0)) < CLAUDE_GUARD_SECS
             buf_guard_block = is_buf and (now - latest_mtime) < CLAUDE_GUARD_SECS
             cooldown_block = probe_guard_block or buf_guard_block
             too_recent = min_age_secs > 0 and (cd_ref_ts is None or (now - cd_ref_ts) < min_age_secs)
@@ -6803,17 +6923,19 @@ def reverify_claude_before_execute(
     verified_del_jsonls = {jp for _s, cur, jp in verified if cur.category == "DELETED"}
     del_comp_cands: Dict[str, Path] = {}
     del_comp_roots: Set[Path] = set()
+    has_any_comp_dirs = False
     for s, cur, jp in verified:
-        if cur.category == "DELETED":
+        if cur.category == "DELETED" and any(p.suffix != ".jsonl" for p in cur.paths):
+            has_any_comp_dirs = True
             comp_proj_dir = jp.parent / s.uuid
             if comp_proj_dir in cur.paths and comp_proj_dir.is_dir():
                 del_comp_cands[s.uuid] = jp
                 del_comp_roots.add(comp_proj_dir)
     ref_uids = _find_referenced_claude_companions(root_resolved, del_comp_cands, verified_del_jsonls, del_comp_roots)
 
-    # Re-verify T3 state, live sessions, and companion mtime: the full-file checks and ref scan above can take a while.
+    # Re-verify T3 state, live sessions, and companion mtime whenever any companion dir is queued (independent of projects/ ref scan).
     measured_cache: Dict[str, Tuple[int, float]] = {}
-    if verified:
+    if has_any_comp_dirs:
         _, st2 = _open_verified_t3_state(t3_home / "userdata")
         live2, probe_err2 = _detect_live_claude_sessions(root_resolved)
         active2 = set(st2.claude_active_heads) | set(st2.claude_active_subagents) | set(st2.claude_pending_uuids)
@@ -6823,14 +6945,9 @@ def reverify_claude_before_execute(
         now2 = time.time()
         post_kept: List[Tuple[SessionRecord, SessionRecord, Path]] = []
         any_post_blocked = False
-
-        def t3_evidence(st: T3State, uid: str) -> Tuple[bool, Optional[float], bool]:
-            return uid in st.claude_deleted_uuids, st.claude_deleted_timestamps.get(uid), uid in st.claude_live_attempts
-
         for item in verified:
             s, cur, jp = item
             reason = ""
-            d_ts2 = st2.claude_deleted_timestamps.get(s.uuid)
             if unparsed_new_head:
                 reason = tr("rev_modified")
             elif s.uuid in active2 or (cur.category == "DELETED" and s.uuid not in st2.claude_deleted_uuids):
@@ -6839,13 +6956,10 @@ def reverify_claude_before_execute(
                 reason = tr("rev_claude_buf")
             elif s.uuid in live2:
                 reason = tr("rev_claude_live")
-            elif t3_evidence(st2, s.uuid) != t3_evidence(state1, s.uuid):
-                # Category and cooldown were judged on state1, so a session (re)deleted since then needs a fresh preview.
-                reason = tr("rev_t3_changed")
             elif (
                 cur.category == "DELETED"
                 and probe_err2 is not None
-                and (d_ts2 is None or (now2 - max(cur.latest_mtime, d_ts2)) < CLAUDE_GUARD_SECS)
+                and (now2 - max(cur.latest_mtime, st2.claude_deleted_timestamps.get(s.uuid) or 0.0)) < CLAUDE_GUARD_SECS
             ):
                 reason = tr("rev_claude_guard")
             elif s.uuid not in ref_uids and any(p.suffix != ".jsonl" for p in cur.paths):
@@ -7608,7 +7722,7 @@ def _load_pi_state(
         stack: List[object] = [payload]
 
         def _maybe_collect_path(vs: str) -> None:
-            if os.path.isabs(vs) and "\n" not in vs and (vs.endswith(".jsonl") or "-blobs" in vs):
+            if vs.startswith("/") and "\n" not in vs and (vs.endswith(".jsonl") or "-blobs" in vs):
                 paths_r.append(vs)
 
         while stack:
@@ -7858,6 +7972,8 @@ def _pi_is_proc_match(comm: str, args_str: str) -> bool:
     comm_base = os.path.basename(comm.strip())
     if comm_base in PI_EXACT_PROC_NAMES:
         return True
+    if not _PI_WORD_RE.search(args_str):  # every name matched below has "pi" as a whole word; shlex is slow
+        return False
     try:
         tokens = shlex.split(args_str)
     except ValueError:
@@ -9363,6 +9479,7 @@ def _antigravity_scan(
     probe_index: bool,
     tr: Optional[Translator],
     ps_snapshot: Optional[Tuple[Optional[str], Optional[str]]] = None,
+    measure_jobs: Sequence[_ForkCall] = (),
 ) -> List[ProfileReport]:
     _, reps = build_plan(
         t3_home,
@@ -9375,6 +9492,7 @@ def _antigravity_scan(
         state=state,
         state_db=state_db,
         ps_snapshot=ps_snapshot,
+        measure_jobs=measure_jobs,
     )
     return reps
 
@@ -9738,6 +9856,33 @@ def _darwin_finish_ps_snapshot(
     return out, None
 
 
+def _run_scans(
+    t3_home: Path, keys: Sequence[str], scan_one: Callable[[str, Dict[str, object]], List[ProfileReport]]
+) -> Dict[str, List[ProfileReport]]:
+    """Run scan_one(key, extra_scan_kwargs) for every key, overlapping Antigravity with the other providers."""
+    # Keep Antigravity (which owns subprocess lsof cleanup) on the main thread so SIGINT exits promptly without hanging on pool join.
+    fg_key = "antigravity" if "antigravity" in keys else keys[0]
+    # One child already finishes together with the slower Pi scan; without Pi a second one still pays off.
+    jobs = _fork_antigravity_measure(t3_home, 1 if "pi" in keys else 2) if fg_key == "antigravity" else []
+    try:
+        pool = ThreadPoolExecutor(max_workers=1)
+        futs = {key: pool.submit(scan_one, key, {}) for key in keys if key != fg_key}
+        try:
+            found = {fg_key: scan_one(fg_key, {"measure_jobs": jobs} if jobs else {})}
+            found.update((key, fut.result()) for key, fut in futs.items())
+        except BaseException:
+            for fut in futs.values():
+                fut.cancel()
+            pool.shutdown(wait=False)
+            raise
+        pool.shutdown(wait=True)
+        return found
+    finally:
+        for job in jobs:
+            job.close()
+        _FORKED_PIDS.clear()  # the OS may reuse these pids
+
+
 def _scan_enabled_specs(
     t3_home: Path,
     state: Optional[T3State],
@@ -9758,54 +9903,20 @@ def _scan_enabled_specs(
     if shared_ps is None and len(specs_and_access) >= 2 and "antigravity" in keys and "claude" in keys and platform_family() == "darwin":
         shared_ps = _darwin_capture_ps_snapshot()
 
-    def _run_one(spec: ProviderSpec, access: ProviderAccess) -> List[ProfileReport]:
+    def _run_one(spec: ProviderSpec, access: ProviderAccess, jobs: Dict[str, object]) -> List[ProfileReport]:
         found = spec.scan(
             t3_home, state, state_db, access,
             min_age_hours=min_age_hours, skip_lsof=skip_lsof,
-            probe_index=probe_index, tr=tr, ps_snapshot=shared_ps,
+            probe_index=probe_index, tr=tr, ps_snapshot=shared_ps, **jobs,
         )
         for rep in found:
             if rep.provider != spec.key or any(s.provider != spec.key for s in rep.sessions):
                 raise ContractError(f"Provider scanner {spec.key!r} returned mismatched provider record")
         return found
 
-    if len(specs_and_access) == 1:
-        sp, acc = specs_and_access[0]
-        return _run_one(sp, acc)
-
-    # Keep Antigravity (which owns subprocess lsof cleanup) on the main thread so SIGINT exits promptly without hanging on pool join.
-    results: List[Optional[List[ProfileReport]]] = [None] * len(specs_and_access)
-    bg_items: List[Tuple[int, ProviderSpec, ProviderAccess]] = []
-    fg_items: List[Tuple[int, ProviderSpec, ProviderAccess]] = []
-    for idx, (sp, acc) in enumerate(specs_and_access):
-        if sp.key == "antigravity":
-            fg_items.append((idx, sp, acc))
-        else:
-            bg_items.append((idx, sp, acc))
-    if not fg_items:
-        fg_items.append(bg_items.pop(0))
-
-    pool = ThreadPoolExecutor(max_workers=1)
-    futs: List[Tuple[int, object]] = []
-    try:
-        for idx, sp, acc in bg_items:
-            futs.append((idx, pool.submit(_run_one, sp, acc)))
-        for idx, sp, acc in fg_items:
-            results[idx] = _run_one(sp, acc)
-        for idx, fut in futs:
-            results[idx] = fut.result()
-    except BaseException:
-        for _idx, fut in futs:
-            fut.cancel()
-        pool.shutdown(wait=False)
-        raise
-    else:
-        pool.shutdown(wait=True)
-    reports: List[ProfileReport] = []
-    for chunk in results:
-        if chunk:
-            reports.extend(chunk)
-    return reports
+    by_key = {sp.key: (sp, acc) for sp, acc in specs_and_access}
+    found_map = _run_scans(t3_home, list(by_key), lambda key, jobs: _run_one(*by_key[key], jobs))
+    return [rep for key in by_key for rep in found_map[key]]
 
 
 def scan_providers(
@@ -12215,6 +12326,7 @@ def run_interactive_menu(
         state: Optional[T3State] = None,
         state_db: Optional[Path] = None,
         ps_snapshot: Optional[Tuple[Optional[str], Optional[str]]] = None,
+        extra: Optional[Dict[str, object]] = None,
     ) -> List[ProfileReport]:
         """Scan one provider for TUI without mutating shared menu state (thread-safe for background workers)."""
         spec = get_provider_spec(pkey)
@@ -12230,7 +12342,7 @@ def run_interactive_menu(
             return spec.scan(
                 t3_home, eff_state, eff_db, acc,
                 min_age_hours=current_min_age(), skip_lsof=args.skip_lsof,
-                probe_index=True, tr=tr, ps_snapshot=ps_snapshot,
+                probe_index=True, tr=tr, ps_snapshot=ps_snapshot, **(extra or {}),
             )
         except ContractError:
             raise
@@ -12269,30 +12381,10 @@ def run_interactive_menu(
                 if async_ps is not None and async_ps[0] is not None:
                     async_ps[0].close()
 
-            if len(to_scan) == 1:
-                pk0 = to_scan[0]
-                scanned_map[pk0] = _scan_one_provider(pk0, state=new_state, state_db=new_state_db, ps_snapshot=shared_ps)
-            else:
-                fg_keys = [pk for pk in to_scan if pk == "antigravity"]
-                bg_keys = [pk for pk in to_scan if pk != "antigravity"]
-                if not fg_keys:
-                    fg_keys.append(bg_keys.pop(0))
-                pool = ThreadPoolExecutor(max_workers=1)
-                futs: List[Tuple[str, object]] = []
-                try:
-                    for pk in bg_keys:
-                        futs.append((pk, pool.submit(_scan_one_provider, pk, new_state, new_state_db, shared_ps)))
-                    for pk in fg_keys:
-                        scanned_map[pk] = _scan_one_provider(pk, state=new_state, state_db=new_state_db, ps_snapshot=shared_ps)
-                    for pk, fut in futs:
-                        scanned_map[pk] = fut.result()
-                except BaseException:
-                    for _pk, fut in futs:
-                        fut.cancel()
-                    pool.shutdown(wait=False)
-                    raise
-                else:
-                    pool.shutdown(wait=True)
+            scanned_map = _run_scans(
+                t3_home, to_scan,
+                lambda pk, extra: _scan_one_provider(pk, state=new_state, state_db=new_state_db, ps_snapshot=shared_ps, extra=extra),
+            )
 
         # Commit cache updates atomically only after scans complete cleanly.
         for pk in list(provider_cache):

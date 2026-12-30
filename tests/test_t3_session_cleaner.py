@@ -18,6 +18,7 @@ import io
 import json
 import os
 import pty
+import random
 import re
 import select
 import shlex
@@ -33,6 +34,7 @@ import threading
 import time
 import unicodedata
 import unittest
+import uuid
 from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -9166,6 +9168,102 @@ class TestT3SessionCleaner(unittest.TestCase):
         finally:
             conn.close()
         self.assertIn(u_orphan, ids)
+
+    def test_extract_uuids_matches_plain_regex_on_random_text(self):
+        rng = random.Random(7)
+        for _ in range(20000):
+            u = str(uuid.UUID(int=rng.getrandbits(128)))
+            v = str(uuid.UUID(int=rng.getrandbits(128)))
+            parts = [u, v, u[:9], u[9:], v[:8], v[24:], u.upper(), "-", "_", "a", " ", "\u00e9", "0123-4567-"]
+            text = "".join(rng.choice(parts) for _ in range(6))
+            self.assertEqual(mod.extract_uuids(text), set(mod.UUID_RE.findall(text)), text)
+        self.assertEqual(mod.extract_uuids(f"{u} {v}", exclude=(u,)), {v})
+
+    def test_fork_call_falls_back_inline_and_leaves_no_child(self):
+        parent = os.getpid()
+        job = mod._ForkCall(os.getpid)
+        child = job._pid
+        self.assertEqual(job.result(), child)
+        self.assertNotEqual(child, parent)
+
+        def die_in_child():
+            if os.getpid() != parent:
+                os.kill(os.getpid(), signal.SIGKILL)
+            return "inline"
+
+        def raise_in_child():
+            if os.getpid() != parent:
+                raise ValueError("child only")
+            return "inline"
+
+        for fn in (die_in_child, raise_in_child, lambda: threading.Lock() and "inline"):
+            self.assertEqual(mod._ForkCall(fn).result(), "inline")
+
+        slow = mod._ForkCall(lambda: time.sleep(60))
+        slow_pid = slow._pid
+        slow.close()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(slow_pid, 0)
+
+        stop = threading.Event()
+        t = threading.Thread(target=stop.wait)
+        t.start()
+        try:
+            self.assertEqual(mod._ForkCall(os.getpid).result(), parent)
+        finally:
+            stop.set()
+            t.join()
+
+    def test_open_session_dir_in_own_measuring_child_is_not_in_use(self):
+        acp = self.root / "t_own_child" / "antigravity-acp"
+        uid = "33333333-3333-3333-3333-000000000001"
+        spec = {acp: (f"{acp}/", set(), {(5, 7): {uid}})}
+
+        def open_uuids(pid):
+            _, per = mod._darwin_parse_lsof_batch(
+                f"p{pid}\nf3\nD0x5\ni7\nn{acp}/brain/{uid}\n", owner_canon=None, owner_ident=None, check_owner_open=False,
+                profile_specs=spec, need_summaries=False, need_session_handles=True,
+            )
+            return per[acp][0]
+
+        seen = {}
+
+        def scan_one(key, extra):
+            pid = extra["measure_jobs"][0]._pid
+            seen[key] = (pid, open_uuids(pid), open_uuids(1))
+            return []
+
+        mod._run_scans(self.root / "t_own_child", ["antigravity"], scan_one)
+        pid, during, foreign = seen["antigravity"]
+        self.assertEqual((during, foreign), (set(), {uid}))
+        self.assertEqual(open_uuids(pid), {uid}, "a pid reused after the scan must count again")
+
+    def test_premeasured_sessions_match_inline_scan(self):
+        t = self.root / "t_premeasure"
+        acps, del_ids = make_fixture(t, del_sizes=(512, 1024, 2048))
+
+        def rows(jobs):
+            _, reps = mod.build_plan(
+                t, include_superseded=True, include_unknown=True, min_age_hours=0, skip_lsof=True, measure_jobs=jobs,
+            )
+            return [(s.uuid, s.category, s.size_bytes, s.latest_mtime, s.paths) for r in reps for s in r.sessions]
+
+        inline = rows(())
+        real_measure = mod.measure_paths
+        for parts in (1, 2):
+            jobs = mod._fork_antigravity_measure(t, parts)
+            with mock.patch.object(mod, "measure_paths", side_effect=AssertionError("must reuse the children's results")):
+                self.assertEqual(rows(jobs), inline)
+
+        # A session that gained a file after the children listed it is measured again.
+        jobs = mod._fork_antigravity_measure(t, 1)
+        stale = jobs[0].result()
+        (acps[0] / "conversations" / f"{del_ids[0]}.db-wal").write_bytes(b"x" * 77)
+        with mock.patch.object(jobs[0], "result", return_value=stale), \
+                mock.patch.object(mod, "measure_paths", side_effect=real_measure) as spy:
+            sizes = {r[0]: r[2] for r in rows(jobs)}
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(sizes[del_ids[0]], dict((r[0], r[2]) for r in inline)[del_ids[0]] + 77)
 
     def test_darwin_lsof_batch_partial_rc1_stderr_casing_nonascii_and_mmap(self):
         # (1) Multi-target lsof returning rc=1 with empty stderr AND matching stdout must still report open handles.
