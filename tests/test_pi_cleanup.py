@@ -172,6 +172,11 @@ def _add_pi_thread(
 
 class TestPiCleanup(unittest.TestCase):
     def setUp(self) -> None:
+        # This process has already used SQLite, so a forked Pi scan would crash on Apple's Python: active_count() = 2 turns
+        # forking off for in-process main() calls. Tests that run the script itself still fork.
+        no_fork = mock.patch.object(mod.threading, "active_count", return_value=2)
+        no_fork.start()
+        self.addCleanup(no_fork.stop)
         self.tmp = Path(tempfile.mkdtemp(prefix="t3_pi_test_"))
         self.home = self.tmp / "home"
         self.home.mkdir()

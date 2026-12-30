@@ -257,6 +257,11 @@ INSERT INTO summarystore_meta VALUES ('v4_backfill_pending', '1'), ('schema_vers
 """
 
 
+def is_loading_line(out):
+    """True while only the start-up scan notice has been printed, not the dashboard."""
+    return ("正在扫描会话" in out or "Scanning sessions" in out) and "\x1b[?1049h" not in out
+
+
 def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -291,6 +296,9 @@ def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
         return out.decode("utf-8", errors="replace"), matched
 
     captures = [drain(3.0)[0]] if steps else []
+    dashboard_by = time.time() + 10
+    while steps and is_loading_line(captures[0]) and time.time() < dashboard_by and proc.poll() is None:
+        captures[0] += drain(1.0)[0]
     failure = None
     for step, action in enumerate(steps, 1):
         expect = None
@@ -2610,7 +2618,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         (t_v3 / "userdata").mkdir(parents=True)
         (t_v3 / "userdata" / "statev3.sqlite").write_bytes(b"")
         new_script = (
-            "#!/usr/bin/env python3\n"
+            "#!/bin/sh\n"  # the launcher lines may change between releases
+            "''':'\n"
+            'exec python3 "$0" "$@"\n'
+            "'''\n"
             '__version__ = "9.9.9"\n'
             "import sys\n"
             "if '-V' in sys.argv or '--version' in sys.argv:\n"
@@ -9219,6 +9230,71 @@ class TestT3SessionCleaner(unittest.TestCase):
         finally:
             stop.set()
             t.join()
+
+    def test_startup_forks_every_child_before_touching_sqlite(self):
+        """Apple's SQLite crashes in a child forked after the parent has used SQLite."""
+        t = self.root / "t_fork_order"
+        make_fixture(t, del_sizes=(512,))
+        pi_home = self.root / "pi_fork_order"
+        (pi_home / "sessions").mkdir(parents=True)
+        events = []
+        real_connect = sqlite3.connect
+
+        class InlineCall:
+            _pid = 0
+
+            def __init__(self, fn):
+                events.append("fork")
+                self.result = fn
+
+            def close(self):
+                pass
+
+        def connect(*args, **kwargs):
+            events.append("sqlite")
+            return real_connect(*args, **kwargs)
+
+        base = ["--t3-home", str(t), "--pi-home", str(pi_home), "--pi", "deleted", "--enable", "antigravity", "--skip-lsof"]
+        for mode in ("-n", "-i"):
+            events.clear()
+            with mock.patch.dict(os.environ, self.env), mock.patch.object(mod, "_ForkCall", InlineCall), \
+                    mock.patch.object(mod.sqlite3, "connect", connect), \
+                    mock.patch.object(mod, "run_interactive_menu", return_value=0), \
+                    redirect_stdout(io.StringIO()):
+                mod.main([*base, mode])
+            self.assertEqual(events[:4], ["fork"] * 3 + ["sqlite"], mode)
+            self.assertNotIn("fork", events[3:], mode)
+
+    def test_cold_database_is_paged_in_and_a_cached_one_is_not(self):
+        t = self.root / "t_prefetch"
+        make_fixture(t)
+        db = t / "userdata" / "statev2.sqlite"
+        tables = ["orchestration_v2_projection_subagents", "orchestration_v2_projection_run_attempts"]
+        for elapsed, names, expected in ((0.0001, tables, 0), (0.01, tables, 2), (0.01, ["no_such_table"], 0)):
+            pool = mock.Mock()
+            with mock.patch.object(mod.time, "perf_counter", side_effect=[0.0, elapsed]):
+                mod._prefetch_cold_state_db(pool, db, names)
+            self.assertEqual(pool.submit.call_count, expected)
+            for call in pool.submit.call_args_list:
+                call[0][0](*call[0][1:])
+
+    def test_startup_notice_is_wiped_before_the_dashboard_or_an_error(self):
+        t = self.root / "t_notice"
+        make_fixture(t, del_sizes=(512,))
+        cmd = [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "en"]
+        rc, caps = run_pty(cmd, self.env, steps=[b"q"])
+        self.assertEqual(rc, 0)
+        before, _, _ = caps[0].partition("\x1b[?1049h")
+        self.assertIn("Scanning sessions…", before)
+        self.assertIn("\r\x1b[K", before.partition("Scanning sessions…")[2])
+
+        with closing(sqlite3.connect(t / "userdata" / "statev2.sqlite")) as conn:
+            conn.execute("DROP TABLE orchestration_v2_projection_provider_threads")
+            conn.commit()
+        rc, caps = run_pty(cmd, self.env)
+        self.assertEqual(rc, 2)
+        out = "".join(caps)
+        self.assertLess(out.index("\r\x1b[K"), out.index("ERROR"))
 
     def test_open_session_dir_in_own_measuring_child_is_not_in_use(self):
         acp = self.root / "t_own_child" / "antigravity-acp"
