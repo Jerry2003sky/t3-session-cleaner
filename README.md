@@ -4,7 +4,7 @@
 
 **Safely preview, select, and clean orphaned Antigravity, Claude Code, and Pi sessions left behind by T3 Code — locally or over SSH** *(macOS & Linux)*.
 
-[![Release](https://img.shields.io/badge/release-v0.9.0-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
+[![Release](https://img.shields.io/badge/release-v0.9.1-blue)](https://github.com/Jerry2003sky/t3-session-cleaner/releases)
 [![CI](https://github.com/Jerry2003sky/t3-session-cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerry2003sky/t3-session-cleaner/actions/workflows/ci.yml)
 [![macOS 15+ & Linux](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Linux-111318)](#quick-start)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#quick-start)
