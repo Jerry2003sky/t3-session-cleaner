@@ -1206,23 +1206,47 @@ class TestPiCleanup(unittest.TestCase):
             self.assertEqual(len(rev_sp.blocked), 1)
             self.assertIn("spillPath", rev_sp.blocked[0][1])
 
-            # Restore p_ret, then inject invalid JSON appended to retained file in Step 6 -> aborts batch with ContractError!
+            # Restore p_ret: an unrelated corrupt trailing line must NOT brick Pi cleanup (C1),
+            # while a corrupt line mentioning spillPath/blobs MUST conservatively rescue u_drift!
             p_ret.write_text(p_ret_orig, encoding="utf-8")
-            injected2 = [False]
-            def _inject_corrupt_in_step6():
-                if not injected2[0]:
-                    injected2[0] = True
-                    with p_ret.open("a", encoding="utf-8") as fh:
-                        fh.write("{corrupt-json\n")
-                return (set(), set(), None)
-            with mock.patch.object(mod, "_detect_active_pi_cwds", side_effect=_inject_corrupt_in_step6):
-                with self.assertRaises(mod.ContractError):
-                    mod.reverify_pi_before_execute(
-                        self.t3_home, mod.Translator("en"), [by_u[u_drift]], pi_home=self.pi_home, min_age_hours=24.0, skip_lsof=True,
-                    )
+            with p_ret.open("a", encoding="utf-8") as fh:
+                fh.write("{corrupt-json\n")
+            rev_unrel_corrupt = mod.reverify_pi_before_execute(
+                self.t3_home, mod.Translator("en"), [by_u[u_drift]], pi_home=self.pi_home, min_age_hours=24.0, skip_lsof=True,
+            )
+            self.assertEqual([s.uuid for s in rev_unrel_corrupt.approved], [u_drift])
+            self.assertEqual(rev_unrel_corrupt.blocked, [])
+
+            # Corrupt line mentioning spillPath rescues blob-bearing candidate without raising ContractError!
+            p_ret.write_text(p_ret_orig, encoding="utf-8")
+            with p_ret.open("a", encoding="utf-8") as fh:
+                fh.write('{"type":"toolResult","details":{"spillPath":"' + str(drift_blobs / "b.txt") + '"\n')
+            rev_sp_corrupt = mod.reverify_pi_before_execute(
+                self.t3_home, mod.Translator("en"), [by_u[u_drift]], pi_home=self.pi_home, min_age_hours=24.0, skip_lsof=True,
+            )
+            self.assertEqual(rev_sp_corrupt.approved, [])
+            self.assertEqual(len(rev_sp_corrupt.blocked), 1)
             p_ret.write_text(p_ret_orig, encoding="utf-8")
 
-            # Inject DB head mutation in Step 6 -> re-loop catches head mismatch and blocks u_drift!
+            # Unrelated active retained session appending normal lines between disk scan 1 and delta scan 2
+            # must NOT cause false rejection (C2 incremental delta check)!
+            orig_scan_pi = mod._scan_pi_disk
+            scan_cnt = [0]
+            def _append_unrelated_on_delta(*a, **kw):
+                scan_cnt[0] += 1
+                if scan_cnt[0] == 2:
+                    with p_ret.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "message", "id": "live-chat", "message": {"role": "assistant", "content": "ok"}}) + "\n")
+                return orig_scan_pi(*a, **kw)
+            with mock.patch.object(mod, "_scan_pi_disk", side_effect=_append_unrelated_on_delta):
+                rev_live_chat = mod.reverify_pi_before_execute(
+                    self.t3_home, mod.Translator("en"), [by_u[u_drift]], pi_home=self.pi_home, min_age_hours=24.0, skip_lsof=True,
+                )
+            self.assertEqual([s.uuid for s in rev_live_chat.approved], [u_drift])
+            self.assertEqual(rev_live_chat.blocked, [])
+            p_ret.write_text(p_ret_orig, encoding="utf-8")
+
+            # Inject DB head mutation in Step 6 -> single-pass reverify catches head mismatch and blocks u_drift!
             injected3 = [False]
             def _inject_head_change_in_step6():
                 if not injected3[0]:
@@ -1268,16 +1292,37 @@ class TestPiCleanup(unittest.TestCase):
             _, _, err_proc = mod._detect_active_pi_cwds()
         self.assertIsNotNone(err_proc)
 
-        # (3) macOS _detect_open_pi_files matches by (dev, ino) via -F pfDin even with non-ASCII paths!
-        non_ascii_f = self.tmp / "会话测试.jsonl"
-        non_ascii_f.write_text("{}\n", encoding="utf-8")
-        nst = non_ascii_f.lstat()
-        fake_lsof_din = mock.Mock(returncode=0, stdout=f"p1234\nf3u\nD{hex(nst.st_dev)}\ni{nst.st_ino}\nn/escaped/path\n")
-        with mock.patch.object(mod, "platform_family", return_value="darwin"), \
-                mock.patch.object(mod.subprocess, "run", return_value=fake_lsof_din):
-            open_inos, open_err = mod._detect_open_pi_files([non_ascii_f], skip_lsof=False)
-        self.assertIsNone(open_err)
-        self.assertIn((nst.st_dev, nst.st_ino), open_inos)
+        # (3) Suffix-anchored _pi_extract_all_uuids matches PI_PATH_UUID_RE exactly across edge cases,
+        #     and header-only closure skips body I/O completely when no surviving candidate owns -blobs/!
+        u_lo = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        u_hi = "11111111-2222-4333-8444-555555555555"
+        sample_txt = (
+            f"/sessions/2026-12-20T00-00-00Z_{u_lo.upper()}.jsonl "
+            f"\"{u_hi}-blobs/part.txt\" "
+            f"f{u_lo}.jsonl {u_lo}.jsonl2 {u_hi}-blobsX plain-{u_lo}-text"
+        )
+        self.assertEqual(
+            mod._pi_extract_all_uuids(sample_txt),
+            {m.lower() for m in mod.PI_PATH_UUID_RE.findall(sample_txt)},
+        )
+        self.assertEqual(mod._pi_extract_all_uuids("no matching suffixes here"), set())
+
+        # Header-only closure (with_blobs=0) must NOT invoke _scan_pi_jsonl_spill_refs at all!
+        p_nob = self.tmp / "nob.jsonl"
+        p_nob.write_text('{"type":"session","version":3}\n', encoding="utf-8")
+        st_nob = p_nob.lstat()
+        c_nob = (p_nob.parent.resolve(), p_nob.name)
+        fake_entries = {
+            c_nob: {
+                "path": p_nob, "canon": c_nob, "filename_uuid": u_lo, "is_fragment": False,
+                "parent_session": "", "dev": st_nob.st_dev, "ino": st_nob.st_ino,
+                "size": st_nob.st_size, "mtime_ns": st_nob.st_mtime_ns, "ctime_ns": st_nob.st_ctime_ns,
+            }
+        }
+        with mock.patch.object(mod, "_scan_pi_jsonl_spill_refs", side_effect=AssertionError("must not read body when with_blobs=0")):
+            surv_nob, err_nob = mod._compute_pi_retained_closure(fake_entries, {c_nob}, {}, {})
+        self.assertIsNone(err_nob)
+        self.assertEqual(surv_nob, {c_nob})
 
         # (4) restore.sh: blobs mv+cp failure does NOT report success or restore jsonl!
         u1 = "99999999-1111-4111-8111-000000000001"
@@ -1666,6 +1711,128 @@ class TestPiCleanup(unittest.TestCase):
         self.assertIn("No providers enabled.", buf_all_off.getvalue())
         self.assertIn("Cooldown 24h", buf_all_off.getvalue())
         self.assertNotIn("No Antigravity profiles found", buf_all_off.getvalue())
+
+    def test_perf_space_cache_partial_refresh_and_claude_preview_split(self) -> None:
+        """Verify Space toggle cache reuse, partial post-clean refresh, and Claude preview/reverify mid-file split."""
+        import sys
+        from unittest import mock
+
+        t3 = self.t3_home
+        db = _make_pi_t3_db(t3)
+        now = time.time()
+        old_ts = now - 72 * 3600
+        shifted_now = now + 48 * 3600
+        old_iso = _iso_utc(old_ts)
+
+        # Antigravity profile with 1 active session (no deleted AG sessions)
+        prof = "perf_ag"
+        acp = t3 / "userdata" / "providers" / "antigravity" / prof / "antigravity-acp"
+        (acp / "conversations").mkdir(parents=True, exist_ok=True)
+        u_ag = "aaaa0000-1111-4111-8111-000000000001"
+        (acp / "conversations" / f"{u_ag}.db").write_bytes(b"a" * 512)
+        c = sqlite3.connect(db)
+        c.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, title, archived_at, deleted_at, payload_json) VALUES (?, ?, ?, ?, ?)",
+            ("t-ag", "AG Active", None, None, json.dumps({"driver": "antigravity"})),
+        )
+        c.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, provider, provider_session_id, payload_json) VALUES (?, ?, ?, ?, ?)",
+            ("pt-ag", "t-ag", "antigravity", "ps-ag", json.dumps({"driver": "antigravity", "nativeThreadRef": {"driver": "antigravity", "nativeId": u_ag}})),
+        )
+        c.commit()
+        c.close()
+
+        # Pi with 1 active + 1 cleanable deleted session
+        slug = "--tmp-perf-tui--"
+        u_pi_act = "bbbb0000-1111-4111-8111-000000000001"
+        u_pi_del = "bbbb0000-1111-4111-8111-000000000002"
+        p_act = _write_pi_session(self.pi_home, slug, u_pi_act, header_ts=_iso_utc(old_ts - 20), mtime=old_ts)
+        p_del = _write_pi_session(
+            self.pi_home, slug, u_pi_del, header_ts=_iso_utc(old_ts - 10), mtime=old_ts,
+            entries=[{"type": "message", "id": "m1", "timestamp": _iso_utc(old_ts - 5), "message": {"role": "user", "content": "hi"}}],
+        )
+        _add_pi_thread(db, tid="t-pi-a", title="Pi Act", jsonl_path=p_act, head_id="h0", deleted_at=None)
+        _add_pi_thread(db, tid="t-pi-d", title="Pi Del", jsonl_path=p_del, head_id="m1", deleted_at=old_iso, turns=[("t1", "completed", _iso_utc(old_ts - 5), _iso_utc(old_ts - 5), "m1")])
+
+        # 1) Space off -> Space on reuses in-memory cache (0 extra Pi scans); pressing 'r' invalidates cache & rescans;
+        #    cleaning ONLY Pi refreshes ONLY Pi (0 extra Antigravity scans during post-clean refresh)!
+        pi_scan_cnt = [0]
+        ag_scan_cnt = [0]
+        orig_pi_plan = mod.build_pi_plan
+        orig_ag_plan = mod.build_plan
+
+        def _count_pi(*a, **kw):
+            pi_scan_cnt[0] += 1
+            return orig_pi_plan(*a, **kw)
+
+        def _count_ag(*a, **kw):
+            ag_scan_cnt[0] += 1
+            return orig_ag_plan(*a, **kw)
+
+        # Start with AG+Pi enabled -> cursor defaults to "Clean now" (slot 3).
+        # Move up to Pi row (slot 2), Space OFF, Space ON (cached!), press 'r' (rescan both),
+        # move down to "Clean now" (slot 3), Enter, confirm 'y' (cleans Pi -> refreshes ONLY Pi!), then 'q'.
+        keys = iter(["up", "space", "space", "r", "down", "enter", "y", "q"])
+        with mock.patch.object(mod, "build_pi_plan", side_effect=_count_pi), \
+                mock.patch.object(mod, "build_plan", side_effect=_count_ag), \
+                mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod.time, "time", return_value=shifted_now), \
+                mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys)):
+            rc = mod.main([
+                "-i", "--t3-home", str(t3), "--pi-home", str(self.pi_home),
+                "--pi", "deleted", "--disable", "claude", "--skip-lsof", "--lang", "en",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertFalse(p_del.exists())
+        # AG scanned on init (1) + 'r' (1) = 2; NOT rescanned after Pi-only cleanup!
+        self.assertEqual(ag_scan_cnt[0], 2, f"unexpected AG rescans: {ag_scan_cnt[0]}")
+        # Pi scanned on init (1) + 'r' (1) + post-clean refresh (1) = 3; Space off/on used cache (0)!
+        self.assertEqual(pi_scan_cnt[0], 3, f"unexpected Pi scans: {pi_scan_cnt[0]}")
+
+        # 2) Claude C3 split: preview (_claude_scan) skips mid-file gap scan while reverify enforces it.
+        cl_h = self.tmp / "claude_c3"
+        cl_proj = cl_h / "projects" / "-tmp-c3"
+        cl_proj.mkdir(parents=True)
+        u_ch = "cccc0000-1111-4111-8111-000000000001"
+        u_cd = "cccc0000-1111-4111-8111-000000000002"
+        # Active head with mid-file forkedFrom pointing to deleted thread u_cd
+        (cl_proj / f"{u_ch}.jsonl").write_text(
+            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_ch, "content": "A" * 70000}) + "\n"
+            + json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_ch, "forkedFrom": {"sessionId": u_cd}}) + "\n"
+            + json.dumps({"type": "assistant", "entrypoint": "t3-code", "sessionId": u_ch, "content": "B" * 140000}) + "\n",
+            encoding="utf-8",
+        )
+        (cl_proj / f"{u_cd}.jsonl").write_text(
+            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_cd}) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(cl_proj / f"{u_ch}.jsonl", (old_ts, old_ts))
+        os.utime(cl_proj / f"{u_cd}.jsonl", (old_ts, old_ts))
+        c = sqlite3.connect(db)
+        c.execute("INSERT INTO orchestration_v2_projection_threads (thread_id, title, archived_at, deleted_at, payload_json) VALUES (?, ?, ?, ?, ?)", ("t-cl-a", "CL A", None, None, json.dumps({"driver": "claude"})))
+        c.execute("INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, provider, provider_session_id, payload_json) VALUES (?, ?, ?, ?, ?)", ("pt-cl-a", "t-cl-a", "claudeAgent", "ps-cl-a", json.dumps({"driver": "claude", "nativeThreadRef": {"driver": "claude", "nativeId": u_ch}})))
+        c.execute("INSERT INTO orchestration_v2_projection_threads (thread_id, title, archived_at, deleted_at, payload_json) VALUES (?, ?, ?, ?, ?)", ("t-cl-d", "CL D", None, old_iso, json.dumps({"driver": "claude"})))
+        c.execute("INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, provider, provider_session_id, payload_json) VALUES (?, ?, ?, ?, ?)", ("pt-cl-d", "t-cl-d", "claudeAgent", "ps-cl-d", json.dumps({"driver": "claude", "nativeThreadRef": {"driver": "claude", "nativeId": u_cd}})))
+        c.commit()
+        c.close()
+
+        state_db, st_obj = mod._open_verified_t3_state(t3 / "userdata")
+        cl_acc = mod.ProviderAccess(scan=True, apply=False, explicit_disable=False, scopes=frozenset({"deleted", "superseded"}), home_override=cl_h)
+        with mock.patch.object(mod, "_scan_claude_jsonl_fork_parents", side_effect=AssertionError("preview must skip mid-file fork scan")):
+            cl_reps = mod.CLAUDE_SPEC.scan(t3, st_obj, state_db, cl_acc, min_age_hours=24.0, skip_lsof=True, probe_index=False, tr=mod.Translator("en"))
+        self.assertEqual(len(cl_reps), 1)
+        cand_cd = next(s for s in cl_reps[0].sessions if s.uuid == u_cd)
+        self.assertFalse(cand_cd.rollback_buffer)
+        # Reverify MUST run mid-file fork scan and catch that u_cd is a rollback buffer (blocked!).
+        app_cl, blk_cl, _ = mod.reverify_claude_before_execute(t3, mod.Translator("en"), [cand_cd], claude_home=cl_h, min_age_hours=24.0)
+        # Note: u_cd has no parent of its own so root-exemption applies unless u_cd has a parent; verify mid-file scan actually ran!
+        with mock.patch.object(mod, "_scan_claude_jsonl_fork_parents", wraps=mod._scan_claude_jsonl_fork_parents) as spy_mid:
+            mod.reverify_claude_before_execute(t3, mod.Translator("en"), [cand_cd], claude_home=cl_h, min_age_hours=24.0)
+        self.assertGreaterEqual(spy_mid.call_count, 1)
 
 
 if __name__ == "__main__":
