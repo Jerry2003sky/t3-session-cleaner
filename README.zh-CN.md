@@ -68,7 +68,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 在主面板打开「自动清理…」，选好运行周期并通过相同的**范围抽屉**配置各 Provider 后开启即可后台按时运行：
 
 - **运行时间** — 每天固定时间（默认 12:00），或从 0 点起每 1 / 3 / 6 / 12 小时一次。
-- **清理范围** — 默认仅开启 Antigravity `已删对话` + `失效索引` 与 12 小时冷静期（可选无视，Claude 压缩旧代与 Pi 仍固定遵守 6 小时下限）。开启 Claude 或 Pi 时会将解析后的 `--claude-home` / `--pi-home` 固化到定时任务；`agy` 正在运行的 Profile 会将索引清理延后到下次。
+- **清理范围** — 默认仅开启 Antigravity `已删对话` + `失效索引` 与 12 小时冷静期（可选无视，Claude 压缩旧代、Pi，以及存活探测失败时的 Claude 已删会话仍固定遵守 6 小时下限）。开启 Claude 或 Pi 时会将解析后的 `--claude-home` / `--pi-home` 固化到定时任务；`agy` 正在运行的 Profile 会将索引清理延后到下次。
 - **安全检查不变** — 整体检查未通过时完全不写入，单项失败只跳过该项，无可清项时不往废纸篓放空包；可用 `--schedule status` 查看上次结果。
 - **仍需自行清空废纸篓** — 文件仅移入废纸篓，清空后才释放空间。
 
@@ -136,7 +136,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 
 ### 核心安全保障
 
-- **默认保守保护** — 自动保护活跃/归档对话、嵌套子代理与 `/swarm` worker、进行中的 handoff/transfer/outbox 任务、打开文件句柄及 **12 小时冷静期**（可按 `c` 开关或用 `--min-age` 调整）。`agy` 运行中（或无法确认）时，12 小时内动过的旧版与未关联 Antigravity 会话一律保留，即使已关闭冷静期；Claude 压缩旧代与 Pi 已删会话始终至少等待 6 小时。
+- **默认保守保护** — 自动保护活跃/归档对话、嵌套子代理与 `/swarm` worker、进行中的 handoff/transfer/outbox 任务、打开文件句柄及 **12 小时冷静期**（可按 `c` 开关或用 `--min-age` 调整）。`agy` 运行中（或无法确认）时，12 小时内动过的旧版与未关联 Antigravity 会话一律保留，即使已关闭冷静期；Claude 压缩旧代与 Pi 已删会话始终至少等待 6 小时，存活探测失败时的 Claude 已删会话同样如此。
 - **Fail-Closed 契约与复检** — 遇到未知数据库结构（如 `statev3.sqlite`）直接拒跑，活跃白名单 0 命中时触发熔断，且动手前实时复查数据库状态、属主、冷静期与占用句柄。
 - **单包进废纸篓，失败自动回滚** — 每次清理打包为单个时间戳目录移入系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash`），内含 `manifest.json` 与防冲突 `restore.sh`；出错或按 `Ctrl-C` 自动回滚。
 - **支持不退出 T3 安全清索引** — 仅当目标 Profile 无活跃 `agy` 进程或索引文件句柄（且通过 `server-owner.sqlite` 验证同 PID namespace 进程可见性）时才改写 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，改库前必先将完整 WAL 合并快照（含原 `.pb`）与 `restore.sh` 备份进废纸篓。

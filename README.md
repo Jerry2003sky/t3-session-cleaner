@@ -68,7 +68,7 @@ Run `t3-session-cleaner` in a terminal (at least 74×20; colors adapt to light o
 Open **Auto clean…** from the dashboard, choose a schedule, configure each provider with the same **Scope Drawer**, and turn it on:
 
 - **Schedule** — daily at a fixed time (12:00 by default), or every 1 / 3 / 6 / 12 hours from midnight.
-- **Scope** — defaults to Antigravity `Deleted` + `Stale index` with a 12h cooldown (can be ignored; a fixed 6h floor still applies to Claude compaction forks and Pi). Enabling Claude or Pi pins its resolved `--claude-home` / `--pi-home` into the scheduled job; busy `agy` profiles defer index pruning to the next run.
+- **Scope** — defaults to Antigravity `Deleted` + `Stale index` with a 12h cooldown (can be ignored; a fixed 6h floor still applies to Claude compaction forks, Pi, and deleted Claude sessions when live probing fails). Enabling Claude or Pi pins its resolved `--claude-home` / `--pi-home` into the scheduled job; busy `agy` profiles defer index pruning to the next run.
 - **Same safety checks** — overall check failures abort without writing; single-item failures skip only that item; empty runs never leave an empty Trash bundle. Check `--schedule status` for the last outcome.
 - **Trash still needs emptying** — files move to Trash; empty it to reclaim disk space.
 
@@ -136,7 +136,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 
 ### Core Protections
 
-- **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open handles, and a **12h cooldown** (press `c` or pass `--min-age` to change it). While `agy` is running (or cannot be ruled out), superseded and unlinked Antigravity sessions touched within 12 hours are always kept, even with the cooldown off; Claude compaction forks and deleted Pi sessions always wait at least 6 hours.
+- **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open handles, and a **12h cooldown** (press `c` or pass `--min-age` to change it). While `agy` is running (or cannot be ruled out), superseded and unlinked Antigravity sessions touched within 12 hours are always kept, even with the cooldown off; Claude compaction forks and deleted Pi sessions always wait at least 6 hours, as do deleted Claude sessions when live probing fails.
 - **Fail-closed verification** — refuses to run on unknown T3 schemas (e.g. `statev3.sqlite`), aborts if zero active sessions match (circuit breaker), and re-verifies DB state, ownership, cooldown, and handles right before writing.
 - **One-bundle Trash & auto-rollback** — moves cleaned files into a single timestamped folder in system Trash (macOS Trash or Linux `~/.local/share/Trash`) with `manifest.json` and a conflict-safe `restore.sh`; errors or `Ctrl-C` automatically roll back.
 - **Safe live-T3 index pruning** — prunes `conversation_summaries.db` and `jetbox_summaries_proto.pb` while T3 Code stays open only when the target profile has no active `agy` process or open index handles (with PID-namespace visibility verified via `server-owner.sqlite`), backing up a WAL-merged snapshot + original `.pb` + `restore.sh` to Trash first.

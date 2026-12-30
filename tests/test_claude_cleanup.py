@@ -449,6 +449,40 @@ class TestClaudeCleanup(unittest.TestCase):
                 mod._reapply_reports_cooldown([off], mod.DEFAULT_MIN_AGE_HOURS, time.time())
                 self.assertEqual((rows(on), rows(off)), (want_off, want_on))
 
+    def test_probe_failure_keeps_deleted_session_whose_deletion_time_is_unknown(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        proj = self.claude_home / "projects" / "-tmp-demo-repo"
+        live, gone = (f"77777777-0000-4000-8000-00000000000{i}" for i in range(2))
+        old = time.time() - 72 * 3600
+        _add_claude_thread(db, tid="t-live", title="Live", head_uid=live, attempts=[live])
+        _add_claude_thread(db, tid="t-gone", title="Gone", head_uid=gone, attempts=[gone], deleted_at="not-a-time")
+        for uid in (live, gone):
+            _write_jsonl(proj / f"{uid}.jsonl", sid=uid, title="T", mtime=old)
+        companion = proj / gone
+        companion.mkdir()
+        os.utime(companion, (old, old))
+
+        def scan(probe_err: "str | None") -> mod.SessionRecord:
+            with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), probe_err)):
+                rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0)
+            assert rep is not None
+            return next(s for s in rep.sessions if s.uuid == gone)
+
+        blocked_rec = scan("ps failed")
+        self.assertEqual((blocked_rec.hard_block_reason, blocked_rec.selected), ("claude_cooldown", False))
+
+        # The probe can also start failing after the preview, at either of the two checks before the move.
+        for probes in ([(set(), "ps failed")] * 2, [(set(), None), (set(), "ps failed")], [(set(), None)] * 2):
+            with self.subTest(probes=probes):
+                rec = scan(None)
+                self.assertTrue(rec.selected)
+                with mock.patch.object(mod, "_detect_live_claude_sessions", side_effect=probes):
+                    approved, blocked, _ = mod.reverify_claude_before_execute(
+                        self.t3_home, mod.Translator("en"), [rec], claude_home=self.claude_home, min_age_hours=0.0,
+                    )
+                probe_ok = probes[-1][1] is None
+                self.assertEqual((len(approved), len(blocked)), (1, 0) if probe_ok else (0, 1))
+
     def test_claude_companions_trash_bundle_symlink_and_restore(self) -> None:
         db = _make_empty_t3_db(self.t3_home)
         old = time.time() - 72 * 3600

@@ -293,7 +293,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_deleted": "保留压缩旧代",
         "auto_claude_desc_all": "已删对话与压缩旧代",
         "scope_claude_del_desc": "清理 T3 产生的已删 Claude 对话及历史 attempt",
-        "scope_claude_super_desc": "活跃线程压缩旧代（留近 1 代缓冲，固定 6h；勾选页按 b 查看缓冲）",
+        "scope_claude_super_desc": "活跃线程压缩旧代（留近 1 代缓冲，至少 6h；勾选页按 b 查看缓冲）",
         "auto_dirty": "有未保存的修改",
         "auto_save_on": "开启自动清理",
         "auto_save": "保存修改",
@@ -615,9 +615,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_not_scanned": "未扫描",
         "drawer_disabled_hint": "当前未启用；勾选后按 Enter 启用，或返回按 Space 恢复上次范围。",
         "drawer_enable_hint": "按 Enter 启用此 Provider 并应用所选范围。",
-        "drawer_desc_agy_del": "超过冷静期的已删对话；取消勾选此项可仅清理失效索引",
+        "drawer_desc_agy_del": "T3 已删对话（受冷静期约束）；取消勾选此项可仅清理失效索引",
         "drawer_desc_agy_idx": "清理既有失效索引（agy 运行时跳过）；不勾选时清会话仍同步对应行",
-        "drawer_desc_pi_del": "纯 T3 已删对话（固定 6h 保护；旧版为 T3 回滚目标永久受保护）",
+        "drawer_desc_pi_del": "纯 T3 已删对话（至少保护 6h；旧版为 T3 回滚目标永久受保护）",
         "drawer_ready_stat": "就绪 {n}",
         "drawer_cool_stat": "冷静期 {n}",
         "drawer_guard_stat": "6h 保护 {n}",
@@ -632,6 +632,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_prov_cli_disabled": "{name} 已由命令行参数停用，无法在当前会话启用。",
         "cli_all_disabled": "未启用任何 Provider。",
         "notice_remote_prov_temp": "远程会话：Provider 设置仅本次生效（不写入远端配置）。",
+        "notice_cooldown_unsaved": "冷静期设置未能保存，仅本次生效。",
         "notice_remote_cooldown_temp": "远程会话：冷静期设置仅本次生效（不写入远端配置）。",
         "v_confirm_idx_extra": "另清理 {n} 条既有失效索引（先备份至废纸篓）",
         "v_confirm_prov_sum": "{name}：{n} 项 · {sz}",
@@ -713,7 +714,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_deleted": "Keeps old compaction forks",
         "auto_claude_desc_all": "Deleted chats and old forks",
         "scope_claude_del_desc": "Clean T3-created deleted Claude chats & historical attempts",
-        "scope_claude_super_desc": "Live-thread compaction forks (K=1 buffer, fixed 6h; press b in Select to inspect)",
+        "scope_claude_super_desc": "Live-thread compaction forks (K=1 buffer, 6h floor; press b in Select to inspect)",
         "auto_dirty": "Unsaved changes",
         "auto_save_on": "Turn on auto clean",
         "auto_save": "Save changes",
@@ -1035,12 +1036,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_not_scanned": "Not scanned",
         "drawer_disabled_hint": "Off: pick scopes + Enter, or go back and press Space to restore.",
         "drawer_enable_hint": "Press Enter to enable this provider with selected scopes.",
-        "drawer_desc_agy_del": "Deleted threads past cooldown; turn off for index-only prune",
+        "drawer_desc_agy_del": "Deleted threads, cooldown applies; turn off for index-only prune",
         "drawer_desc_agy_idx": "Prune stale index rows (skipped if agy runs); session cleanup still syncs matching rows",
         "drawer_desc_pi_del": "Pure T3 deleted chats (6h floor; superseded Pi files are protected rollback targets)",
         "drawer_ready_stat": "{n} ready",
         "drawer_cool_stat": "{n} cooldown",
-        "drawer_guard_stat": "{n} in 6h guard",
+        "drawer_guard_stat": "{n} guarded",
         "drawer_busy_stat": "{n} busy",
         "drawer_none_stat": "0 items",
         "drawer_empty_warn": "No scopes selected; press Enter to disable this provider.",
@@ -1052,6 +1053,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_prov_cli_disabled": "{name} was disabled by CLI flag and cannot be enabled in this session.",
         "cli_all_disabled": "No providers enabled.",
         "notice_remote_prov_temp": "Remote session: provider changes apply to this run only.",
+        "notice_cooldown_unsaved": "Could not save the cooldown setting; it applies to this run only.",
         "notice_remote_cooldown_temp": "Remote session: cooldown toggle applies to this run only.",
         "v_confirm_idx_extra": "Also prune {n} pre-existing stale index row(s) (backed up)",
         "v_confirm_prov_sum": "{name}: {n} item(s) · {sz}",
@@ -1090,9 +1092,9 @@ def _load_config_dict() -> Dict[str, object]:
     return {}
 
 
-def _save_config_update(key: str, val: object) -> None:
+def _save_config_update(key: str, val: object) -> bool:
     if _REMOTE_SSH_ACTIVE:
-        return
+        return False
     cfg = config_file_path()
     tmp_path: Optional[Path] = None
     try:
@@ -1107,12 +1109,14 @@ def _save_config_update(key: str, val: object) -> None:
                 fh.write(json.dumps(data) + "\n")
             os.replace(tmp_path, cfg)
             tmp_path = None
+        return True
     except OSError:
         if tmp_path is not None:
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
+        return False
 
 
 def load_saved_lang() -> str:
@@ -1214,9 +1218,9 @@ def load_saved_tui_cooldown() -> bool:
     return _REMOTE_SSH_ACTIVE or _load_config_dict().get("tui_cooldown") is not False
 
 
-def save_tui_cooldown(enabled: bool) -> None:
-    """Persist TUI cooldown on/off toggle to config.json (no-op in remote SSH sessions)."""
-    _save_config_update("tui_cooldown", enabled)
+def save_tui_cooldown(enabled: bool) -> bool:
+    """Persist TUI cooldown on/off toggle to config.json; False when not saved (always in remote SSH sessions)."""
+    return _save_config_update("tui_cooldown", enabled)
 
 
 class Translator:
@@ -6570,11 +6574,11 @@ def build_claude_plan(
                 paths.extend(_claude_companion_dirs(resolved_home, info["proj_dir"], uid, root_dev))
             size_bytes, latest_mtime = measure_paths(paths)
             # Enforce 6h guard floor when live-session probe failed (using max(mtime, deleted_at)) or on rollback buffers.
-            probe_ref_ts = latest_mtime if d_ts is None else max(latest_mtime, d_ts)
-            probe_guard_block = probe_err is not None and (now - probe_ref_ts) < CLAUDE_GUARD_SECS
+            # An unparseable deleted_at gives no proof of age, so it stays blocked until the probe works again.
+            cd_ref_ts = None if d_ts is None else max(latest_mtime, d_ts)
+            probe_guard_block = probe_err is not None and (cd_ref_ts is None or (now - cd_ref_ts) < CLAUDE_GUARD_SECS)
             buf_guard_block = is_buf and (now - latest_mtime) < CLAUDE_GUARD_SECS
             cooldown_block = probe_guard_block or buf_guard_block
-            cd_ref_ts = None if d_ts is None else max(latest_mtime, d_ts)
             too_recent = min_age_secs > 0 and (cd_ref_ts is None or (now - cd_ref_ts) < min_age_secs)
             eligible = ("DELETED" in allowed_cats) and not is_buf
             skip_reason = (
@@ -6820,6 +6824,7 @@ def reverify_claude_before_execute(
         for item in verified:
             s, cur, jp = item
             reason = ""
+            d_ts2 = st2.claude_deleted_timestamps.get(s.uuid)
             if unparsed_new_head:
                 reason = tr("rev_modified")
             elif s.uuid in active2 or (cur.category == "DELETED" and s.uuid not in st2.claude_deleted_uuids):
@@ -6831,7 +6836,7 @@ def reverify_claude_before_execute(
             elif (
                 cur.category == "DELETED"
                 and probe_err2 is not None
-                and (now2 - max(cur.latest_mtime, st2.claude_deleted_timestamps.get(s.uuid) or 0.0)) < CLAUDE_GUARD_SECS
+                and (d_ts2 is None or (now2 - max(cur.latest_mtime, d_ts2)) < CLAUDE_GUARD_SECS)
             ):
                 reason = tr("rev_claude_guard")
             elif s.uuid not in ref_uids and any(p.suffix != ".jsonl" for p in cur.paths):
@@ -12599,8 +12604,8 @@ def run_interactive_menu(
                 snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
                 if is_remote_ssh_session():
                     status_notice = ("info", tr("notice_remote_cooldown_temp"))
-                elif not args.min_age_explicit:
-                    save_tui_cooldown(cooldown_on)
+                elif not args.min_age_explicit and not save_tui_cooldown(cooldown_on):
+                    status_notice = ("warn", tr("notice_cooldown_unsaved"))
                 continue
             if k == "r":
                 try:

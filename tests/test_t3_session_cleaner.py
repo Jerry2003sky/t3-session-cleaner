@@ -10045,6 +10045,17 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIs(json.loads(cfg.read_text(encoding="utf-8"))["tui_cooldown"], False)
 
+        # A failed save is reported: the toggle still works now but will not survive a restart.
+        lock = cfg.with_suffix(".lock")
+        lock.unlink()
+        lock.mkdir()
+        rc, caps = run_pty(cmd + ["--lang", "zh"], env, cols=74, rows=20, steps=[(b"c", "未能保存，仅本次生效"), b"q"])
+        lock.rmdir()
+        self.assertEqual(rc, 0)
+        self.assertIn("冷静期 12h", last(caps[1]))
+        self.assertBoxAligned(caps[1], 74, "cooldown-unsaved")
+        self.assertIs(json.loads(cfg.read_text(encoding="utf-8"))["tui_cooldown"], False)
+
         # The saved toggle is TUI-only, and an explicit --min-age (even the default value) wins without being saved.
         res = subprocess.run(cmd + ["-n", "--no-color", "--lang", "en"], env=env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -10103,7 +10114,7 @@ class TestT3SessionCleaner(unittest.TestCase):
 
         for lang, texts in (
             ("zh", ("就绪 1 · 冷静期 1 · 6h 保护 1 · 占用 1", "冷静期 1 · 占用 1")),
-            ("en", ("1 ready · 1 cooldown · 1 in 6h guard · 1 busy", "1 cooldown · 1 busy")),
+            ("en", ("1 ready · 1 cooldown · 1 guarded · 1 busy", "1 cooldown · 1 busy")),
         ):
             tr = mod.Translator(lang)
             for spec, scope, rows, want in (
