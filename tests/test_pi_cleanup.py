@@ -2197,6 +2197,56 @@ class TestPiCleanup(unittest.TestCase):
             p_par.write_bytes(p_par_bak)
             os.utime(p_par, (old_ts, old_ts))
 
+            # 7d) Parent symlink switches from A to already-cached B right after _verify_pi_candidate_full -> blocked!
+            dir_a = self.tmp / "pdir_a"
+            dir_b = self.tmp / "pdir_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            pa_file = dir_a / "parent.jsonl"
+            pb_file = dir_b / "parent.jsonl"
+            pa_file.write_text(
+                json.dumps({"type": "session", "version": 3, "id": u_par, "timestamp": _iso_utc(old_ts - 20)}) + "\n"
+                + json.dumps({"type": "message", "id": "pm-sym", "timestamp": _iso_utc(old_ts - 15), "message": {"role": "user", "content": "a"}}) + "\n",
+                encoding="utf-8",
+            )
+            pb_file.write_text(
+                json.dumps({"type": "session", "version": 3, "id": u_par, "timestamp": _iso_utc(old_ts - 20)}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(pa_file, (old_ts, old_ts))
+            os.utime(pb_file, (old_ts, old_ts))
+            pdir_link = self.tmp / "pdir_link"
+            pdir_link.symlink_to(dir_a)
+            u_c_b = "eeee0000-1111-4111-8111-000000000005"
+            u_c_a = "eeee0000-1111-4111-8111-000000000006"
+            p_c_b = _write_pi_session(
+                self.pi_home, slug, u_c_b, header_ts=_iso_utc(old_ts - 10), mtime=old_ts,
+                parent_session=str(pb_file),
+                entries=[{"type": "message", "id": "cb-m1", "timestamp": _iso_utc(old_ts - 12), "message": {"role": "assistant", "content": "ok"}}],
+            )
+            p_c_a = _write_pi_session(
+                self.pi_home, slug, u_c_a, header_ts=_iso_utc(old_ts - 10), mtime=old_ts,
+                parent_session=str(pdir_link / "parent.jsonl"),
+                entries=[{"type": "message", "id": "pm-sym", "timestamp": _iso_utc(old_ts - 15), "message": {"role": "user", "content": "a"}}],
+            )
+            _add_pi_thread(db, tid="t-r2-cb", title="CB", jsonl_path=p_c_b, head_id="cb-m1", deleted_at=old_iso)
+            _add_pi_thread(db, tid="t-r2-ca", title="CA", jsonl_path=p_c_a, head_id="pm-sym", deleted_at=old_iso)
+            rep_ab, _ = mod.build_pi_plan(t3, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=24.0, tr=tr_en)
+            cand_b = next(s for s in rep_ab.sessions if s.uuid == u_c_b)
+            cand_a = next(s for s in rep_ab.sessions if s.uuid == u_c_a)
+            orig_vf = mod._verify_pi_candidate_full
+            def _switch_symlink_after_ca(info_arg, *a, **kw):
+                res = orig_vf(info_arg, *a, **kw)
+                if info_arg["filename_uuid"] == u_c_a:
+                    pdir_link.unlink()
+                    pdir_link.symlink_to(dir_b)
+                return res
+            with mock.patch.object(mod, "_verify_pi_candidate_full", side_effect=_switch_symlink_after_ca), \
+                    mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)):
+                rev_ab = mod.reverify_pi_before_execute(t3, tr_en, [cand_b, cand_a], pi_home=self.pi_home, min_age_hours=24.0)
+            self.assertEqual([s.uuid for s in rev_ab.approved], [u_c_b])
+            self.assertEqual([s.uuid for s, _ in rev_ab.blocked], [u_c_a])
+
         # 8) Claude companion-only (session-env/ only) post-check catches live session resume during purity check!
         cl_h = self.tmp / "claude_comp"
         cl_proj = cl_h / "projects" / "-tmp-comp"

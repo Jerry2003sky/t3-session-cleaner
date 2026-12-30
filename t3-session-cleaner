@@ -8331,6 +8331,7 @@ def _verify_pi_candidate_full(
     parent_msgs_cache: Dict[Path, Tuple[Dict[str, float], Tuple[int, int, int, int, int]]],
     *,
     tr: Optional[Translator] = None,
+    parent_dep_out: Optional[List[Tuple[str, Path, Tuple[int, int, int, int, int]]]] = None,
 ) -> Tuple[Optional[str], Optional[Tuple[int, int, int, int]], str]:
     """Verify Pi deleted candidate purity: head alignment, non-self parent existence, and zero-tolerance completed turn reconciliation."""
     fp: Path = info["path"]
@@ -8381,6 +8382,8 @@ def _verify_pi_candidate_full(
                 return (tr("rev_pi_parent") if tr else "parentSession unreadable"), None, ""
             parent_msgs_cache[p_path] = (loaded_p, p_sig_pre)
         parent_user_msgs = parent_msgs_cache[p_path][0]
+        if parent_dep_out is not None:
+            parent_dep_out.append((parent_raw, p_path, p_sig_pre))
 
     turns = pi_state.turns_by_path.get(canon, [])
     turn_native_ids = {t.native_turn_id for t in turns if t.native_turn_id}
@@ -8962,30 +8965,32 @@ def reverify_pi_before_execute(
             if all_del_ts is None or (now - max(latest_mtime, latest_ctime, all_del_ts)) < floor_secs:
                 blocked.append((s, tr("rev_pi_24h")))
                 continue
-            purity_err, verified_sig, _ = _verify_pi_candidate_full(info, pi_state, parent_msgs_cache, tr=tr)
+            p_dep_box: List[Tuple[str, Path, Tuple[int, int, int, int, int]]] = []
+            purity_err, verified_sig, _ = _verify_pi_candidate_full(
+                info, pi_state, parent_msgs_cache, tr=tr, parent_dep_out=p_dep_box,
+            )
             if purity_err is not None or verified_sig is None:
                 blocked.append((s, purity_err or tr("rev_pi_purity")))
                 continue
             parent_dep: Optional[Tuple[str, Path, Tuple[int, int, int, int, int]]] = None
             if info["parent_session"]:
-                p_raw = info["parent_session"]
-                p_cp = _pi_canon_path(p_raw)
-                if p_cp is None:
+                if len(p_dep_box) != 1:
                     blocked.append((s, tr("rev_pi_parent")))
                     continue
-                p_path = p_cp[0] / p_cp[1]
-                cached_p = parent_msgs_cache.get(p_path)
-                if cached_p is None:
+                p_raw, p_path, p_sig = p_dep_box[0]
+                p_cp_now = _pi_canon_path(p_raw)
+                if p_cp_now is None or (p_cp_now[0] / p_cp_now[1]) != p_path:
+                    parent_msgs_cache.pop(p_path, None)
                     blocked.append((s, tr("rev_pi_parent")))
                     continue
                 try:
                     pst_p = p_path.lstat()
                     cur_p_sig = (pst_p.st_dev, pst_p.st_ino, pst_p.st_size, pst_p.st_mtime_ns, pst_p.st_ctime_ns)
-                    if stat.S_ISLNK(pst_p.st_mode) or not stat.S_ISREG(pst_p.st_mode) or cur_p_sig != cached_p[1]:
+                    if stat.S_ISLNK(pst_p.st_mode) or not stat.S_ISREG(pst_p.st_mode) or cur_p_sig != p_sig:
                         parent_msgs_cache.pop(p_path, None)
                         blocked.append((s, tr("rev_pi_parent")))
                         continue
-                    parent_dep = (p_raw, p_path, cached_p[1])
+                    parent_dep = (p_raw, p_path, p_sig)
                 except OSError:
                     parent_msgs_cache.pop(p_path, None)
                     blocked.append((s, tr("rev_pi_parent")))
