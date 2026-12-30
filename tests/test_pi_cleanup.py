@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import shlex
@@ -809,6 +810,63 @@ class TestPiCleanup(unittest.TestCase):
                         ), 0)
                     self.assertEqual(build.call_count, scans)
                     self.assertEqual({s.uuid for s in snaps[-1].clean_targets}, {parent, child} if age > 11 else set())
+
+    def test_pi_preview_only_offers_what_reverify_approves(self) -> None:
+        """Three generations linked by parentSession or spillPath: any preview selection must pass reverify whole."""
+        db = _make_pi_t3_db(self.t3_home)
+        now = time.time() + 72 * 3600  # Age st_ctime of the files created below past every window.
+        old = now - 73 * 3600
+        uids = [f"88888888-1111-4111-8111-00000000000{i}" for i in range(3)]
+        slug = "--tmp-pi-chain--"
+        msgs = [
+            {"type": "message", "id": f"u{i}", "timestamp": _iso_utc(old - 500 + i * 50), "message": {"role": "user", "content": "x"}}
+            for i in range(3)
+        ]
+        tr = mod.Translator("en")
+
+        def write_chain(links: Tuple[str, ...]) -> List[Path]:
+            files: List[Path] = []
+            entries: List[dict] = []
+            for i, uid in enumerate(uids):
+                link = links[i - 1] if i else ""
+                entries = [*(entries if link == "parent" else ()), msgs[i]]  # A Pi fork copies its parent's history.
+                if link == "spill":
+                    cited = files[-1].parent / f"{uids[i - 1]}-blobs" / "part.txt"
+                    entries = [{"type": "toolResult", "id": f"r{i}", "details": {"spillPath": str(cited)}}, *entries]
+                files.append(_write_pi_session(
+                    self.pi_home, slug, uid, header_ts=_iso_utc(old - 510 + i * 50), mtime=old, entries=entries,
+                    parent_session=str(files[-1]) if link == "parent" else None,
+                ))
+                blobs = files[-1].parent / f"{uid}-blobs"
+                blobs.mkdir(exist_ok=True)
+                (blobs / "part.txt").write_text("spilled", encoding="utf-8")
+                os.utime(blobs / "part.txt", (old, old))
+                os.utime(blobs, (old, old))
+            return files
+
+        for i, fp in enumerate(write_chain(("parent", "parent"))):
+            ts = _iso_utc(old - 500 + i * 50)
+            _add_pi_thread(db, tid=f"t{i}", title=f"T{i}", jsonl_path=fp, head_id=f"u{i}", deleted_at=_iso_utc(old), turns=[(f"tn{i}", "completed", ts, ts, f"u{i}")])
+
+        with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod.time, "time", return_value=now):
+            for links in itertools.product(("parent", "spill"), repeat=2):
+                write_chain(links)
+                for ages in itertools.product((2.0, 8.0, 18.0), repeat=3):
+                    conn = sqlite3.connect(db)
+                    for i, age in enumerate(ages):
+                        conn.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=? WHERE thread_id=?", (_iso_utc(now - age * 3600), f"t{i}"))
+                    conn.commit()
+                    conn.close()
+                    for min_age in (0.0, 12.0):
+                        with self.subTest(links=links, ages=ages, min_age=min_age):
+                            rep, _ = mod.build_pi_plan(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=min_age, skip_lsof=True)
+                            assert rep is not None
+                            for picked in ([s for s in rep.sessions if s.selectable_in_tui], [s for s in rep.sessions if s.selected]):
+                                res = mod.reverify_pi_before_execute(self.t3_home, tr, picked, pi_home=self.pi_home, min_age_hours=min_age, skip_lsof=True)
+                                self.assertEqual({s.uuid for s in res.approved}, {s.uuid for s in picked})
+                            if min(ages) > 12 or (min_age == 0 and min(ages) > 6):
+                                self.assertEqual(sum(s.selected for s in rep.sessions), 3)
 
     def test_pi_cooldown_ctime_process_cwd_probes_and_cli_matrix(self) -> None:
         db = _make_pi_t3_db(self.t3_home)

@@ -279,7 +279,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_cooldown_default": "12 小时",
         "auto_cooldown_default_desc": "已删对话先保留 12 小时",
         "auto_cooldown_0": "无视",
-        "auto_cooldown_0_desc": "下次运行即清理；Pi 仍留 6 小时",
+        "auto_cooldown_0_desc": "下次运行即清理；固定保护仍生效",
         "auto_super_desc": "撤回、/clear 等留下的旧会话",
         "auto_unknown_desc": "T3 中没有记录，请谨慎开启",
         "auto_index_desc": "agy 运行时跳过，留到下次",
@@ -699,7 +699,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_cooldown_default": "12 hours",
         "auto_cooldown_default_desc": "Deleted threads wait 12 hours",
         "auto_cooldown_0": "Ignored",
-        "auto_cooldown_0_desc": "Next run; Pi still waits 6h",
+        "auto_cooldown_0_desc": "Next run; fixed guards still apply",
         "auto_super_desc": "Left by undo, /clear, etc.",
         "auto_unknown_desc": "No T3 record; enable with care",
         "auto_index_desc": "Skipped while agy is running",
@@ -8800,6 +8800,8 @@ def build_pi_plan(
         if i and group == closure_groups[i - 1]:
             survivors.append(survivors[-1])
             continue
+        if i == 1:  # A rescued actionable session is shown as protected, so what it references is not pickable either.
+            group = group - (actionable_canons - survivors[0])
         surviving, closure_err = _compute_pi_retained_closure(all_entries, group, blob_canon_by_session, parse_cache)
         if closure_err is not None:
             if strict_circuit_breaker:

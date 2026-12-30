@@ -46,7 +46,7 @@ Run `t3-session-cleaner` in a terminal (at least 74×20; colors adapt to light o
 
 - **Provider rows & Scope Drawer** — `Antigravity` starts enabled by default while `Claude Code` and `Pi` start `Off` (unless a pure-Claude setup is detected); disabled providers skip disk scanning completely. Press `Space` on a provider row to enable/disable it (lazy-scanning on first enable and remembering your last scopes) and `Enter` to open its **Scope Drawer** (clearing all scopes and pressing `Enter` disables the provider; selecting scopes on an `Off` provider enables it directly):
   - **Antigravity**: `Deleted` (>12h cooldown by default, incl. subagents), `Superseded` (rewind/`/clear`/failed-resume segments), `Unlinked` (disk sessions without a T3 thread record), and `Stale index` (pre-existing stale index rows when `agy` is idle).
-  - **Claude Code**: `Deleted` (T3-created deleted threads & attempts) and `Superseded forks` (compaction forks of live threads, fixed 6h guard, K=1 rollback buffer kept).
+  - **Claude Code**: `Deleted` (T3-created deleted threads & attempts) and `Superseded forks` (compaction forks of live threads, 12h cooldown by default, fixed 6h guard, K=1 rollback buffer kept).
   - **Pi**: `Deleted` (T3-created deleted `.jsonl` sessions & companion `-blobs/`, 12h cooldown by default, fixed 6h guard). Superseded Pi sessions stay protected as rollback targets.
 - **Clean now** — cleans the union of all enabled providers' selected scopes in one pass (including Antigravity stale index rows when `Stale index` is on). TUI toggles and scopes save locally in `config.json` and never affect CLI `--apply`, Auto clean, or `--ssh`; CLI provider flags override only that run.
 - **Select manually…** — inspect and pick individual sessions across enabled providers, including cooldown sessions, unlinked Antigravity sessions, or Claude rollback buffers via `b`.
@@ -131,7 +131,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 | Provider | Managed Paths | Eligible to Clean | Permanently Protected |
 | --- | --- | --- | --- |
 | **Antigravity** | `conversations/`, `brain/`, `annotations/`, `conversation_summaries.db`, `jetbox_summaries_proto.pb` | Deleted (>12h), Superseded, Unlinked, Stale index | Active/archived threads, subagents & `/swarm`, in-flight tasks, `implicit/` |
-| **Claude Code** | T3-created sessions under `projects/`, `session-env/`, `file-history/` | Deleted T3 threads & attempts, Superseded compaction forks (>6h) | Native Claude Code / Desktop sessions, K=1 rollback buffer, active heads & cited files |
+| **Claude Code** | T3-created sessions under `projects/`, `session-env/`, `file-history/` | Deleted T3 threads & attempts, Superseded compaction forks (>12h) | Native Claude Code / Desktop sessions, K=1 rollback buffer, active heads & cited files |
 | **Pi** | T3-created deleted sessions under `sessions/` (`.jsonl` & `.txt`-only `-blobs/`) | Deleted T3 threads (>12h) | Native Pi CLI sessions, `pi-subagents/`, all superseded Pi rollback targets |
 
 ### Core Protections

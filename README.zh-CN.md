@@ -46,7 +46,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 
 - **并列 Provider 行与范围抽屉** — 首次默认开启 `Antigravity`，`Claude Code` 与 `Pi` 默认关闭（纯 Claude 环境自动开启 Claude）；停用的 Provider 完全跳过扫盘。光标移至 Provider 行按 `Space` 实时启停（首次启用时按需扫描，再次启用时恢复上次范围），按 `Enter` 打开专属**范围抽屉**（取消全部勾选后按 `Enter` 将直接停用该 Provider；在未启用项内勾选范围并按 `Enter` 可直接启用）：
   - **Antigravity**：`已删对话`（默认 >12h 冷静期，含子代理）、`旧版`（撤回、`/clear`、恢复失败旧段）、`未关联`（磁盘上无 T3 线程记录的会话）、`失效索引`（无活跃 `agy` 时清理既有失效索引行）。
-  - **Claude Code**：`已删对话`（T3 产生的已删线程及历史 attempt）、`压缩旧代`（活跃线程后台压缩旧链，固定 6h 下限，留 K=1 回滚缓冲）。
+  - **Claude Code**：`已删对话`（T3 产生的已删线程及历史 attempt）、`压缩旧代`（活跃线程后台压缩旧链，默认 12h 冷静期，固定 6h 下限，留 K=1 回滚缓冲）。
   - **Pi**：`已删对话`（T3 产生的已删 `.jsonl` 会话及伴生 `-blobs/`，默认 12h 冷静期，固定 6h 下限）。旧版 Pi 会话作为回滚目标永久受保护。
 - **立即清理** — 按全部已启用 Provider 当前范围并集一键清理（Antigravity 开启 `失效索引` 时一并清理既有失效索引）。TUI 启停与范围偏好仅保存在本机 `config.json`，不影响 CLI `--apply`、自动清理或 `--ssh`；命令行传入 Provider 参数仅当次覆盖。
 - **自定义勾选…** — 跨全部已启用 Provider 逐条挑会话，支持手动勾选冷静期内会话、未关联 Antigravity 会话，或按 `b` 展开 Claude 回滚缓冲。
@@ -131,7 +131,7 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 | Provider | 管理路径 | 允许清理 | 永久保护 |
 | --- | --- | --- | --- |
 | **Antigravity** | `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb` | 已删（>12h）、旧版、未关联、失效索引 | 活跃/归档对话、子代理与 `/swarm`、进行中任务、`implicit/` |
-| **Claude Code** | `projects/`、`session-env/`、`file-history/` 中 T3 产生的会话 | 已删 T3 线程与历史 attempt、压缩旧代（>6h） | 原生 Claude Code / Desktop 会话、K=1 回滚缓冲、活跃链与被引文件 |
+| **Claude Code** | `projects/`、`session-env/`、`file-history/` 中 T3 产生的会话 | 已删 T3 线程与历史 attempt、压缩旧代（>12h） | 原生 Claude Code / Desktop 会话、K=1 回滚缓冲、活跃链与被引文件 |
 | **Pi** | `sessions/` 中 T3 产生的已删会话（`.jsonl` 与纯 `.txt` `-blobs/`） | 已删 T3 线程（>12h） | 原生 Pi CLI 会话、`pi-subagents/`、全部旧版 Pi 回滚目标 |
 
 ### 核心安全保障
