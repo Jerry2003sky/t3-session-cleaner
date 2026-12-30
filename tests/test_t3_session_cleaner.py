@@ -10065,6 +10065,27 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertBoxAligned(caps[1], 74, "cooldown-off-confirm")
         self.assertFalse(any((acps[0] / "conversations" / f"{u}.db").exists() for u in deleted))
 
+        # Off, the confirm page counts against the window that was switched off, not the default one.
+        t48 = self.root / "t_tui_cooldown_48"
+        make_fixture(t48, del_sizes=(4096, 2048), del_age_hours=20.0)
+        rc, _ = run_pty(
+            [str(SCRIPT), "--t3-home", str(t48), "--skip-lsof", "--lang", "zh", "--min-age", "48"], env, cols=74, rows=24,
+            steps=[(b"c", "冷静期 已关"), (b"k\r", "冷静期已关：其中 2 项在 48 小时内有变动"), (b"\x1b", "冷静期 已关"), b"q"],
+        )
+        self.assertEqual(rc, 0)
+
+        # The default window is 12h for both the dashboard and the CLI.
+        cfg.unlink()
+        for hours, ready in ((11.0, False), (13.0, True)):
+            t_def = self.root / f"t_default_{hours:g}"
+            make_fixture(t_def, del_sizes=(4096, 2048), del_age_hours=hours)
+            cmd_def = [str(SCRIPT), "--t3-home", str(t_def), "--skip-lsof", "--lang", "en"]
+            rc, caps = run_pty(cmd_def, env, cols=74, rows=20, steps=[b"q"])
+            self.assertEqual(rc, 0)
+            self.assertEqual("Reclaimable 6.0 KB" in last(caps[0]), ready)
+            res = subprocess.run(cmd_def + ["-n", "--no-color"], env=env, capture_output=True, text=True)
+            self.assertEqual("Skipped" not in res.stdout, ready, res.stdout)
+
         # Anything but an explicit false keeps the cooldown on.
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_dir)}):
             for raw, want in ((False, False), (True, True), (0, True), ("false", True), (None, True)):
@@ -10072,6 +10093,35 @@ class TestT3SessionCleaner(unittest.TestCase):
                 self.assertIs(mod.load_saved_tui_cooldown(), want)
             cfg.write_text("{", encoding="utf-8")
             self.assertIs(mod.load_saved_tui_cooldown(), True)
+
+    def test_drawer_counts_guarded_sessions_apart_from_cooldown(self):
+        def rec(provider, category, hard=None, too_recent=True, locked=False):
+            return mod.SessionRecord(
+                provider, "p", self.root, "n", "u", category, "", "", [], 1, 0.0,
+                locked=locked, too_recent=too_recent, hard_block_reason=hard,
+            )
+
+        for lang, texts in (
+            ("zh", ("就绪 1 · 冷静期 1 · 6h 保护 1 · 占用 1", "冷静期 1 · 占用 1")),
+            ("en", ("1 ready · 1 cooldown · 1 in 6h guard · 1 busy", "1 cooldown · 1 busy")),
+        ):
+            tr = mod.Translator(lang)
+            for spec, scope, rows, want in (
+                (mod.PI_SPEC, "deleted", [
+                    rec("pi", "DELETED", too_recent=False), rec("pi", "DELETED"),
+                    rec("pi", "DELETED", "pi_cooldown_floor"), rec("pi", "DELETED", "pi_cwd_busy"),
+                ], texts[0]),
+                (mod.CLAUDE_SPEC, "superseded", [
+                    rec("claude", "SUPERSEDED", too_recent=False), rec("claude", "SUPERSEDED"),
+                    rec("claude", "SUPERSEDED", "claude_cooldown"), rec("claude", "SUPERSEDED", "claude_cooldown", locked=True),
+                ], texts[0]),
+                (mod.get_provider_spec("antigravity"), "unknown", [
+                    rec("antigravity", "UNKNOWN"), rec("antigravity", "UNKNOWN", "agy_active_guard"),
+                ], texts[1]),
+            ):
+                sd = next(d for d in spec.scope_defs if d.key == scope)
+                rep = mod.ProfileReport(spec.key, "p", self.root, rows)
+                self.assertEqual(mod._drawer_scope_stat(spec, sd, [rep], None, tr), want)
 
     def test_tui_split_csi_arrow_does_not_trigger_select_all_and_esc_returns(self):
         t = self.root / "t_tui_split_csi"

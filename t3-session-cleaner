@@ -279,7 +279,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_cooldown_default": "12 小时",
         "auto_cooldown_default_desc": "已删对话先保留 12 小时",
         "auto_cooldown_0": "无视",
-        "auto_cooldown_0_desc": "已删对话下次运行时即清理",
+        "auto_cooldown_0_desc": "下次运行即清理；Pi 仍留 6 小时",
         "auto_super_desc": "撤回、/clear 等留下的旧会话",
         "auto_unknown_desc": "T3 中没有记录，请谨慎开启",
         "auto_index_desc": "agy 运行时跳过，留到下次",
@@ -620,6 +620,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_desc_pi_del": "纯 T3 已删对话（固定 6h 保护；旧版为 T3 回滚目标永久受保护）",
         "drawer_ready_stat": "就绪 {n}",
         "drawer_cool_stat": "冷静期 {n}",
+        "drawer_guard_stat": "6h 保护 {n}",
         "drawer_busy_stat": "占用 {n}",
         "drawer_none_stat": "0 项",
         "drawer_empty_warn": "未勾选任何范围，按 Enter 将停用此 Provider。",
@@ -698,7 +699,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_cooldown_default": "12 hours",
         "auto_cooldown_default_desc": "Deleted threads wait 12 hours",
         "auto_cooldown_0": "Ignored",
-        "auto_cooldown_0_desc": "Deleted threads go next run",
+        "auto_cooldown_0_desc": "Next run; Pi still waits 6h",
         "auto_super_desc": "Left by undo, /clear, etc.",
         "auto_unknown_desc": "No T3 record; enable with care",
         "auto_index_desc": "Skipped while agy is running",
@@ -1039,6 +1040,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_desc_pi_del": "Pure T3 deleted chats (6h floor; superseded Pi files are protected rollback targets)",
         "drawer_ready_stat": "{n} ready",
         "drawer_cool_stat": "{n} cooldown",
+        "drawer_guard_stat": "{n} in 6h guard",
         "drawer_busy_stat": "{n} busy",
         "drawer_none_stat": "0 items",
         "drawer_empty_warn": "No scopes selected; press Enter to disable this provider.",
@@ -8789,34 +8791,25 @@ def build_pi_plan(
             actionable_canons.add(canon)
 
     parse_cache: Dict[Tuple[Path, int, int, int, int, int], Tuple[FrozenSet[str], FrozenSet[str], bool, bool]] = {}
-    surviving_actionable, closure_err = _compute_pi_retained_closure(
-        all_entries, actionable_canons, blob_canon_by_session, parse_cache,
-    )
-    if closure_err is not None:
-        if strict_circuit_breaker:
-            raise ContractError(closure_err, diag=format_diag(code="pi_closure"))
-        return ProfileReport(
-            "pi", PI_PROFILE_LABEL, resolved_home,
-            scan_error=closure_err, scan_diag=format_diag(code="pi_closure"),
-            info_warnings=info_warnings,
-        ), pi_state
-
-    # Only run second closure pass for display classification when there are blocked preliminary candidates.
-    prelim_keys = set(prelim_deleted.keys())
-    if prelim_keys == actionable_canons:
-        surviving_blocked = surviving_actionable
-    else:
-        surviving_blocked, closure_err2 = _compute_pi_retained_closure(
-            all_entries, prelim_keys, blob_canon_by_session, parse_cache,
-        )
-        if closure_err2 is not None:
+    # Judge each candidate against the widest set that could really go with it: past cooldown, manually pickable,
+    # and (display only) hard-blocked. A hard-blocked child therefore still rescues a pickable parent.
+    pickable_canons = {canon for canon, flags in cand_flags.items() if not flags[0] and not flags[2]}
+    closure_groups = (actionable_canons, pickable_canons, set(prelim_deleted))
+    survivors: List[Set[Tuple[Path, str]]] = []
+    for i, group in enumerate(closure_groups):
+        if i and group == closure_groups[i - 1]:
+            survivors.append(survivors[-1])
+            continue
+        surviving, closure_err = _compute_pi_retained_closure(all_entries, group, blob_canon_by_session, parse_cache)
+        if closure_err is not None:
             if strict_circuit_breaker:
-                raise ContractError(closure_err2, diag=format_diag(code="pi_closure"))
+                raise ContractError(closure_err, diag=format_diag(code="pi_closure"))
             return ProfileReport(
                 "pi", PI_PROFILE_LABEL, resolved_home,
-                scan_error=closure_err2, scan_diag=format_diag(code="pi_closure"),
+                scan_error=closure_err, scan_diag=format_diag(code="pi_closure"),
                 info_warnings=info_warnings,
             ), pi_state
+        survivors.append(surviving)
 
     sessions: List[SessionRecord] = []
     for canon, info in all_entries.items():
@@ -8828,7 +8821,9 @@ def build_pi_plan(
         fp: Path = info["path"]
         native_id = str(fp.resolve())
 
-        if canon in prelim_deleted and (canon in surviving_actionable or (canon not in actionable_canons and canon in surviving_blocked)):
+        if canon in prelim_deleted and canon in next(
+            alive for group, alive in zip(closure_groups, survivors) if canon in group
+        ):
             detail, t3_title, _ = pi_state.deleted_pi_paths[canon]
             vmeta = verified_meta[canon]
             blobs_dir: Optional[Path] = vmeta["blobs_dir"]
@@ -8845,7 +8840,7 @@ def build_pi_plan(
                 else ("@note_pi_floor" if (eligible and floor_block)
                 else ("@note_cooldown" if (eligible and normal_cooldown) else None))
             )
-            selected = eligible and skip_reason is None and (canon in surviving_actionable)
+            selected = eligible and skip_reason is None
             title = _claude_display_title(info["cwd"], t3_title, vmeta["sess_name"])
             sessions.append(SessionRecord(
                 "pi", PI_PROFILE_LABEL, resolved_home, native_id, f_uid, "DELETED",
@@ -9890,7 +9885,7 @@ def _reapply_record_cooldown(s: SessionRecord, min_age_hours: float, now: float)
             s.skip_reason = None
         elif s.skip_reason is None and normal_recent:
             s.skip_reason = "@note_cooldown"
-        s.selected = (not s.is_protected) and (s.skip_reason is None)
+        s.selected = s.skip_reason is None
 
 
 def _reapply_reports_cooldown(reps: Sequence[ProfileReport], min_age_hours: float, now: float) -> None:
@@ -10772,19 +10767,19 @@ def tui_confirm_cleanup(
     skipped_busy_summaries: int = 0,
     t3_home: Optional[Path] = None,
     min_age_hours: float = DEFAULT_MIN_AGE_HOURS,
+    cooldown_hours: float = DEFAULT_MIN_AGE_HOURS,
     from_custom: bool = False,
     show_profile: bool = False,
     st: Style,
     tr: Translator,
 ) -> Tuple[bool, bool]:
     total_bytes = sum(s.size_bytes for s in chosen)
-    recent_cnt = sum(1 for s in chosen if s.too_recent)
-    now_confirm = time.time()
-    cd_off_recent_cnt = (
-        sum(1 for s in chosen if _is_within_cooldown(s, DEFAULT_MIN_AGE_HOURS, now_confirm))
-        if min_age_hours <= 0 else 0
-    )
-    h_str = f"{min_age_hours:g}"
+    if min_age_hours > 0:
+        cd_key, cd_hours = "v_confirm_cooldown", min_age_hours
+        recent_cnt = sum(1 for s in chosen if s.too_recent)
+    else:  # Cooldown off: count what the switched-off window would have held back.
+        cd_key, cd_hours = "v_confirm_cooldown_off", cooldown_hours
+        recent_cnt = sum(1 for s in chosen if _is_within_cooldown(s, cooldown_hours, time.time()))
     focus, offset = 1, 0  # default to Cancel to prevent accidental double-Enter
     involved_provs = [
         (spec, [s for s in chosen if s.provider == spec.key])
@@ -10823,13 +10818,8 @@ def tui_confirm_cleanup(
                     line_p = tr("v_confirm_prov_sum", name=sp.display_name, n=len(p_items), sz=format_bytes(sum(x.size_bytes for x in p_items)))
                     prov_sum_rows.append(box_row(st, st.subtle("  " + truncate_width(line_p, body_w - 2)), inner_w))
                 head.extend(prov_sum_rows)
-            if min_age_hours > 0 and recent_cnt > 0:
-                raw_cd = "⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)
-                rows_cd = [box_row(st, st.yellow(wl), inner_w) for wl in wrap_display_lines(raw_cd, body_w)]
-                advisory_specs.append((raw_cd, rows_cd))
-                head.extend(rows_cd)
-            elif min_age_hours <= 0 and cd_off_recent_cnt > 0:
-                raw_cd = "⚠ " + tr("v_confirm_cooldown_off", n=str(cd_off_recent_cnt), h=f"{DEFAULT_MIN_AGE_HOURS:g}")
+            if recent_cnt > 0:
+                raw_cd = "⚠ " + tr(cd_key, n=str(recent_cnt), h=f"{cd_hours:g}")
                 rows_cd = [box_row(st, st.yellow(wl), inner_w) for wl in wrap_display_lines(raw_cd, body_w)]
                 advisory_specs.append((raw_cd, rows_cd))
                 head.extend(rows_cd)
@@ -11592,7 +11582,8 @@ def _drawer_scope_stat(
     cat = scope_to_cat.get(sd.key, "")
     all_cat = [s for r in rep_list for s in r.sessions if s.category == cat and not s.is_protected]
     ready = [s for s in all_cat if not s.locked and not s.too_recent and not s.rollback_buffer and s.hard_block_reason is None]
-    cool = [s for s in all_cat if not s.locked and s.too_recent and not s.rollback_buffer]
+    cool = [s for s in all_cat if not s.locked and s.too_recent and not s.rollback_buffer and s.hard_block_reason is None]
+    guarded = [s for s in all_cat if not s.locked and s.hard_block_reason in ("claude_cooldown", "pi_cooldown_floor")]
     busy = [s for s in all_cat if s.locked or s.hard_block_reason in ("pi_cwd_busy", "agy_active_guard")]
     unv_unknown = [s for s in all_cat if s.hard_block_reason == "unknown_unverified"]
     parts: List[str] = []
@@ -11600,6 +11591,8 @@ def _drawer_scope_stat(
         parts.append(tr("drawer_ready_stat", n=len(ready)))
     if cool:
         parts.append(tr("drawer_cool_stat", n=len(cool)))
+    if guarded:
+        parts.append(tr("drawer_guard_stat", n=len(guarded)))
     if busy:
         parts.append(tr("drawer_busy_stat", n=len(busy)))
     if unv_unknown:
@@ -12313,8 +12306,10 @@ def run_interactive_menu(
         )
         idx_by_root = {r.root: r for r in idx_reps}
         existing_agy = [r for r in reports if r.provider == "antigravity"]
-        if set(idx_by_root.keys()) != {r.root for r in existing_agy}:
-            # Profile topology changed (added/removed): fall back to full Antigravity scan so sessions stay accurate.
+        if set(idx_by_root.keys()) != {r.root for r in existing_agy} or any(
+            any(_index_usage(r)) != any(_index_usage(idx_by_root[r.root])) for r in existing_agy
+        ):
+            # Profiles were added/removed, or agy started/stopped: rescan so sessions (and their agy guard) stay accurate.
             reload_plan(only_providers={"antigravity"})
             return
         updated_agy: List[ProfileReport] = []
@@ -12570,7 +12565,8 @@ def run_interactive_menu(
 
                 def pi_affected(reps: Sequence[ProfileReport]) -> bool:
                     return any(
-                        s.hard_block_reason is None and _is_within_cooldown(s, active_cooldown_hours, now_ts)
+                        s.hard_block_reason in (None, "pi_cwd_busy")
+                        and (s.too_recent or _is_within_cooldown(s, active_cooldown_hours, now_ts))
                         for r in reps for s in r.sessions
                     )
 
@@ -12809,6 +12805,7 @@ def run_interactive_menu(
                     skipped_busy_summaries=skipped_busy_summaries,
                     t3_home=t3_home,
                     min_age_hours=current_min_age(),
+                    cooldown_hours=active_cooldown_hours,
                     from_custom=action_key == "custom",
                     show_profile=len([r for r in reports if r.provider == "antigravity" and prefs.get("antigravity", TuiProviderPref(False, set())).enabled]) > 1,
                     st=st,
@@ -13902,7 +13899,7 @@ def run_auto_clean(
                 try:
                     p_rep, _ = build_pi_plan(
                         t3_home, state_db=state_db, pi_home=pi_home, pi_scope="deleted",
-                        min_age_hours=max(PI_GUARD_SECS / 3600.0, min_age), skip_lsof=False,
+                        min_age_hours=min_age, skip_lsof=False,
                         strict_circuit_breaker=True, tr=tr,
                     )
                     if p_rep is not None:

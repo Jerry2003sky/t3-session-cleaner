@@ -718,6 +718,24 @@ class TestPiCleanup(unittest.TestCase):
                     self.assertEqual(by_u[child].selected, note is None)
                     self.assertEqual(by_u[parent].category, "DELETED" if note is None else "ACTIVE", "held-back child must rescue its parent")
 
+            # A parent past the floor must not look pickable while a hard-blocked child still references it.
+            conn = sqlite3.connect(db)
+            conn.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=? WHERE thread_id='t-p'", (_iso_utc(now - 8 * 3600),))
+            conn.commit()
+            conn.close()
+            for age, busy, want in ((2.0, set(), "ACTIVE"), (8.0, {mod._pi_norm_cwd("/tmp/demo-pi-proj")}, "DELETED"), (8.0, set(), "DELETED")):
+                with self.subTest(child_age=age, busy=bool(busy)), \
+                        mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(busy, set(), None)):
+                    delete_child(age)
+                    rep, _ = real_build(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=12.0, skip_lsof=True)
+                    row = {s.uuid: s for s in rep.sessions}[parent]
+                    self.assertEqual(row.category, want)
+                    self.assertEqual(row.selectable_in_tui, want == "DELETED" and not busy)
+            conn = sqlite3.connect(db)
+            conn.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=? WHERE thread_id='t-p'", (_iso_utc(old),))
+            conn.commit()
+            conn.close()
+
             # A session previewed outside the window but re-touched into it is held back; an explicit in-cooldown pick is not.
             delete_child(6.1)
             rep, _ = real_build(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=0.0, skip_lsof=True)
@@ -767,6 +785,30 @@ class TestPiCleanup(unittest.TestCase):
                         self.assertEqual("· 100%" in f, scans == 0)
                     self.assertEqual("Remote session: cooldown" in off, remote)
                     self.assertEqual(cfg_file.exists(), not remote)
+
+            # A session that aged past the cooldown (or is only cwd-busy) since the scan must not keep a stale label.
+            for age, busy, scans in ((11.999, set(), 1), (8.0, {mod._pi_norm_cwd("/tmp/demo-pi-proj")}, 1), (2.0, set(), 0)):
+                with self.subTest(aged=age, busy=bool(busy)), \
+                        mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(busy, set(), None)):
+                    delete_child(age)
+                    rep, _ = real_build(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=12.0, skip_lsof=True)
+                    keys = iter(["c", "q"])
+                    snaps: List[mod.MenuSnapshot] = []
+                    real_snap = mod.build_menu_snapshot
+                    with mock.patch.object(mod.time, "time", return_value=now + 10), \
+                            mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                            mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                            mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                            mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                            mock.patch.object(mod, "paint_screen"), \
+                            mock.patch.object(mod, "read_key", side_effect=lambda: next(keys)), \
+                            mock.patch.object(mod, "build_menu_snapshot", side_effect=lambda *a, **kw: snaps.append(real_snap(*a, **kw)) or snaps[-1]), \
+                            mock.patch.object(mod, "build_pi_plan", side_effect=real_build) as build:
+                        self.assertEqual(mod.run_interactive_menu(
+                            self.t3_home, [rep], args, mod.Style(False), tr, init_provider_prefs=prefs,
+                        ), 0)
+                    self.assertEqual(build.call_count, scans)
+                    self.assertEqual({s.uuid for s in snaps[-1].clean_targets}, {parent, child} if age > 11 else set())
 
     def test_pi_cooldown_ctime_process_cwd_probes_and_cli_matrix(self) -> None:
         db = _make_pi_t3_db(self.t3_home)

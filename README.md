@@ -58,7 +58,7 @@ Run `t3-session-cleaner` in a terminal (at least 74×20; colors adapt to light o
 | `Enter` | Open Scope Drawer / apply, enable or disable in drawer / confirm / open view (`y` quick-confirms on confirm screen) |
 | `a` / `n` / `s` / `b` | Select all deleted (incl. cooldown) / clear / show active / show rollback buffers (picker) |
 | `p` | Toggle `conversation_summaries.db` sync for cleaned sessions (confirm / picker, when `agy` is idle) |
-| `c` | Turn the cooldown on / off (dashboard; remembered for the TUI only — CLI and Auto Clean are unaffected) |
+| `c` | Turn the cooldown on / off (dashboard; remembered for later TUI runs, except with an explicit `--min-age` or over `--ssh`; CLI and Auto Clean are unaffected) |
 | `r` | Rescan enabled providers & running status |
 | `l` | Switch English / 中文 live |
 | `Esc` / `q` / `Ctrl-C` | Back / quit (backing out of manual confirm keeps your picks) |
