@@ -9199,6 +9199,12 @@ class TestT3SessionCleaner(unittest.TestCase):
         for fn in (die_in_child, raise_in_child, lambda: threading.Lock() and "inline"):
             self.assertEqual(mod._ForkCall(fn).result(), "inline")
 
+        old_handler = signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # the kernel then reaps children itself
+        try:
+            self.assertNotEqual(mod._ForkCall(os.getpid).result(), parent)
+        finally:
+            signal.signal(signal.SIGCHLD, old_handler)
+
         slow = mod._ForkCall(lambda: time.sleep(60))
         slow_pid = slow._pid
         slow.close()

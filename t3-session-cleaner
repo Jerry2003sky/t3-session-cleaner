@@ -3051,9 +3051,9 @@ class _ForkCall:
         self._pipe = None
         try:
             os.kill(self._pid, signal.SIGKILL)
-        except OSError:
+            os.waitpid(self._pid, 0)
+        except OSError:  # already reaped, e.g. SIGCHLD ignored by our parent
             pass
-        os.waitpid(self._pid, 0)
 
 
 # (acp_dir, uuid) -> (measured paths, size, latest mtime, inodes)
@@ -5504,10 +5504,10 @@ def build_plan(
                     inode_sink: Optional[Set[Tuple[int, int]]] = set() if need_session_handles else None
                     pre = premeasured.get((acp_dir, uid))
                     if pre is not None and pre[0] == paths:
-                        measured[uid], inode_sink = pre[1:3], pre[3]
+                        measured[uid], inode_sink = pre[1:3], (pre[3] if need_session_handles else None)
                     else:
                         measured[uid] = measure_paths(paths, inode_sink=inode_sink)
-                    if inode_sink and need_session_handles:
+                    if inode_sink:
                         for key in inode_sink:
                             session_inodes.setdefault(key, set()).add(uid)
                     if is_reverify:
