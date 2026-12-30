@@ -9119,7 +9119,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             modes.clear()
             with self.assertRaisesRegex(sqlite3.OperationalError, message):
                 mod.open_readonly_sqlite(db)
-            self.assertEqual(modes, ["ro"])
+            self.assertEqual(set(modes), {"ro"})
             self.assertEqual(sidecars(db), existing)
 
         strip_sidecars()
@@ -9262,6 +9262,24 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(version(), "99.10.0")
         self.assertEqual(version(XDG_CACHE_HOME="/dev/null/unwritable"), "99.10.0")
         self.assertEqual(version(cmd=(sys.executable, str(app))), "99.10.0")
+
+    def test_readonly_open_survives_a_neighbour_recreating_the_wal(self):
+        """Apple's SQLite: start-up scans open the database at the same moment, and one of them has to recreate -wal."""
+        db = self.root / "race.sqlite"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE t(a)")
+        real_connect, calls = sqlite3.connect, []
+
+        def connect(*args, **kwargs):
+            calls.append(args[0])
+            if len(calls) == 1:
+                Path(f"{db}-wal").touch()
+                raise sqlite3.OperationalError("unable to open database file")
+            return real_connect(*args, **kwargs)
+
+        with mock.patch.object(mod.sqlite3, "connect", connect), closing(mod.open_readonly_sqlite(db)):
+            pass
+        self.assertEqual([c.endswith("mode=ro") for c in calls], [True, True])
 
     def test_startup_forks_every_child_before_touching_sqlite(self):
         """Apple's SQLite crashes in a child forked after the parent has used SQLite."""

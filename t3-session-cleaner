@@ -2104,8 +2104,11 @@ def open_readonly_sqlite(path: Path, timeout: float = 5.0) -> sqlite3.Connection
     except sqlite3.OperationalError as exc:
         # Apple's SQLite cannot create a missing -wal under mode=ro. Not immutable=1: it ignores locks and
         # concurrent commits. A -journal may be hot, and opening read-write would roll it back.
-        if "unable to open" not in str(exc) or any(os.path.lexists(f"{real}{s}") for s in ("-wal", "-journal")):
+        if "unable to open" not in str(exc) or os.path.lexists(f"{real}-journal"):
             raise
+        if os.path.lexists(f"{real}-wal"):  # most likely just recreated by a scan running next to this one
+            time.sleep(0.05)
+            return open_ro()
         # Apple's SQLite does not chown sidecars created by root, which would lock T3 / agy out of the database.
         if not real.is_file() or real.stat().st_uid != os.geteuid():
             raise
@@ -2751,11 +2754,11 @@ def load_t3_state(db_path: Path) -> T3State:
 def _prefetch_cold_state_db(pool: ThreadPoolExecutor, db_path: Path, tables: Sequence[str]) -> None:
     """If the T3 database is not in the OS page cache, page the big tables in concurrently; best effort, results are discarded."""
     def page_in(table: str) -> None:
-        with closing(open_readonly_sqlite(db_path, timeout=0.0)) as conn:
+        with closing(open_readonly_sqlite(db_path, timeout=0.2)) as conn:
             conn.execute(f"SELECT sum(length(payload_json)) FROM {table}").fetchone()
 
     try:
-        with closing(open_readonly_sqlite(db_path, timeout=0.0)) as conn:  # the real read right after waits for locks
+        with closing(open_readonly_sqlite(db_path, timeout=0.2)) as conn:  # the real read right after waits longer for locks
             conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
             started = time.perf_counter()
             for table in tables:
@@ -3097,7 +3100,7 @@ def _measure_antigravity_part(t3_home: Path, part: int, parts: int) -> MeasuredS
 
 
 def _fork_antigravity_measure(t3_home: Path, parts: int) -> List[_ForkCall]:
-    """Measure session dirs in children (os.scandir only: macOS SQLite crashes in a forked child); call before any thread starts."""
+    """Measure every profile's session files in forked children; they open no SQLite, so this is safe on every rescan too."""
     return [_ForkCall(lambda i=i: _measure_antigravity_part(t3_home, i, parts)) for i in range(parts)]
 
 
@@ -9945,7 +9948,7 @@ def scan_providers(
             tables += ["provider_turns", "context_handoffs", "provider_sessions"]
         _prefetch_cold_state_db(pool, state_db, [f"orchestration_v2_projection_{t}" for t in tables] + ["orchestration_v2_effect_outbox"])
         fg_extra: Dict[str, object] = {}
-        if darwin and "antigravity" in keys and not skip_lsof:
+        if darwin and "antigravity" in keys and not skip_lsof and discover_antigravity_profiles(userdata_dir):
             probes.append(_darwin_start_lsof_async([]))
             fg_extra["prestarted_lsof"] = probes[-1]
         if darwin and "antigravity" in keys and "claude" in keys:
