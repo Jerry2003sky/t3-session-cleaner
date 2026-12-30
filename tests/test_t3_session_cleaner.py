@@ -4841,7 +4841,7 @@ class TestT3SessionCleaner(unittest.TestCase):
         t_tui = self.root / "t_tui_int130"
         acps_t, del_old = make_fixture(t_tui, del_sizes=(2048,))
         acp_t = acps_t[0]
-        # Add a recent deleted session (<24h) so Standard clean handles del_old[0], then Deep clean handles u_recent.
+        # Add a recent deleted session (<12h) so Standard clean handles del_old[0], then Deep clean handles u_recent.
         u_recent = "22222222-2222-2222-2222-000000000099"
         conn = sqlite3.connect(t_tui / "userdata" / "statev2.sqlite")
         conn.execute(
@@ -9958,7 +9958,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             (
                 "zh",
                 "立即清理",
-                "其中 1 项仍在冷静期内（<24h）",
+                "其中 1 项仍在冷静期内（<12h）",
                 "已预选 1 项",
                 "备份后清理 summaries.db 约 1 条失效索引",
                 "确认备份并清理失效索引",
@@ -9967,7 +9967,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             (
                 "en",
                 "Clean now",
-                "1 of these still in cooldown (<24h)",
+                "1 of these still in cooldown (<12h)",
                 "Pre-selected 1",
                 "Back up and prune ~1 stale index entries in summaries.db",
                 "Back up and prune stale index",
@@ -10017,6 +10017,61 @@ class TestT3SessionCleaner(unittest.TestCase):
             for forbidden in bad_idx:
                 self.assertNotIn(forbidden, idx_conf, f"[{lang}] index-only confirm leaked {forbidden!r}")
             self.assertBoxAligned(caps[9], 74, f"idx-conf-74-{lang}")
+
+    def test_tui_cooldown_key_toggles_cleans_and_persists(self):
+        t = self.root / "t_tui_cooldown_key"
+        cfg_dir = self.root / "cfg_cooldown_key"
+        env = dict(self.env, XDG_CONFIG_HOME=str(cfg_dir))
+        cfg = cfg_dir / "t3-session-cleaner" / "config.json"
+        acps, deleted = make_fixture(t, del_sizes=(4096, 2048), del_age_hours=2.0)
+        cmd = [str(SCRIPT), "--t3-home", str(t), "--skip-lsof"]
+
+        def last(cap: str) -> str:
+            return strip_ansi(cap.split("\x1b[H")[-1])
+
+        for lang, on, off in (("zh", "冷静期 12h", "冷静期 已关"), ("en", "Cooldown 12h", "Cooldown off")):
+            for cols, rows in ((74, 20), (92, 26)):
+                rc, caps = run_pty(cmd + ["--lang", lang], env, cols=cols, rows=rows, steps=[(b"c", off), (b"c", on), b"q"])
+                self.assertEqual(rc, 0)
+                self.assertIn(on, last(caps[0]))
+                self.assertNotIn("6.0 KB", last(caps[0]))
+                self.assertIn("6.0 KB", last(caps[1]))
+                self.assertNotIn("6.0 KB", last(caps[2]))
+                for i in range(3):
+                    self.assertBoxAligned(caps[i], cols, f"cooldown-{lang}-{cols}-{i}")
+                self.assertIs(json.loads(cfg.read_text(encoding="utf-8"))["tui_cooldown"], True)
+
+        rc, _ = run_pty(cmd + ["--lang", "zh"], env, cols=74, rows=20, steps=[(b"c", "冷静期 已关"), b"q"])
+        self.assertEqual(rc, 0)
+        self.assertIs(json.loads(cfg.read_text(encoding="utf-8"))["tui_cooldown"], False)
+
+        # The saved toggle is TUI-only, and an explicit --min-age (even the default value) wins without being saved.
+        res = subprocess.run(cmd + ["-n", "--no-color", "--lang", "en"], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Cooldown 12h", res.stdout)
+        for hours, first, second in (("12", "冷静期 12h", "冷静期 已关"), ("48", "冷静期 48h", "冷静期 已关"), ("0", "冷静期 已关", "冷静期 12h")):
+            rc, caps = run_pty(cmd + ["--lang", "zh", "--min-age", hours], env, cols=74, rows=20, steps=[(b"c", second), b"q"])
+            self.assertEqual(rc, 0)
+            self.assertIn(first, last(caps[0]))
+            self.assertIs(json.loads(cfg.read_text(encoding="utf-8"))["tui_cooldown"], False)
+
+        # A new run starts with the saved toggle; the confirm page says so, and cleaning really skips the cooldown.
+        rc, caps = run_pty(
+            cmd + ["--lang", "zh"], env, cols=74, rows=24,
+            steps=[(b"\r", "冷静期已关：其中 2 项在 12 小时内有变动"), (b"y", "冷静期 已关"), b"q"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("6.0 KB", last(caps[0]))
+        self.assertBoxAligned(caps[1], 74, "cooldown-off-confirm")
+        self.assertFalse(any((acps[0] / "conversations" / f"{u}.db").exists() for u in deleted))
+
+        # Anything but an explicit false keeps the cooldown on.
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_dir)}):
+            for raw, want in ((False, False), (True, True), (0, True), ("false", True), (None, True)):
+                cfg.write_text(json.dumps({"tui_cooldown": raw}), encoding="utf-8")
+                self.assertIs(mod.load_saved_tui_cooldown(), want)
+            cfg.write_text("{", encoding="utf-8")
+            self.assertIs(mod.load_saved_tui_cooldown(), True)
 
     def test_tui_split_csi_arrow_does_not_trigger_select_all_and_esc_returns(self):
         t = self.root / "t_tui_split_csi"

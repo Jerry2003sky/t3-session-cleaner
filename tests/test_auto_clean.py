@@ -79,7 +79,7 @@ class TestAgyGuard(AutoCleanCase):
             rows = self._by_id(self._plan(t))
             for uid in (UNKNOWN_ID, SUPER_ID):
                 self.assertFalse(rows[uid].locked, "agy must not hold the file, or this proves nothing")
-                self.assertEqual(rows[uid].hard_block_reason, "agy_active_24h")
+                self.assertEqual(rows[uid].hard_block_reason, "agy_active_guard")
                 self.assertFalse(rows[uid].selected)
                 self.assertFalse(rows[uid].selectable_in_tui)
                 self.assertEqual(rows[uid].skip_reason, "@note_agy")
@@ -90,13 +90,32 @@ class TestAgyGuard(AutoCleanCase):
         rows = self._by_id(self._plan(t))
         self.assertTrue(all(s.selected and s.hard_block_reason is None for s in rows.values()))
 
-    def test_guard_window_is_a_fixed_24_hours(self):
-        for hours, min_age, held in ((23.9, 0.0, True), (23.9, 1.0, True), (24.1, 0.0, False), (24.1, 48.0, False)):
+    def test_guard_window_is_a_fixed_12_hours(self):
+        for hours, min_age, held in ((11.9, 0.0, True), (11.9, 1.0, True), (12.1, 0.0, False), (12.1, 48.0, False)):
             with self.subTest(hours=hours, min_age=min_age):
                 t, acps, _ = self._fixture(f"t_win_{hours}_{min_age}", age_hours=hours)
                 with self._agy(acps[0]):
                     rows = self._by_id(self._plan(t, min_age=min_age))
-                self.assertEqual({rows[u].hard_block_reason == "agy_active_24h" for u in (UNKNOWN_ID, SUPER_ID)}, {held})
+                self.assertEqual({rows[u].hard_block_reason == "agy_active_guard" for u in (UNKNOWN_ID, SUPER_ID)}, {held})
+
+    def test_in_memory_cooldown_toggle_matches_a_fresh_scan(self):
+        def rows(reports):
+            return {
+                u: (s.too_recent, s.selected, s.skip_reason, s.hard_block_reason, s.selectable_in_tui)
+                for u, s in self._by_id(reports).items()
+            }
+
+        for hours in (1.0, 11.9, 12.1):
+            for running in (False, True):
+                with self.subTest(hours=hours, agy=running):
+                    t, acps, _ = self._fixture(f"t_toggle_{hours}_{running}", age_hours=hours)
+                    with self._agy(acps[0]) if running else contextlib.nullcontext():
+                        on, off = self._plan(t, min_age=mod.DEFAULT_MIN_AGE_HOURS), self._plan(t)
+                    want_on, want_off = rows(on), rows(off)
+                    self.assertEqual(want_on != want_off, hours < 12)
+                    mod._reapply_reports_cooldown(on, 0.0, time.time())
+                    mod._reapply_reports_cooldown(off, mod.DEFAULT_MIN_AGE_HOURS, time.time())
+                    self.assertEqual((rows(on), rows(off)), (want_off, want_on))
 
     def test_agy_started_after_the_scan_is_caught_before_writing(self):
         t, acps, deleted = self._fixture("t_late")
@@ -132,7 +151,7 @@ class TestAgyGuard(AutoCleanCase):
         fail = {acps[0].parent: (False, "ps failed")}
         with mock.patch.object(mod, "inspect_plan_probes", return_value=(True, None, {acps[0]: (set(), False, None)}, fail)):
             rows = self._by_id(self._plan(t))
-            self.assertEqual((rows[UNKNOWN_ID].hard_block_reason, rows[SUPER_ID].hard_block_reason), ("agy_active_24h", "agy_active_24h"))
+            self.assertEqual((rows[UNKNOWN_ID].hard_block_reason, rows[SUPER_ID].hard_block_reason), ("agy_active_guard", "agy_active_guard"))
             approved, _ = mod.reverify_before_execute(t, mod.Translator("en"), chosen, skip_lsof=False, min_age_hours=0.0)
         self.assertEqual({s.uuid for s in approved}, set(deleted))
 
@@ -169,7 +188,7 @@ class TestAgyGuard(AutoCleanCase):
         (acps[1] / "conversations" / f"{other}.db").write_bytes(b"U")
         with self._agy(acps[0]):
             rows = self._by_id(self._plan(t))
-            self.assertEqual(rows[UNKNOWN_ID].hard_block_reason, "agy_active_24h")
+            self.assertEqual(rows[UNKNOWN_ID].hard_block_reason, "agy_active_guard")
             self.assertTrue(rows[other].selected)
 
     def test_second_cleanup_is_refused_while_one_is_running(self):

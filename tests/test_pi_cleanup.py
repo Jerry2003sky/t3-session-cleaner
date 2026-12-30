@@ -675,6 +675,99 @@ class TestPiCleanup(unittest.TestCase):
         self.assertEqual(rev_conv.approved, [])
         self.assertEqual({s.uuid for s, _ in rev_conv.blocked}, {u_a, u_b})
 
+    def test_pi_floor_normal_cooldown_and_home_toggle_rescan(self) -> None:
+        db = _make_pi_t3_db(self.t3_home)
+        real_now = time.time()
+        now = real_now + 72 * 3600  # Age st_ctime of the files created below past every window.
+        old = real_now - 3600
+        slug = "--tmp-pi-toggle--"
+        parent, child = ("77777777-1111-4111-8111-000000000001", "77777777-1111-4111-8111-000000000002")
+        head = {"type": "message", "id": "u1", "timestamp": _iso_utc(old - 500), "message": {"role": "user", "content": "x"}}
+        tail = {"type": "message", "id": "u2", "timestamp": _iso_utc(old - 400), "message": {"role": "user", "content": "y"}}
+        p_parent = _write_pi_session(self.pi_home, slug, parent, header_ts=_iso_utc(old - 600), mtime=old, entries=[head])
+        p_child = _write_pi_session(
+            self.pi_home, slug, child, header_ts=_iso_utc(old - 450), mtime=old, parent_session=str(p_parent), entries=[head, tail],
+        )
+        _add_pi_thread(db, tid="t-p", title="Parent", jsonl_path=p_parent, head_id="u1", deleted_at=_iso_utc(old),
+                       turns=[("tp", "completed", _iso_utc(old - 500), _iso_utc(old - 500), "u1")])
+        _add_pi_thread(db, tid="t-c", title="Child", jsonl_path=p_child, head_id="u2", deleted_at=_iso_utc(old),
+                       turns=[("tc", "completed", _iso_utc(old - 400), _iso_utc(old - 400), "u2")])
+
+        def delete_child(age_hours: float) -> None:
+            conn = sqlite3.connect(db)
+            conn.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=? WHERE thread_id='t-c'", (_iso_utc(now - age_hours * 3600),))
+            conn.commit()
+            conn.close()
+
+        tr = mod.Translator("en")
+        real_build = mod.build_pi_plan
+        with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                mock.patch.object(mod.time, "time", return_value=now):
+            for age, min_age, note, hard in (
+                (5.9, 0.0, "@note_pi_floor", "pi_cooldown_floor"),
+                (6.1, 0.0, None, None),
+                (6.1, 12.0, "@note_cooldown", None),
+                (12.1, 12.0, None, None),
+            ):
+                with self.subTest(age=age, min_age=min_age):
+                    delete_child(age)
+                    rep, _ = real_build(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=min_age, skip_lsof=True)
+                    assert rep is not None
+                    by_u = {s.uuid: s for s in rep.sessions}
+                    self.assertEqual((by_u[child].skip_reason, by_u[child].hard_block_reason), (note, hard))
+                    self.assertEqual(by_u[child].selected, note is None)
+                    self.assertEqual(by_u[parent].category, "DELETED" if note is None else "ACTIVE", "held-back child must rescue its parent")
+
+            # A session previewed outside the window but re-touched into it is held back; an explicit in-cooldown pick is not.
+            delete_child(6.1)
+            rep, _ = real_build(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=0.0, skip_lsof=True)
+            both = [s for s in rep.sessions if s.category == "DELETED"]
+            self.assertEqual({s.uuid for s in both}, {parent, child})
+            res = mod.reverify_pi_before_execute(self.t3_home, tr, both, pi_home=self.pi_home, min_age_hours=12.0, skip_lsof=True)
+            self.assertIn(tr("rev_cooldown"), [why for s, why in res.blocked if s.uuid == child])
+            self.assertEqual(res.approved, [])
+            rep, _ = real_build(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=12.0, skip_lsof=True)
+            pick = [s for s in rep.sessions if s.uuid == child]
+            self.assertTrue(pick[0].too_recent and pick[0].selectable_in_tui)
+            res = mod.reverify_pi_before_execute(self.t3_home, tr, pick, pi_home=self.pi_home, min_age_hours=12.0, skip_lsof=True)
+            self.assertEqual([s.uuid for s in res.approved], [child])
+
+            # Home toggle: Pi is rescanned only when a session sits between the floor and the cooldown.
+            cfg_file = self.cfg_home / "t3-session-cleaner" / "config.json"
+            args = mod.build_arg_parser().parse_args(["--t3-home", str(self.t3_home), "--pi-home", str(self.pi_home), "--skip-lsof", "--lang", "en"])
+            prefs = {
+                "antigravity": mod.TuiProviderPref(False, {"deleted", "index"}),
+                "claude": mod.TuiProviderPref(False, {"deleted"}),
+                "pi": mod.TuiProviderPref(True, {"deleted"}),
+            }
+            for age, remote, scans in ((6.1, False, 2), (6.1, True, 2), (12.1, False, 0)):
+                with self.subTest(age=age, remote=remote):
+                    cfg_file.unlink(missing_ok=True)
+                    delete_child(age)
+                    rep, _ = real_build(self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=12.0, skip_lsof=True)
+                    frames: List[str] = []
+                    keys = iter(["c", "c", "q"])
+                    with mock.patch.object(mod, "_REMOTE_SSH_ACTIVE", remote), \
+                            mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                            mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                            mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                            mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                            mock.patch.object(mod, "paint_screen", side_effect=lambda buf, *_a, **_kw: frames.append("\n".join(buf))), \
+                            mock.patch.object(mod, "read_key", side_effect=lambda: next(keys)), \
+                            mock.patch.object(mod, "build_pi_plan", side_effect=real_build) as build:
+                        self.assertEqual(mod.run_interactive_menu(
+                            self.t3_home, [rep], args, mod.Style(False), tr, init_provider_prefs=prefs,
+                        ), 0)
+                    self.assertEqual(build.call_count, scans)
+                    first, off, on = [f for f in frames if "Scanning Pi" not in f]
+                    self.assertIn("Cooldown off", off)
+                    self.assertIn("· 100%", off)
+                    for f in (first, on):
+                        self.assertIn("Cooldown 12h", f)
+                        self.assertEqual("· 100%" in f, scans == 0)
+                    self.assertEqual("Remote session: cooldown" in off, remote)
+                    self.assertEqual(cfg_file.exists(), not remote)
+
     def test_pi_cooldown_ctime_process_cwd_probes_and_cli_matrix(self) -> None:
         db = _make_pi_t3_db(self.t3_home)
         now = time.time()
@@ -693,7 +786,7 @@ class TestPiCleanup(unittest.TestCase):
         ):
             self.assertTrue(mod._pi_is_proc_match(*yes_pi), f"missed {yes_pi}")
 
-        # (2) Unconditional 24h cooldown: --min-age 0 --skip-lsof CANNOT bypass recent mtime, recent deleted_at, or fresh st_ctime!
+        # (2) Unconditional 6h floor: --min-age 0 --skip-lsof CANNOT bypass recent mtime, recent deleted_at, or fresh st_ctime!
         u_rec_del = "44444444-1111-4111-8111-000000000001"
         u_old_ok = "44444444-1111-4111-8111-000000000002"
         p_rec = _write_pi_session(
@@ -707,14 +800,14 @@ class TestPiCleanup(unittest.TestCase):
         _add_pi_thread(db, tid="t-rec", title="RecDel", jsonl_path=p_rec, head_id="r1", deleted_at=recent_iso, turns=[("tr1", "completed", _iso_utc(old - 500), _iso_utc(old - 500), "r1")])
         _add_pi_thread(db, tid="t-ok", title="OldOk", jsonl_path=p_ok, head_id="k1", deleted_at=old_iso, turns=[("tk1", "completed", _iso_utc(old - 500), _iso_utc(old - 500), "k1")])
 
-        # Notice real files created just now have fresh st_ctime (now) -> MUST be blocked by st_ctime 24h guard!
+        # Notice real files created just now have fresh st_ctime (now) -> MUST be blocked by st_ctime 6h guard!
         with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)):
             rep_ctime, _ = mod.build_pi_plan(
                 self.t3_home, pi_home=self.pi_home, pi_scope="deleted", min_age_hours=0.0, skip_lsof=True,
             )
             assert rep_ctime is not None
             by_ct = {s.uuid: s for s in rep_ctime.sessions}
-            self.assertEqual(by_ct[u_old_ok].hard_block_reason, "pi_cooldown_24h")
+            self.assertEqual(by_ct[u_old_ok].hard_block_reason, "pi_cooldown_floor")
             self.assertFalse(by_ct[u_old_ok].selected)
 
         # Simulate aged st_ctime via time.time() shifted +48h: old_ok becomes eligible while recent deleted_at stays blocked!
@@ -731,7 +824,7 @@ class TestPiCleanup(unittest.TestCase):
         assert rep_aged is not None
         by_ag = {s.uuid: s for s in rep_aged.sessions}
         self.assertTrue(by_ag[u_old_ok].selected)
-        self.assertEqual(by_ag[u_rec_del].hard_block_reason, "pi_cooldown_24h")
+        self.assertEqual(by_ag[u_rec_del].hard_block_reason, "pi_cooldown_floor")
         self.assertFalse(by_ag[u_rec_del].selected)
 
         # (3) Linux /proc/<pid>/cwd with ' (deleted)' suffix + environ T3CODE_THREAD_ID probe.
@@ -819,7 +912,7 @@ class TestPiCleanup(unittest.TestCase):
         _add_pi_thread(db, tid="t-e1", title="E2E1", jsonl_path=p1, head_id="m1", deleted_at=old_iso, turns=[("te1", "completed", _iso_utc(t1), _iso_utc(t1), "m1")])
         _add_pi_thread(db, tid="t-e2", title="E2E2", jsonl_path=p2, head_id="m2", deleted_at=old_iso, turns=[("te2", "completed", _iso_utc(t1), _iso_utc(t1), "m2")])
 
-        # Shift clock +48h so freshly created files pass st_ctime 24h floor in isolated test.
+        # Shift clock +48h so freshly created files pass st_ctime 6h floor in isolated test.
         shifted_now = now + 48 * 3600
 
         # (1) Post-move appendFileSync fragment reappearance:
@@ -941,7 +1034,7 @@ class TestPiCleanup(unittest.TestCase):
         # (4) Session bindings: D5's provider_session S2 is missing; D6's S2 is running & bound via bindings to live L!
         u5, p5 = make_del(5, "t-d5")
         u6, _p6 = make_del(6, "t-d6")
-        # (5) D7 has a second deleted thread bound via provider_session_bindings with a RECENT deleted_at -> blocked by 24h!
+        # (5) D7 has a second deleted thread bound via provider_session_bindings with a RECENT deleted_at -> blocked by the 6h floor!
         u7, _p7 = make_del(7, "t-d7")
         # (6) D8 has ONLY a codex-attributed turn (no Pi turn) -> MUST NOT reconcile user message!
         u8 = "77777777-1111-4111-8111-000000000008"
@@ -1033,7 +1126,7 @@ class TestPiCleanup(unittest.TestCase):
             for prot_u in (u1, u2, u3, u4, u5, u6, u8, u9, u10):
                 self.assertEqual(by_u[prot_u].category, "ACTIVE", f"expected {prot_u} protected")
                 self.assertFalse(by_u[prot_u].selected)
-            self.assertEqual(by_u[u7].hard_block_reason, "pi_cooldown_24h")
+            self.assertEqual(by_u[u7].hard_block_reason, "pi_cooldown_floor")
             self.assertFalse(by_u[u7].selected)
             # Directly verify D10 fails specifically on rev_pi_parent (not unreconciled message!).
             _, _, entries_d, _, _, _, _ = mod._scan_pi_disk(self.pi_home)
@@ -1134,7 +1227,7 @@ class TestPiCleanup(unittest.TestCase):
         with p_ret.open("a", encoding="utf-8") as fh:
             fh.write('{"type":"toolResult","id":"tr-esc","details":{"spill\\u0050ath":' + json.dumps(str(ext_link / "out.txt")) + '}}\n')
 
-        # (4) Blobs dir self recent mtime blocks candidate via 24h floor!
+        # (4) Blobs dir self recent mtime blocks candidate via 6h floor!
         u_bdir_rec = "88888888-1111-4111-8111-000000000006"
         p_bdir_rec = _write_pi_session(
             self.pi_home, slug, u_bdir_rec, header_ts=_iso_utc(t0), mtime=old,
@@ -1185,7 +1278,7 @@ class TestPiCleanup(unittest.TestCase):
             by_u = {s.uuid: s for s in rep.sessions}
             for prot_u in (u_bad_ts, u_no_id, u_self_p, u_sub_stem, u_esc, u_pa):
                 self.assertEqual(by_u[prot_u].category, "ACTIVE", f"expected {prot_u} protected in preview")
-            self.assertEqual(by_u[u_bdir_rec].hard_block_reason, "pi_cooldown_24h")
+            self.assertEqual(by_u[u_bdir_rec].hard_block_reason, "pi_cooldown_floor")
             self.assertFalse(by_u[u_bdir_rec].selected)
             self.assertTrue(by_u[u_drift].selected)
 
@@ -2044,7 +2137,7 @@ class TestPiCleanup(unittest.TestCase):
             ])
         self.assertEqual(rc_off, 0)
         self.assertIn("No providers enabled.", buf_all_off.getvalue())
-        self.assertIn("Cooldown 24h", buf_all_off.getvalue())
+        self.assertIn("Cooldown 12h", buf_all_off.getvalue())
         self.assertNotIn("No Antigravity profiles found", buf_all_off.getvalue())
 
     def test_perf_space_cache_partial_refresh_and_claude_preview_split(self) -> None:
