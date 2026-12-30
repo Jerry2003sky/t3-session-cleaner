@@ -44,7 +44,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
   <img src="./assets/tui-select-zh.png" alt="t3-session-cleaner 自定义会话勾选视图" width="760" />
 </p>
 
-- **并列 Provider 行与范围抽屉** — 首次默认开启 `Antigravity`，`Claude Code` 与 `Pi` 默认关闭（纯 Claude 环境自动开启 Claude）；停用的 Provider 完全跳过扫盘。光标移至 Provider 行按 `Space` 实时启停（首次启用按需扫描），按 `Enter` 打开专属**范围抽屉**：
+- **并列 Provider 行与范围抽屉** — 首次默认开启 `Antigravity`，`Claude Code` 与 `Pi` 默认关闭（纯 Claude 环境自动开启 Claude）；停用的 Provider 完全跳过扫盘。光标移至 Provider 行按 `Space` 实时启停（首次启用按需扫描并记住上次范围），按 `Enter` 打开专属**范围抽屉**（取消全部勾选后按 `Enter` 将直接停用该 Provider；在未启用项内勾选范围并按 `Enter` 可直接启用）：
   - **Antigravity**：`已删对话`（>24h 冷静期，含子代理）、`旧版`（撤回、`/clear`、恢复失败旧段）、`未关联`（磁盘上无 T3 线程记录的会话）、`失效索引`（无活跃 `agy` 时清理既有失效索引行）。
   - **Claude Code**：`已删对话`（T3 产生的已删线程及历史 attempt）、`压缩旧代`（活跃线程后台压缩旧链，固定 24h 下限，留 K=1 回滚缓冲）。
   - **Pi**：`已删对话`（T3 产生的已删 `.jsonl` 会话及伴生 `-blobs/`，固定 24h 下限）。旧版 Pi 会话作为回滚目标永久受保护。
@@ -55,7 +55,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 | --- | --- |
 | `↑` / `↓` 或 `j` / `k` | 移动光标 / 滚动（长列表可用 `PgUp` / `PgDn` 翻页） |
 | `Space` | 启停 Provider（主面板）· 勾选范围（范围抽屉）· 勾选会话（勾选页） |
-| `Enter` | 打开范围抽屉 / 确认 / 打开视图（确认页可按 `y` 快捷确认） |
+| `Enter` | 打开范围抽屉 / 抽屉内应用、启用或停用 / 确认（确认页可按 `y` 快捷确认） |
 | `a` / `n` / `s` / `b` | 全选已删（含冷静期内）/ 清空 / 显示活跃 / 显示回滚缓冲（勾选页） |
 | `p` | 开关本次清理的 `conversation_summaries.db` 索引同步（确认页 / 勾选页，需无活跃 `agy`） |
 | `r` | 原地重新扫描已启用 Provider 与运行状态 |

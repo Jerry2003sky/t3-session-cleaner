@@ -1388,10 +1388,10 @@ class TestSchedule(AutoCleanCase):
         #     (c) Unchecking all scopes in auto-clean drawer disables that provider cleanly (never zombie "No scope"),
         #         opening a disabled provider starts 0/N and checking a scope enables it, and disabling all providers still refuses Save!
         (self.cfg / "schedule.json").unlink(missing_ok=True)
-        p_cl0: list = []
+        auto_frames: list = []
         # Slots: 0=mode, 1=time, 2=cooldown, 3=ag, 4=claude, 5=pi, 6=save
-        # 1) Move to Claude (4, Off) -> Enter drawer (0/2) -> Space (check Deleted) -> Enter (enables Claude with Deleted)
-        # 2) Enter drawer again -> Space (uncheck Deleted) -> Enter (disables Claude back to Off, is_dirty returns False!)
+        # 1) Move to Claude (4, Off) -> Enter drawer (0/2) -> Space (check Deleted) -> Enter (enables Claude with Deleted -> dirty!)
+        # 2) Enter drawer again -> Space (uncheck Deleted) -> Enter (disables Claude back to Off -> clean!)
         # 3) Move up to Antigravity (3, On) -> Enter drawer -> Space (uncheck Deleted), down*3, Space (uncheck Index) -> Enter (disables AG!)
         # 4) Now all 3 providers are Off -> down*3 to save (6), Enter -> refused! Then Esc exits.
         keys_cl0 = iter([
@@ -1401,16 +1401,41 @@ class TestSchedule(AutoCleanCase):
             "up", "enter", "space", "down", "down", "down", "space", "enter",
             "down", "down", "down", "enter", "esc",
         ])
-        with mock.patch.object(mod, "paint_screen", side_effect=lambda buf: p_cl0.append("\n".join(buf))), \
+        with mock.patch.object(mod, "paint_screen", side_effect=lambda buf: auto_frames.append("\n".join(buf))), \
                 mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_cl0)):
             mod.tui_auto_clean(t, mod.Style(False), self.tr)
-        # Frame after step 1 shows Claude enabled with Deleted; frame after step 2 shows Claude back to Off without Unsaved changes!
-        self.assertTrue(any("● Claude Code  Deleted" in f for f in p_cl0))
-        self.assertTrue(any("○ Claude Code  Off" in f and "Unsaved changes" not in f for f in p_cl0[7:13]))
-        self.assertIn("Enable at least one provider", "\n".join(p_cl0))
+        # Filter outer auto-clean frames (exclude Scope Drawer frames)
+        outer_frames = [f for f in auto_frames if "· Scope" not in f]
+        self.assertFalse(any("No scope" in f for f in outer_frames), "zombie 'No scope' must never appear")
+        # Outer frame after step 1 (index 5 = initial + 4 downs + 1 after drawer enable): Claude On + Unsaved changes
+        self.assertIn("● Claude Code  Deleted", outer_frames[5])
+        self.assertIn("Unsaved changes", outer_frames[5])
+        # Outer frame after step 2 (index 6 = after drawer disable): Claude back to Off + no Unsaved changes
+        self.assertIn("○ Claude Code  Off", outer_frames[6])
+        self.assertNotIn("Unsaved changes", outer_frames[6])
+        self.assertIn("Enable at least one provider", outer_frames[-1])
         self.assertEqual(mod.read_auto_job().state, "off")
         # Backend fail-closed guard still refuses hand-crafted enabled-with-empty-scope settings
         self.assertIsNotNone(mod.AutoSettings(antigravity_enabled=True, antigravity_deleted=False, index=False).validate_scopes())
+
+        #     (d) Enabling then disabling a previously-disabled provider in auto-clean must NOT overwrite its saved remembered scopes on Save!
+        s_rem = mod.AutoSettings(claude="off", claude_deleted=False, claude_superseded=True)
+        mod.enable_auto_clean(s_rem, t, self.tr)
+        # Slots: 0=mode, 1=time, 2=cooldown, 3=ag, 4=claude, 5=pi, 6=save, 7=stop
+        # Enable Claude with Deleted via drawer -> disable Claude via drawer (is_dirty=False) -> Save -> verify remembered superseded preserved!
+        keys_rem = iter([
+            "down", "down", "down", "down",
+            "enter", "space", "enter",
+            "enter", "space", "enter",
+            "down", "down", "enter",
+        ])
+        with mock.patch.object(mod, "paint_screen", side_effect=lambda *_a, **_kw: None), \
+                mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_rem)):
+            res_rem = mod.tui_auto_clean(t, mod.Style(False), self.tr)
+        self.assertIsNotNone(res_rem)
+        reloaded_rem = json.loads((self.cfg / "schedule.json").read_text(encoding="utf-8"))
+        self.assertEqual(reloaded_rem["providers"]["claude"], {"enabled": False, "deleted": False, "superseded": True})
+        mod.disable_auto_clean()
 
 
 if __name__ == "__main__":

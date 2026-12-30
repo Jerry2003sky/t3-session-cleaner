@@ -44,7 +44,7 @@ Run `t3-session-cleaner` in a terminal (at least 74×20; colors adapt to light o
   <img src="./assets/tui-select-en.png" alt="t3-session-cleaner per-session selector" width="760" />
 </p>
 
-- **Provider rows & Scope Drawer** — `Antigravity` starts enabled by default while `Claude Code` and `Pi` start `Off` (unless a pure-Claude setup is detected); disabled providers skip disk scanning completely. Press `Space` on a provider row to enable/disable it (lazy-scanning on first enable) and `Enter` to configure its **Scope Drawer**:
+- **Provider rows & Scope Drawer** — `Antigravity` starts enabled by default while `Claude Code` and `Pi` start `Off` (unless a pure-Claude setup is detected); disabled providers skip disk scanning completely. Press `Space` on a provider row to enable/disable it (lazy-scanning on first enable and remembering your last scopes) and `Enter` to open its **Scope Drawer** (clearing all scopes and pressing `Enter` disables the provider; selecting scopes on an `Off` provider enables it directly):
   - **Antigravity**: `Deleted` (>24h cooldown, incl. subagents), `Superseded` (rewind/`/clear`/failed-resume segments), `Unlinked` (disk sessions without a T3 thread record), and `Stale index` (pre-existing stale index rows when `agy` is idle).
   - **Claude Code**: `Deleted` (T3-created deleted threads & attempts) and `Superseded forks` (compaction forks of live threads, fixed 24h guard, K=1 rollback buffer kept).
   - **Pi**: `Deleted` (T3-created deleted `.jsonl` sessions & companion `-blobs/`, fixed 24h guard). Superseded Pi sessions stay protected as rollback targets.
@@ -55,7 +55,7 @@ Run `t3-session-cleaner` in a terminal (at least 74×20; colors adapt to light o
 | --- | --- |
 | `↑` / `↓` or `j` / `k` | Move cursor / scroll (`PgUp` / `PgDn` pages long lists) |
 | `Space` | Toggle provider (dashboard) · toggle scope (Scope Drawer) · toggle session (picker) |
-| `Enter` | Open Scope Drawer / confirm / open view (`y` quick-confirms on confirm screen) |
+| `Enter` | Open Scope Drawer / apply, enable or disable in drawer / confirm (`y` quick-confirms on confirm screen) |
 | `a` / `n` / `s` / `b` | Select all deleted (incl. cooldown) / clear / show active / show rollback buffers (picker) |
 | `p` | Toggle `conversation_summaries.db` sync for cleaned sessions (confirm / picker, when `agy` is idle) |
 | `r` | Rescan enabled providers & running status |
