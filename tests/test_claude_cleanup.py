@@ -11,8 +11,10 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
+from unittest import mock
 
 import test_t3_session_cleaner as base
 
@@ -350,7 +352,7 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(len(blocked_live), 1)
         self.assertIn("running", blocked_live[0][1].lower())
 
-    def test_claude_24h_floor_manual_resume_and_circuit_breaker(self) -> None:
+    def test_claude_6h_floor_manual_resume_and_circuit_breaker(self) -> None:
         db = _make_empty_t3_db(self.t3_home)
         old = time.time() - 72 * 3600
         recent = time.time() - 2 * 3600
@@ -360,9 +362,9 @@ class TestClaudeCleanup(unittest.TestCase):
         s1 = "22222222-0000-4000-8000-000000000001"
         s2 = "22222222-0000-4000-8000-000000000002"
         s3 = "22222222-0000-4000-8000-000000000003"
-        _add_claude_thread(db, tid="t-24h", title="Guard", head_uid=s3, attempts=[s0, s1, s2, s3])
+        _add_claude_thread(db, tid="t-guard", title="Guard", head_uid=s3, attempts=[s0, s1, s2, s3])
 
-        # s0 is old (>24h), but has a mid-file manual resume record (entrypoint="cli") hidden beyond 64KB head!
+        # s0 is old (>6h), but has a mid-file manual resume record (entrypoint="cli") hidden beyond 64KB head!
         pad = {"type": "assistant", "sessionId": s0, "message": {"role": "assistant", "content": "x" * 70000}}
         resumed = {"type": "user", "sessionId": s0, "entrypoint": "cli", "message": {"role": "user", "content": "manual"}}
         pad2 = {"type": "assistant", "sessionId": s0, "message": {"role": "assistant", "content": "y" * 140000}}
@@ -406,6 +408,135 @@ class TestClaudeCleanup(unittest.TestCase):
         assert warn_rep is not None
         self.assertIsNotNone(warn_rep.scan_error)
 
+    def test_claude_guard_boundary_and_cooldown_toggle_match_a_fresh_scan(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        proj = self.claude_home / "projects" / "-tmp-demo-repo"
+        now = time.time()
+        forks = [f"55555555-0000-4000-8000-00000000000{i}" for i in range(5)]
+        ages = (12.1, 6.1, 5.9, 72.0, 72.0)  # the last two are the rollback buffer and the live head
+        _add_claude_thread(db, tid="t-live", title="Live", head_uid=forks[-1], attempts=forks)
+        for i, (uid, age) in enumerate(zip(forks, ages)):
+            _write_jsonl(proj / f"{uid}.jsonl", sid=uid, forked_from=forks[i - 1] if i else None, title="Live", mtime=now - age * 3600)
+        dels = {h: f"66666666-0000-4000-8000-{int(h * 10):012d}" for h in (1.0, 6.1, 12.1)}
+        for age, uid in dels.items():
+            stamp = datetime.fromtimestamp(now - age * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            _add_claude_thread(db, tid=f"t-del-{age}", title="Del", head_uid=uid, attempts=[uid], deleted_at=stamp)
+            _write_jsonl(proj / f"{uid}.jsonl", sid=uid, title="Del", mtime=now - 72 * 3600)
+
+        def plan(min_age: float) -> mod.ProfileReport:
+            rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=min_age)
+            assert rep is not None
+            return rep
+
+        def rows(rep: mod.ProfileReport) -> dict:
+            return {
+                s.uuid: (s.too_recent, s.selected, s.skip_reason, s.hard_block_reason, s.selectable_in_tui)
+                for s in rep.sessions if s.category != "ACTIVE"
+            }
+
+        for probe_err, off_sel, on_sel in (
+            (None, {forks[0], forks[1], *dels.values()}, {forks[0], dels[12.1]}),
+            ("ps failed", {forks[0], forks[1], dels[6.1], dels[12.1]}, {forks[0], dels[12.1]}),
+        ):
+            with self.subTest(probe_err=probe_err), \
+                    mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), probe_err)):
+                on, off = plan(mod.DEFAULT_MIN_AGE_HOURS), plan(0.0)
+                want_on, want_off = rows(on), rows(off)
+                self.assertEqual({s.uuid for s in off.sessions if s.selected}, off_sel)
+                self.assertEqual({s.uuid for s in on.sessions if s.selected}, on_sel)
+                self.assertEqual(want_off[forks[2]][3], "claude_cooldown")
+                mod._reapply_reports_cooldown([on], 0.0, time.time())
+                mod._reapply_reports_cooldown([off], mod.DEFAULT_MIN_AGE_HOURS, time.time())
+                self.assertEqual((rows(on), rows(off)), (want_off, want_on))
+
+    def test_probe_failure_keeps_deleted_session_whose_deletion_time_is_unknown(self) -> None:
+        db = _make_empty_t3_db(self.t3_home)
+        proj = self.claude_home / "projects" / "-tmp-demo-repo"
+        live, gone = (f"77777777-0000-4000-8000-00000000000{i}" for i in range(2))
+        old = time.time() - 72 * 3600
+        _add_claude_thread(db, tid="t-live", title="Live", head_uid=live, attempts=[live])
+        _add_claude_thread(db, tid="t-gone", title="Gone", head_uid=gone, attempts=[gone], deleted_at="not-a-time")
+        for uid in (live, gone):
+            _write_jsonl(proj / f"{uid}.jsonl", sid=uid, title="T", mtime=old)
+        companion = proj / gone
+        companion.mkdir()
+        os.utime(companion, (old, old))
+
+        def scan(probe_err: "str | None") -> mod.SessionRecord:
+            with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), probe_err)):
+                rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all", min_age_hours=0.0)
+            assert rep is not None
+            return next(s for s in rep.sessions if s.uuid == gone)
+
+        blocked_rec = scan("ps failed")
+        self.assertEqual((blocked_rec.hard_block_reason, blocked_rec.selected), ("claude_cooldown", False))
+
+        # The probe can also start failing after the preview, at either of the two checks before the move.
+        for probes in ([(set(), "ps failed")] * 2, [(set(), None), (set(), "ps failed")], [(set(), None)] * 2):
+            with self.subTest(probes=probes):
+                rec = scan(None)
+                self.assertTrue(rec.selected)
+                with mock.patch.object(mod, "_detect_live_claude_sessions", side_effect=probes):
+                    approved, blocked, _ = mod.reverify_claude_before_execute(
+                        self.t3_home, mod.Translator("en"), [rec], claude_home=self.claude_home, min_age_hours=0.0,
+                    )
+                probe_ok = probes[-1][1] is None
+                self.assertEqual((len(approved), len(blocked)), (1, 0) if probe_ok else (0, 1))
+
+    def test_t3_state_changed_during_reverify_needs_a_fresh_preview(self) -> None:
+        proj = self.claude_home / "projects" / "-tmp-demo-repo"
+        db = _make_empty_t3_db(self.t3_home)
+        chain = [f"88888888-0000-4000-8000-00000000000{i}" for i in range(3)]
+        gone = "88888888-0000-4000-8000-00000000000a"
+        old = time.time() - 72 * 3600
+        just_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        _add_claude_thread(db, tid="t-live", title="Live", head_uid=chain[-1], attempts=chain)
+        _add_claude_thread(db, tid="t-other", title="Other", head_uid="88888888-0000-4000-8000-00000000000b", attempts=[])
+        _write_jsonl(proj / "88888888-0000-4000-8000-00000000000b.jsonl", sid="88888888-0000-4000-8000-00000000000b", title="O", mtime=old)
+        _add_claude_thread(db, tid="t-gone", title="Gone", head_uid=gone, attempts=[gone], deleted_at="2026-01-01T00:00:00.000Z")
+        for i, uid in enumerate(chain):
+            _write_jsonl(proj / f"{uid}.jsonl", sid=uid, forked_from=chain[i - 1] if i else None, title="Live", mtime=old)
+        _write_jsonl(proj / f"{gone}.jsonl", sid=gone, title="Gone", mtime=old)
+        (proj / gone).mkdir()
+        os.utime(proj / gone, (old, old))
+        real_scan = mod._find_referenced_claude_companions
+        pristine = db.read_bytes()
+        set_deleted = "UPDATE orchestration_v2_projection_threads SET deleted_at = '{}' WHERE thread_id = '{}'"
+        roll_back_head = (
+            f"UPDATE orchestration_v2_projection_provider_threads SET payload_json = replace(payload_json, '{chain[2]}', '{chain[1]}')"
+        )
+
+        for has_companion in (True, False):
+            if not has_companion:
+                (proj / gone).rmdir()
+            for sql, kept in (
+                ("SELECT 1", set()),
+                (set_deleted.format(just_now, "t-live"), {chain[0]}),
+                (set_deleted.format("bad", "t-live"), {chain[0]}),
+                (roll_back_head, {chain[0]}),
+                (set_deleted.format(just_now, "t-gone"), {gone}),
+                (set_deleted.format("bad", "t-gone"), {gone}),
+            ):
+                with self.subTest(has_companion=has_companion, sql=sql), \
+                        mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), None)):
+                    db.write_bytes(pristine)
+                    rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all")
+                    assert rep is not None
+                    chosen = [s for s in rep.sessions if s.selected]
+                    self.assertEqual({s.uuid for s in chosen}, {chain[0], gone})
+
+                    def scan_while_t3_changes(*args: object) -> object:
+                        with sqlite3.connect(db) as conn:
+                            conn.execute(sql)
+                        return real_scan(*args)
+
+                    with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=scan_while_t3_changes):
+                        approved, blocked, _ = mod.reverify_claude_before_execute(
+                            self.t3_home, mod.Translator("en"), chosen, claude_home=self.claude_home,
+                        )
+                    self.assertEqual({s.uuid for s, _why in blocked}, kept)
+                    self.assertEqual({s.uuid for s in approved}, {chain[0], gone} - kept)
+
     def test_claude_companions_trash_bundle_symlink_and_restore(self) -> None:
         db = _make_empty_t3_db(self.t3_home)
         old = time.time() - 72 * 3600
@@ -440,7 +571,7 @@ class TestClaudeCleanup(unittest.TestCase):
             mtime=old,
         )
 
-        # Create companion dirs for s0, del_ref, del_free (aged past 24h cooldown)
+        # Create companion dirs for s0, del_ref, del_free (aged past the cooldown)
         for uid in (s0, del_ref, del_free):
             tr_dir = proj / uid / "tool-results"
             tr_dir.mkdir(parents=True, exist_ok=True)
@@ -760,7 +891,7 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(rh, sym_claude)
         self.assertIsNotNone(mwarn)
 
-        # (2) Huge PID in sessions/*.json does not raise OverflowError; failed probe blocks <24h deleted sessions!
+        # (2) Huge PID in sessions/*.json does not raise OverflowError; failed probe blocks <6h deleted sessions!
         d_recent = "66666666-0000-4000-8000-000000000001"
         _add_claude_thread(db, tid="t-drec", title="RecentDel", head_uid=d_recent, attempts=[d_recent], deleted_at="2026-12-20T00:00:00.000Z")
         _write_jsonl(proj / f"{d_recent}.jsonl", sid=d_recent, title="RecentDel", mtime=recent)
@@ -771,6 +902,19 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertFalse(mod._pid_alive(1 << 100))
         _, huge_err = mod._detect_live_claude_sessions(real_claude)
         self.assertIsNotNone(huge_err)
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(real_claude), "--disable", "antigravity", "--claude", "all",
+             "--apply", "-y", "--no-color", "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 2, res.stdout)
+        self.assertIn("Claude Code live-process probe failed; none of its sessions were cleaned", res.stderr)
+        self.assertTrue((proj / f"{d_recent}.jsonl").exists())
+        rc, _ = base.run_pty(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(real_claude), "--claude", "all", "--lang", "en"],
+            self.env, cols=100, rows=30, steps=[(b"r", "Claude live-session probe failed (claude)"), b"q"],
+        )
+        self.assertEqual(rc, 0)
         (sdir / "huge.json").unlink()
         with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), "ps exit 1")):
             rep, _ = mod.build_claude_plan(
@@ -857,7 +1001,7 @@ class TestClaudeCleanup(unittest.TestCase):
         _write_jsonl(proj_a / f"{dup_uid}.jsonl", sid=dup_uid, title="Dup", mtime=old)
         _write_jsonl(proj_b / f"{dup_uid}.jsonl", sid=dup_uid, title="Dup", mtime=old)
 
-        # (2) Same UUID in both live attempt and deleted thread -> live thread wins (24h floor + companion kept)
+        # (2) Same UUID in both live attempt and deleted thread -> live thread wins (6h floor + companion kept)
         shared_u = "77777777-0000-4000-8000-000000000010"
         live_mid = "77777777-0000-4000-8000-000000000011"
         live_hd = "77777777-0000-4000-8000-000000000012"
@@ -1174,7 +1318,7 @@ class TestClaudeCleanup(unittest.TestCase):
         # Restore ahp for subsequent sub-checks
         _write_jsonl(ahp, sid=a_hd, title="ActLine2", mtime=old)
 
-        # (5) N4 + R2 + Flash #5: Corrupt or invalid-typed sessions/<pid>.json triggers probe_err, enforces 24h floor
+        # (5) N4 + R2 + Flash #5: Corrupt or invalid-typed sessions/<pid>.json triggers probe_err, enforces 6h floor
         #     using max(mtime, deleted_at), and MenuSnapshot.deep_targets MUST exclude that blocked deleted session!
         self.assertIsNotNone(mod.CLAUDE_CMDLINE_UUID_RE.search(f"claude -r {del_b}"))
         d_just_del = "99999999-0000-4000-8000-000000000020"
@@ -1238,7 +1382,7 @@ class TestClaudeCleanup(unittest.TestCase):
     def test_claude_four_state_decoupling_matrix_cli_auto_ssh_and_tui(self) -> None:
         from unittest import mock
 
-        # Build mixed fixture: Antigravity (deleted + superseded) AND Claude (deleted + old fork + recent <24h fork)
+        # Build mixed fixture: Antigravity (deleted + superseded) AND Claude (deleted + old fork + recent <6h fork)
         acps, agy_dels = base.make_fixture(self.t3_home, del_sizes=(2048,))
         db = self.t3_home / "userdata" / "statev2.sqlite"
         old = time.time() - 72 * 3600
@@ -1272,7 +1416,7 @@ class TestClaudeCleanup(unittest.TestCase):
         _write_jsonl(proj / f"{c_head}.jsonl", sid=c_head, forked_from=c_buf, title="MatLive", mtime=old)
         _write_jsonl(proj / f"{c_del}.jsonl", sid=c_del, title="MatDel", mtime=old)
 
-        # (1) 4-state x Antigravity-superseded orthogonality matrix (plan & CLI -n + --min-age 0 still enforces 24h fork floor)
+        # (1) 4-state x Antigravity-superseded orthogonality matrix (plan & CLI -n + --min-age 0 still enforces 6h fork floor)
         for c_scope, agy_sup_flag, exp_claude_sel in (
             ("off", False, set()),
             ("off", True, set()),
@@ -1295,7 +1439,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 assert c_rep is not None
                 got_c = {s.uuid for s in c_rep.sessions if s.selected}
                 self.assertEqual(got_c, exp_claude_sel)
-                # c_new_fork (<24h) is NEVER selected even under --min-age 0!
+                # c_new_fork (<6h) is NEVER selected even under --min-age 0!
                 self.assertNotIn(c_new_fork, got_c)
                 got_agy_sup = any(s.uuid == agy_sup and s.selected for r in agy_reps for s in r.sessions)
                 self.assertEqual(got_agy_sup, agy_sup_flag)
@@ -1949,7 +2093,7 @@ class TestClaudeCleanup(unittest.TestCase):
         d0 = "ed000000-0000-4000-8000-000000000000"
         d1 = "ed111111-0000-4000-8000-000000000001"
         b_hd = "eb222222-0000-4000-8000-000000000002"
-        # Second live chain whose buffer is <24h (blocked by fixed 24h guard even under 'b')
+        # Second live chain whose buffer is <6h (blocked by fixed 6h guard even under 'b')
         y0 = "ef000000-0000-4000-8000-000000000000"
         y1 = "ef111111-0000-4000-8000-000000000001"
         y2 = "ef222222-0000-4000-8000-000000000002"
@@ -2008,7 +2152,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 mod.print_report([rep], parser.parse_args(["-n", "-v", "--no-color", "--lang", lang]), mod.Style(False), mod.Translator(lang), self.t3_home)
             self.assertIn(exp_badge, buf_v.getvalue())
 
-        # Also verify <24h DELETED + rollback_buffer is excluded from del_recent
+        # Also verify <6h DELETED + rollback_buffer is excluded from del_recent
         by_u[d1].too_recent = True
         snap_rec_buf = mod.build_menu_snapshot([rep], claude_scope="all", has_claude_hint=True)
         self.assertNotIn(d1, {s.uuid for s in snap_rec_buf.del_recent})

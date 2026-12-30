@@ -79,7 +79,7 @@ class TestAgyGuard(AutoCleanCase):
             rows = self._by_id(self._plan(t))
             for uid in (UNKNOWN_ID, SUPER_ID):
                 self.assertFalse(rows[uid].locked, "agy must not hold the file, or this proves nothing")
-                self.assertEqual(rows[uid].hard_block_reason, "agy_active_24h")
+                self.assertEqual(rows[uid].hard_block_reason, "agy_active_guard")
                 self.assertFalse(rows[uid].selected)
                 self.assertFalse(rows[uid].selectable_in_tui)
                 self.assertEqual(rows[uid].skip_reason, "@note_agy")
@@ -90,13 +90,73 @@ class TestAgyGuard(AutoCleanCase):
         rows = self._by_id(self._plan(t))
         self.assertTrue(all(s.selected and s.hard_block_reason is None for s in rows.values()))
 
-    def test_guard_window_is_a_fixed_24_hours(self):
-        for hours, min_age, held in ((23.9, 0.0, True), (23.9, 1.0, True), (24.1, 0.0, False), (24.1, 48.0, False)):
+    def test_guard_window_is_a_fixed_12_hours(self):
+        for hours, min_age, held in ((11.9, 0.0, True), (11.9, 1.0, True), (12.1, 0.0, False), (12.1, 48.0, False)):
             with self.subTest(hours=hours, min_age=min_age):
                 t, acps, _ = self._fixture(f"t_win_{hours}_{min_age}", age_hours=hours)
                 with self._agy(acps[0]):
                     rows = self._by_id(self._plan(t, min_age=min_age))
-                self.assertEqual({rows[u].hard_block_reason == "agy_active_24h" for u in (UNKNOWN_ID, SUPER_ID)}, {held})
+                self.assertEqual({rows[u].hard_block_reason == "agy_active_guard" for u in (UNKNOWN_ID, SUPER_ID)}, {held})
+
+    def test_in_memory_cooldown_toggle_matches_a_fresh_scan(self):
+        def rows(reports):
+            return {
+                u: (s.too_recent, s.selected, s.skip_reason, s.hard_block_reason, s.selectable_in_tui)
+                for u, s in self._by_id(reports).items()
+            }
+
+        for hours in (1.0, 11.9, 12.1):
+            for running in (False, True):
+                with self.subTest(hours=hours, agy=running):
+                    t, acps, _ = self._fixture(f"t_toggle_{hours}_{running}", age_hours=hours)
+                    with self._agy(acps[0]) if running else contextlib.nullcontext():
+                        on, off = self._plan(t, min_age=mod.DEFAULT_MIN_AGE_HOURS), self._plan(t)
+                    want_on, want_off = rows(on), rows(off)
+                    self.assertEqual(want_on != want_off, hours < 12)
+                    mod._reapply_reports_cooldown(on, 0.0, time.time())
+                    mod._reapply_reports_cooldown(off, mod.DEFAULT_MIN_AGE_HOURS, time.time())
+                    self.assertEqual((rows(on), rows(off)), (want_off, want_on))
+
+    def test_index_refresh_notices_agy_before_the_cooldown_is_switched_off(self):
+        t, acps, _ = self._fixture("t_refresh", del_sizes=(), orphan_ids=("33333333-3333-3333-3333-000000000001",))
+        args = mod.build_arg_parser().parse_args(["--t3-home", str(t), "--lang", "en"])
+        snaps = []
+        real_snapshot = mod.build_menu_snapshot
+
+        def snapshot(*a, **kw):
+            snaps.append(real_snapshot(*a, **kw))
+            return snaps[-1]
+
+        with mock.patch.object(mod, "RawTerminalSession", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(mod, "_term_size", return_value=(74, 20)), \
+                mock.patch.object(mod, "paint_screen"), \
+                mock.patch.object(mod, "build_menu_snapshot", side_effect=snapshot):
+            agy = self._agy(acps[0])
+
+            def keys():
+                agy.__enter__()  # agy starts after the first scan, right before the index-only refresh
+                yield "enter"
+                yield "c"
+                yield "q"
+
+            pressed = keys()
+            try:
+                with mock.patch.object(mod, "read_key", side_effect=lambda: next(pressed)):
+                    self.assertEqual(mod.run_interactive_menu(
+                        t, self._plan(t, min_age=mod.DEFAULT_MIN_AGE_HOURS), args, mod.Style(False), mod.Translator("en"),
+                        init_provider_prefs={
+                            "antigravity": mod.TuiProviderPref(True, {"superseded", "unknown", "index"}),
+                            "claude": mod.TuiProviderPref(False, {"deleted"}),
+                            "pi": mod.TuiProviderPref(False, {"deleted"}),
+                        },
+                    ), 0)
+            finally:
+                agy.__exit__(None, None, None)
+        self.assertEqual(len(snaps), 3)  # start, index refresh, toggle
+        self.assertTrue(snaps[-1].busy_acps)
+        self.assertEqual(snaps[-1].clean_targets, [])
 
     def test_agy_started_after_the_scan_is_caught_before_writing(self):
         t, acps, deleted = self._fixture("t_late")
@@ -132,7 +192,7 @@ class TestAgyGuard(AutoCleanCase):
         fail = {acps[0].parent: (False, "ps failed")}
         with mock.patch.object(mod, "inspect_plan_probes", return_value=(True, None, {acps[0]: (set(), False, None)}, fail)):
             rows = self._by_id(self._plan(t))
-            self.assertEqual((rows[UNKNOWN_ID].hard_block_reason, rows[SUPER_ID].hard_block_reason), ("agy_active_24h", "agy_active_24h"))
+            self.assertEqual((rows[UNKNOWN_ID].hard_block_reason, rows[SUPER_ID].hard_block_reason), ("agy_active_guard", "agy_active_guard"))
             approved, _ = mod.reverify_before_execute(t, mod.Translator("en"), chosen, skip_lsof=False, min_age_hours=0.0)
         self.assertEqual({s.uuid for s in approved}, set(deleted))
 
@@ -169,7 +229,7 @@ class TestAgyGuard(AutoCleanCase):
         (acps[1] / "conversations" / f"{other}.db").write_bytes(b"U")
         with self._agy(acps[0]):
             rows = self._by_id(self._plan(t))
-            self.assertEqual(rows[UNKNOWN_ID].hard_block_reason, "agy_active_24h")
+            self.assertEqual(rows[UNKNOWN_ID].hard_block_reason, "agy_active_guard")
             self.assertTrue(rows[other].selected)
 
     def test_second_cleanup_is_refused_while_one_is_running(self):
@@ -273,6 +333,37 @@ class TestSchedule(AutoCleanCase):
                 names = {"deleted": deleted[0], "super": SUPER_ID, "unknown": UNKNOWN_ID}
                 self.assertEqual({k for k, u in names.items() if not (conv / f"{u}.db").exists()}, expected)
                 self.assertEqual((self._last()["state"], self._last()["sessions"]), ("done", len(expected)))
+
+    def test_default_cooldown_is_12_hours_and_pi_keeps_its_floor(self):
+        import test_pi_cleanup as pi_t
+
+        for hours, cleaned in ((11.0, False), (13.0, True)):
+            with self.subTest(hours=hours):
+                t = self.root / f"t_auto_{hours:g}"
+                acps, deleted = base.make_fixture(t, del_age_hours=hours, del_sizes=(1024,))
+                self._settings(index=False)
+                self.assertEqual(self._run(t), 0)
+                self.assertEqual(not (acps[0] / "conversations" / f"{deleted[0]}.db").exists(), cleaned)
+
+        now = time.time() + 72 * 3600  # Age st_ctime of the Pi files past every window.
+        old = time.time() - 3600
+        uid = "33333333-3333-4333-8333-000000000077"
+        for hours, ignore, cleaned in ((5.0, True, False), (7.0, True, True), (11.0, False, False), (13.0, False, True)):
+            with self.subTest(pi_hours=hours, ignore=ignore):
+                t, pi_home = self.root / f"t_pi_{hours:g}", self.root / f"pi_{hours:g}"
+                pi_home.mkdir()
+                entry = {"type": "message", "id": "d1", "timestamp": pi_t._iso_utc(old - 500), "message": {"role": "user", "content": "d"}}
+                path = pi_t._write_pi_session(pi_home, "--auto--", uid, header_ts=pi_t._iso_utc(old - 600), mtime=old, entries=[entry])
+                pi_t._add_pi_thread(
+                    pi_t._make_pi_t3_db(t), tid="t-del", title="Del", jsonl_path=path, head_id="d1", deleted_at=pi_t._iso_utc(now - hours * 3600),
+                    turns=[("td", "completed", pi_t._iso_utc(old - 500), pi_t._iso_utc(old - 500), "d1")],
+                )
+                cfg = mod.AutoSettings(antigravity_enabled=False, index=False, pi_enabled=True, pi_deleted=True, ignore_cooldown=ignore)
+                mod.enable_auto_clean(cfg, t, self.tr, pi_home=pi_home)
+                with mock.patch.object(mod, "_detect_active_pi_cwds", return_value=(set(), set(), None)), \
+                        mock.patch.object(mod.time, "time", return_value=now), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(mod.run_auto_clean(t, mod.Style(False), self.tr, pi_home=pi_home), 0)
+                self.assertEqual(not path.exists(), cleaned)
 
     def test_default_cooldown_and_nothing_to_do_leaves_trash_alone(self):
         t = self.root / "t_default"

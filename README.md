@@ -45,9 +45,9 @@ Run `t3-session-cleaner` in a terminal (at least 74×20; colors adapt to light o
 </p>
 
 - **Provider rows & Scope Drawer** — `Antigravity` starts enabled by default while `Claude Code` and `Pi` start `Off` (unless a pure-Claude setup is detected); disabled providers skip disk scanning completely. Press `Space` on a provider row to enable/disable it (lazy-scanning on first enable and remembering your last scopes) and `Enter` to open its **Scope Drawer** (clearing all scopes and pressing `Enter` disables the provider; selecting scopes on an `Off` provider enables it directly):
-  - **Antigravity**: `Deleted` (>24h cooldown, incl. subagents), `Superseded` (rewind/`/clear`/failed-resume segments), `Unlinked` (disk sessions without a T3 thread record), and `Stale index` (pre-existing stale index rows when `agy` is idle).
-  - **Claude Code**: `Deleted` (T3-created deleted threads & attempts) and `Superseded forks` (compaction forks of live threads, fixed 24h guard, K=1 rollback buffer kept).
-  - **Pi**: `Deleted` (T3-created deleted `.jsonl` sessions & companion `-blobs/`, fixed 24h guard). Superseded Pi sessions stay protected as rollback targets.
+  - **Antigravity**: `Deleted` (>12h cooldown by default, incl. subagents), `Superseded` (rewind/`/clear`/failed-resume segments), `Unlinked` (disk sessions without a T3 thread record), and `Stale index` (pre-existing stale index rows when `agy` is idle).
+  - **Claude Code**: `Deleted` (T3-created deleted threads & attempts) and `Superseded forks` (compaction forks of live threads, 12h cooldown by default, fixed 6h guard, K=1 rollback buffer kept).
+  - **Pi**: `Deleted` (T3-created deleted `.jsonl` sessions & companion `-blobs/`, 12h cooldown by default, fixed 6h guard). Superseded Pi sessions stay protected as rollback targets.
 - **Clean now** — cleans the union of all enabled providers' selected scopes in one pass (including Antigravity stale index rows when `Stale index` is on). TUI toggles and scopes save locally in `config.json` and never affect CLI `--apply`, Auto clean, or `--ssh`; CLI provider flags override only that run.
 - **Select manually…** — inspect and pick individual sessions across enabled providers, including cooldown sessions, unlinked Antigravity sessions, or Claude rollback buffers via `b`.
 
@@ -58,6 +58,7 @@ Run `t3-session-cleaner` in a terminal (at least 74×20; colors adapt to light o
 | `Enter` | Open Scope Drawer / apply, enable or disable in drawer / confirm / open view (`y` quick-confirms on confirm screen) |
 | `a` / `n` / `s` / `b` | Select all deleted (incl. cooldown) / clear / show active / show rollback buffers (picker) |
 | `p` | Toggle `conversation_summaries.db` sync for cleaned sessions (confirm / picker, when `agy` is idle) |
+| `c` | Turn the cooldown on / off (dashboard; remembered for later TUI runs, except with an explicit `--min-age` or over `--ssh`; CLI and Auto Clean are unaffected) |
 | `r` | Rescan enabled providers & running status |
 | `l` | Switch English / 中文 live |
 | `Esc` / `q` / `Ctrl-C` | Back / quit (backing out of manual confirm keeps your picks) |
@@ -67,7 +68,7 @@ Run `t3-session-cleaner` in a terminal (at least 74×20; colors adapt to light o
 Open **Auto clean…** from the dashboard, choose a schedule, configure each provider with the same **Scope Drawer**, and turn it on:
 
 - **Schedule** — daily at a fixed time (12:00 by default), or every 1 / 3 / 6 / 12 hours from midnight.
-- **Scope** — defaults to Antigravity `Deleted` + `Stale index` with a 24h cooldown (optional to ignore for Antigravity; fixed 24h floor always applies to Claude compaction forks and Pi). Enabling Claude or Pi pins its resolved `--claude-home` / `--pi-home` into the scheduled job; busy `agy` profiles defer index pruning to the next run.
+- **Scope** — defaults to Antigravity `Deleted` + `Stale index` with a 12h cooldown (can be ignored; a fixed 6h floor still applies to Claude compaction forks, Pi, and deleted Claude sessions when live probing fails). Enabling Claude or Pi pins its resolved `--claude-home` / `--pi-home` into the scheduled job; busy `agy` profiles defer index pruning to the next run.
 - **Same safety checks** — overall check failures abort without writing; single-item failures skip only that item; empty runs never leave an empty Trash bundle. Check `--schedule status` for the last outcome.
 - **Trash still needs emptying** — files move to Trash; empty it to reclaim disk space.
 
@@ -89,10 +90,10 @@ t3-session-cleaner --disable antigravity --pi deleted -n     # Preview Pi only (
 t3-session-cleaner --enable claude --enable pi -n            # Enable specific providers in CLI / TUI (repeatable)
 
 # Clean (moves to Trash; add -y for non-interactive runs)
-t3-session-cleaner --apply                                   # Clean deleted Antigravity sessions (>24h)
+t3-session-cleaner --apply                                   # Clean deleted Antigravity sessions (>12h)
 t3-session-cleaner --apply --claude forks                    # Also clean old Claude compaction forks
 t3-session-cleaner --apply --claude all                      # Also clean deleted Claude chats & compaction forks
-t3-session-cleaner --apply --pi deleted                      # Also clean T3-created deleted Pi sessions (>24h)
+t3-session-cleaner --apply --pi deleted                      # Also clean T3-created deleted Pi sessions (>12h)
 t3-session-cleaner --apply --min-age 0 --include-superseded  # Deep clean Antigravity via CLI
 t3-session-cleaner --apply --prune-summaries                 # Also prune stale index rows (requires agy idle)
 
@@ -129,13 +130,13 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 
 | Provider | Managed Paths | Eligible to Clean | Permanently Protected |
 | --- | --- | --- | --- |
-| **Antigravity** | `conversations/`, `brain/`, `annotations/`, `conversation_summaries.db`, `jetbox_summaries_proto.pb` | Deleted (>24h), Superseded, Unlinked, Stale index | Active/archived threads, subagents & `/swarm`, in-flight tasks, `implicit/` |
-| **Claude Code** | T3-created sessions under `projects/`, `session-env/`, `file-history/` | Deleted T3 threads & attempts, Superseded compaction forks (>24h) | Native Claude Code / Desktop sessions, K=1 rollback buffer, active heads & cited files |
-| **Pi** | T3-created deleted sessions under `sessions/` (`.jsonl` & `.txt`-only `-blobs/`) | Deleted T3 threads (>24h) | Native Pi CLI sessions, `pi-subagents/`, all superseded Pi rollback targets |
+| **Antigravity** | `conversations/`, `brain/`, `annotations/`, `conversation_summaries.db`, `jetbox_summaries_proto.pb` | Deleted (>12h), Superseded, Unlinked, Stale index | Active/archived threads, subagents & `/swarm`, in-flight tasks, `implicit/` |
+| **Claude Code** | T3-created sessions under `projects/`, `session-env/`, `file-history/` | Deleted T3 threads & attempts, Superseded compaction forks (>12h) | Native Claude Code / Desktop sessions, K=1 rollback buffer, active heads & cited files |
+| **Pi** | T3-created deleted sessions under `sessions/` (`.jsonl` & `.txt`-only `-blobs/`) | Deleted T3 threads (>12h) | Native Pi CLI sessions, `pi-subagents/`, all superseded Pi rollback targets |
 
 ### Core Protections
 
-- **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open handles, and a **24h cooldown**. While `agy` is running (or cannot be ruled out), superseded and unlinked Antigravity sessions touched within 24 hours are always kept, even with cooldown ignored.
+- **Conservative by default** — protects active/archived threads, nested subagents & `/swarm` workers, in-flight handoffs/transfers/outbox tasks, open handles, and a **12h cooldown** (press `c` or pass `--min-age` to change it). While `agy` is running (or cannot be ruled out), superseded and unlinked Antigravity sessions touched within 12 hours are always kept, even with the cooldown off; Claude compaction forks and deleted Pi sessions always wait at least 6 hours, as do deleted Claude sessions when live probing fails.
 - **Fail-closed verification** — refuses to run on unknown T3 schemas (e.g. `statev3.sqlite`), aborts if zero active sessions match (circuit breaker), and re-verifies DB state, ownership, cooldown, and handles right before writing.
 - **One-bundle Trash & auto-rollback** — moves cleaned files into a single timestamped folder in system Trash (macOS Trash or Linux `~/.local/share/Trash`) with `manifest.json` and a conflict-safe `restore.sh`; errors or `Ctrl-C` automatically roll back.
 - **Safe live-T3 index pruning** — prunes `conversation_summaries.db` and `jetbox_summaries_proto.pb` while T3 Code stays open only when the target profile has no active `agy` process or open index handles (with PID-namespace visibility verified via `server-owner.sqlite`), backing up a WAL-merged snapshot + original `.pb` + `restore.sh` to Trash first.
@@ -160,9 +161,9 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 
 1. **Schema contract check** — refuses to run (exit `2`) if a newer/unknown `statev*.sqlite` exists or any required `orchestration_v2_*` table or column is missing.
 2. **Circuit breaker** — aborts both file cleanup and index-only pruning if T3 reports live Antigravity threads and sessions exist on disk, yet zero T3-backed sessions match the active whitelist (`ANTIGRAVITY_CONVERSATION_ID` protects the current session without bypassing the breaker).
-3. **Wide whitelist, narrow deletion** — protects active/archived threads, BFS-expanded nested native subagents and `/swarm` workers (`conversation_summaries.db`, `.system_generated/subagents/*.json`, `.system_generated/swarm/members.json`), in-flight handoffs/transfers/outbox entries, `ANTIGRAVITY_CONVERSATION_ID`, open file handles (`lsof` on macOS, `/proc` on Linux), and a 24h cooldown (`max(deleted_at, mtime)`).
+3. **Wide whitelist, narrow deletion** — protects active/archived threads, BFS-expanded nested native subagents and `/swarm` workers (`conversation_summaries.db`, `.system_generated/subagents/*.json`, `.system_generated/swarm/members.json`), in-flight handoffs/transfers/outbox entries, `ANTIGRAVITY_CONVERSATION_ID`, open file handles (`lsof` on macOS, `/proc` on Linux), and a 12h cooldown (`max(deleted_at, mtime)`).
    - Run under the same OS account and PID namespace as T3/agy; cross-PID-namespace or non-dumpable processes cannot be detected by handle probes.
-   - An idle `agy` closes its session files while the session remains open, so superseded and unlinked sessions touched within 24h are always kept while `agy` is running or cannot be ruled out (neither `--min-age 0` nor `--skip-lsof` bypasses this).
+   - An idle `agy` closes its session files while the session remains open, so superseded and unlinked sessions touched within 12h are always kept while `agy` is running or cannot be ruled out (neither `--min-age 0` nor `--skip-lsof` bypasses this).
 4. **TOCTOU re-check** — re-verifies T3 state, ownership, category, `mtime`, cooldown, and open handles immediately before touching disk.
 5. **Restorable Trash bundle &amp; safe index syncing**:
    - **Files**: staged and moved as one timestamped bundle into Trash (`/usr/bin/trash` on macOS; private `0700` same-filesystem FreeDesktop Trash v1.0 on Linux, or `gio trash` across filesystems; if `gio` is unavailable or rejects a mount, point `XDG_DATA_HOME` to a private directory on the data filesystem). Preserves the staging bundle with `restore.sh` if rollback cannot complete.
@@ -184,14 +185,14 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 - **Native session isolation**: requires both T3 DB evidence and pure `t3-code` entrypoint markers; native Claude Code / Desktop sessions are completely ignored, with no unlinked cleanup. Before moving, runs a full-file entrypoint check to skip sessions manually resumed in native Claude Code.
 - **Compaction fork classification**: an older session is a superseded fork only when recorded in the same live thread's `run_attempts` **and** continuously reachable via `forkedFrom` from that thread's active head (`forkedFrom` only expands protection, never deletion). `forks` scope never touches deleted Claude threads or their historical attempts (note Claude Code may still expire old sessions under its own retention policy).
 - **K=1 rollback buffer &amp; chain guard**: keeps the latest ancestor as a rollback buffer (root files with no `forkedFrom` exempt). Buffers count under **Protected** on the dashboard and `-n`, stay hidden by default in **Select manually…**, and unlock only via `b` with a `Buffer` badge — never cleaned by **Clean now**, CLI, or Auto clean. Deleting a fork/buffer before earlier superseded forks of the same thread is blocked to prevent severing the chain.
-- **Companion directories &amp; cooldown**: superseded forks move only `.jsonl` so companion `tool-results` cited by active heads stay intact (those kept directories are not auto-reclaimed later). For deleted Claude threads and attempts, preview sizes are an upper bound — before moving companion directories, all retained `.jsonl` files (including nested `subagents/*.jsonl`) are recursively scanned, keeping any referenced directory or aborting on incomplete scan. Enforces a fixed 24h guard floor on forks (and on `<24h` deleted Claude sessions if live probing fails, even with `--min-age 0`).
+- **Companion directories &amp; cooldown**: superseded forks move only `.jsonl` so companion `tool-results` cited by active heads stay intact (those kept directories are not auto-reclaimed later). For deleted Claude threads and attempts, preview sizes are an upper bound — before moving companion directories, all retained `.jsonl` files (including nested `subagents/*.jsonl`) are recursively scanned, keeping any referenced directory or aborting on incomplete scan. Enforces a fixed 6h guard floor on forks (and on `<6h` deleted Claude sessions if live probing fails, even with `--min-age 0`).
 - **Multi-directory &amp; ownership**: if T3 configures multiple distinct Claude instance directories, only the first is scanned with a warning; in TUI, a Claude-only ownership mismatch disables only Claude cleanup.
 
 **Pi**
 
 - **Canonical path identity &amp; strict scope**: identifies sessions by canonical file path (not UUID), manages only T3-created deleted sessions (`sessions/<slug>/<TS>_<UUID>.jsonl` and companion `<UUID>-blobs/` containing only `.txt` spill files), and permanently protects native Pi CLI sessions, `pi-subagents/`, and all superseded Pi rollback targets.
 - **Turn purity &amp; DB verification**: verifies every bound `provider_sessions` record is stopped and every bound thread is deleted, then reconciles every user turn in the JSONL against T3's `provider_turns` (tail-aligned, zero-tolerance completed intervals) — rejecting imported or natively resumed sessions.
-- **Reference closure &amp; runtime guards**: computes a convergent reference closure (`parentSession` + structured `spillPath`) against the complement of the approved deletion set, enforces a fixed 24h floor on `max(deleted_at, mtime, ctime)` (including companion `-blobs/` directory timestamps), and checks active `pi` process working directories.
+- **Reference closure &amp; runtime guards**: computes a convergent reference closure (`parentSession` + structured `spillPath`) against the complement of the approved deletion set, enforces a fixed 6h floor on `max(deleted_at, mtime, ctime)` (including companion `-blobs/` directory timestamps), and checks active `pi` process working directories.
 - **Config fail-closed**: refuses Pi cleanup if T3 or Pi settings configure custom session directories or redacted instance environments (`--pi-home` overrides directory resolution priority only and never bypasses fail-closed guards).
 
 </details>

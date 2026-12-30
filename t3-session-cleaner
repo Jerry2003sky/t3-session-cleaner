@@ -10,15 +10,15 @@ Design invariants (fail-closed):
   3. Wide whitelist (live + archived threads, nested native subagents, pending
      handoffs/transfers/outbox, open file handles, cooldown window) + narrow
      evidence-based deletion. While `agy` may be running, superseded and unlinked
-     sessions touched within 24h stay: an idle `agy` closes files it still uses.
+     sessions touched within 12h stay: an idle `agy` closes files it still uses.
      For Claude Code, `forkedFrom` only expands protection and never deletion;
      non-T3 native sessions are completely ignored, K=1 rollback buffers are
      protected by default (root files excluded), superseded forks keep a fixed
-     24h cooldown floor and leave companion directories intact, and deleted
+     6h cooldown floor and leave companion directories intact, and deleted
      sessions keep companion directories whenever any retained `.jsonl` cites them.
      For Pi, sessions are keyed by canonical path, v1 allows only DELETED sessions
      with complete turn purity and convergent reference closure (`parentSession` /
-     `spillPath` when candidates have `-blobs/` sidecars), a fixed 24h floor on
+     `spillPath` when candidates have `-blobs/` sidecars), a fixed 6h floor on
      max(deleted_at, mtime, ctime), and active `pi` process cwd checks; superseded
      rollback targets, native Pi sessions, and `pi-subagents` subdirectories are
      permanently protected.
@@ -88,8 +88,9 @@ STATE_DB_RE = re.compile(r"^statev(\d+)\.sqlite$")
 CONV_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".meta", ".pb")
 SQLITE_SIDECAR_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal")
 MANAGED_SESSION_DIRS = ("conversations", "brain", "annotations")
+DEFAULT_MIN_AGE_HOURS = 12.0
 CLAUDE_MANAGED_DIRS = ("projects", "session-env", "file-history")
-CLAUDE_GUARD_SECS = 24 * 3600.0
+CLAUDE_GUARD_SECS = 6 * 3600.0
 CLAUDE_PROFILE_LABEL = "Claude Code"
 CLAUDE_SCOPES: Dict[str, Tuple[str, ...]] = {
     "off": (),
@@ -114,7 +115,7 @@ CLAUDE_COMPANION_REF_RE = re.compile(
     rb"/projects/([^/\"'\s\\]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/"
 )
 PI_MANAGED_DIRS = ("sessions",)
-PI_GUARD_SECS = 24 * 3600.0
+PI_GUARD_SECS = 6 * 3600.0
 PI_PROFILE_LABEL = "Pi"
 PI_FIRST_LINE_MAX_BYTES = 1024 * 1024
 PI_SCOPES: Dict[str, Tuple[str, ...]] = {
@@ -192,7 +193,7 @@ PURGED_THREAD_TITLE = "Deleted thread"
 JETBOX_SUMMARIES_FILENAME = "jetbox_summaries_proto.pb"
 OWNER_LOCK_FILENAME = "server-owner.sqlite"
 AGY_GUARDED_CATEGORIES = ("SUPERSEDED", "UNKNOWN")
-AGY_GUARD_SECS = 24 * 3600.0
+AGY_GUARD_SECS = 12 * 3600.0
 UPDATE_REPO = "Jerry2003sky/t3-session-cleaner"
 UPDATE_LATEST_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
 UPDATE_DOWNLOAD_BASE = f"https://github.com/{UPDATE_REPO}/releases/download"
@@ -275,10 +276,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_time_desc": "←→ 每次调整 30 分钟",
         "auto_gap": "间隔",
         "auto_cooldown": "冷静期",
-        "auto_cooldown_24": "24 小时",
-        "auto_cooldown_24_desc": "已删对话先保留 24 小时",
+        "auto_cooldown_default": "12 小时",
+        "auto_cooldown_default_desc": "已删对话先保留 12 小时",
         "auto_cooldown_0": "无视",
-        "auto_cooldown_0_desc": "已删对话下次运行时即清理",
+        "auto_cooldown_0_desc": "下次运行即清理；固定保护仍生效",
         "auto_super_desc": "撤回、/clear 等留下的旧会话",
         "auto_unknown_desc": "T3 中没有记录，请谨慎开启",
         "auto_index_desc": "agy 运行时跳过，留到下次",
@@ -292,7 +293,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_deleted": "保留压缩旧代",
         "auto_claude_desc_all": "已删对话与压缩旧代",
         "scope_claude_del_desc": "清理 T3 产生的已删 Claude 对话及历史 attempt",
-        "scope_claude_super_desc": "活跃线程压缩旧代（留近 1 代缓冲，固定 24h；勾选页按 b 查看缓冲）",
+        "scope_claude_super_desc": "活跃线程压缩旧代（留近 1 代缓冲，至少 6h；勾选页按 b 查看缓冲）",
         "auto_dirty": "有未保存的修改",
         "auto_save_on": "开启自动清理",
         "auto_save": "保存修改",
@@ -357,6 +358,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_show_buf": "显示缓冲",
         "k_hide_buf": "隐藏缓冲",
         "k_idx": "索引",
+        "k_cooldown": "冷静期",
         "k_refresh": "刷新",
         "k_lang": "English",
         "k_back": "返回",
@@ -390,6 +392,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_body": "即将清理 {n} 个会话 · 共 {sz}",
         "v_confirm_body_idx": "备份后清理 summaries.db 约 {n} 条失效索引",
         "v_confirm_cooldown": "其中 {n} 项仍在冷静期内（<{h}h）",
+        "v_confirm_cooldown_off": "冷静期已关：其中 {n} 项在 {h} 小时内有变动",
         "confirm_claude_del": "含 Claude 已删会话：移走后无法再用 claude --resume 打开，可用废纸篓内 restore.sh 还原。",
         "confirm_claude_super": "含 Claude 压缩旧代：不影响继续对话；若要回滚到两次压缩之前，请先运行 restore.sh 再回滚。",
         "confirm_claude_buf": "含 {n} 个 Claude 回滚缓冲：不影响继续对话，但将无法回滚到最近一次压缩之前，除非先运行 restore.sh 还原。",
@@ -444,7 +447,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_idx_read_err": "索引读取失败",
         "note_agy": "agy 运行中",
         "note_claude_buf": "回滚缓冲",
-        "note_claude_24h": "24h 保护",
+        "note_claude_guard": "6h 保护",
         "note_claude_live": "运行中",
         "note_deleted_on": "{d} 已删",
         "cli_preview": "预览模式 · 只读",
@@ -468,7 +471,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "cli_claude_hint": "发现 {n} 项可清理 Claude 会话（{sz}）；如需清理请加 {flags}",
         "cli_total_clean": "合计可清理 {n} 项 · {sz}",
         "claude_scan_warn": "Claude 扫描失败：{err}",
-        "claude_probe_warn": "Claude 存活探测异常（{err}），24 小时内动过的已删会话暂不清理",
+        "claude_probe_warn": "Claude 存活探测异常（{err}），6 小时内动过的已删会话暂不清理",
         "claude_multi_home_warn": "检测到多个 Claude 数据目录，当前仅扫描 {path}",
         "exit_clean": "已退出，未改动任何文件。",
         "done_trash": "完成：已移入废纸篓 {n} 个会话（{sz}），清空后释放空间。",
@@ -497,10 +500,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_locked": "正被进程占用",
         "rev_modified": "预览后有新写入",
         "rev_cooldown": "已进入冷静期",
-        "rev_agy": "24 小时内动过，且 agy 正在运行或无法确认已退出，可能仍在使用",
+        "rev_agy": "12 小时内动过，且 agy 正在运行或无法确认已退出，可能仍在使用",
         "rev_claude_buf": "已变为最近一次压缩的回滚缓冲",
         "rev_claude_chain": "请先清理同一对话更早的旧代",
-        "rev_claude_24h": "距离最后写入不足 24 小时（固定保护下限）",
+        "rev_claude_guard": "处于 6 小时固定保护期（不可绕过）",
+        "rev_t3_changed": "T3 中的删除状态刚发生变化，请重新预览",
         "rev_claude_live": "对应 Claude 会话正在运行",
         "rev_claude_entrypoint": "文件包含非 T3 入口记录（可能被手动 --resume）",
         "rev_claude_dev": "路径与 Claude 目录不在同一文件系统",
@@ -508,6 +512,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_open_check": "文件占用检测失败 ({err})",
         "rev_idx_read_err": "索引读取失败，禁止清理未关联会话 ({err})",
         "open_check_warn": "文件占用检测异常：{err}",
+        "err_probe_apply": "{name} 存活探测失败，本次未清理它的任何会话。",
         "err_open_check_apply": "文件占用检测失败（{err}），已拒绝执行 --apply。",
         "owner_mismatch_warn": "数据属主与当前账号不一致（{err}）；请使用实际运行 T3/agy 的系统账号执行（勿用 sudo）",
         "err_owner_mismatch_apply": "数据属主与当前账号不一致（{err}），已拒绝执行；请切换到数据属主账号运行（勿用 sudo）。",
@@ -571,7 +576,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_refresh": "正在刷新状态…",
         "tui_too_small": "窗口过小（{cur}），请放大到至少 {need}；Esc 返回",
         "home_more_warnings": "另有 {n} 条警告",
-        "note_pi_24h": "Pi 24h 冷静期",
+        "note_pi_floor": "Pi 6h 保护",
         "note_pi_cwd": "Pi 同目录运行",
         "note_pi_rollback": "Pi 回滚目标",
         "pi_scope_off": "未启用",
@@ -581,7 +586,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "pi_fragment_warn": "发现非标准首行的 Pi 会话残片（已自动保护）：{path}",
         "pi_post_trash_reappeared": "移入废纸篓（{bundle}）后检测到 Pi 原路径重新出现新写入：{path}（请退出 Pi 后核对并人工决定是否保留）",
         "pi_merge_hint": "检测到原路径重新出现新写入（{orig}），暂存原件完整保留在 {staged}；请退出 Pi，确认残片首条 parentId 等于原件末条 id 后再人工拼接合并。",
-        "rev_pi_24h": "处于 Pi 24 小时强制冷静期（不可绕过）",
+        "rev_pi_floor": "处于 Pi 6 小时强制保护期（不可绕过）",
         "rev_pi_cwd": "检测到同工作目录有活跃 Pi 进程或进程探测失败",
         "rev_pi_closure": "被其他保留会话的 parentSession 或 spillPath 引用",
         "rev_pi_purity": "未通过 Pi 纯 T3 轮次对账或末条对齐校验",
@@ -596,6 +601,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_clean_desc_idx_only": "仅清理失效索引",
         "act_clean_empty_desc": "请先启用 Provider",
         "home_prov_hint": "配置 Provider",
+        "home_cooldown_on": "冷静期 {h}h",
+        "home_cooldown_off": "冷静期 已关",
         "home_not_scanned": "未扫描",
         "home_enable_hint": "请启用 Provider",
         "prov_off_short": "未启用",
@@ -610,11 +617,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_not_scanned": "未扫描",
         "drawer_disabled_hint": "当前未启用；勾选后按 Enter 启用，或返回按 Space 恢复上次范围。",
         "drawer_enable_hint": "按 Enter 启用此 Provider 并应用所选范围。",
-        "drawer_desc_agy_del": "超过冷静期的已删对话；取消勾选此项可仅清理失效索引",
+        "drawer_desc_agy_del": "T3 已删对话（受冷静期约束）；取消勾选此项可仅清理失效索引",
         "drawer_desc_agy_idx": "清理既有失效索引（agy 运行时跳过）；不勾选时清会话仍同步对应行",
-        "drawer_desc_pi_del": "纯 T3 已删对话（强制 24h 冷静期；旧版为 T3 回滚目标永久受保护）",
+        "drawer_desc_pi_del": "纯 T3 已删对话（至少保护 6h；旧版为 T3 回滚目标永久受保护）",
         "drawer_ready_stat": "就绪 {n}",
         "drawer_cool_stat": "冷静期 {n}",
+        "drawer_guard_stat": "6h 保护 {n}",
         "drawer_busy_stat": "占用 {n}",
         "drawer_none_stat": "0 项",
         "drawer_empty_warn": "未勾选任何范围，按 Enter 将停用此 Provider。",
@@ -626,6 +634,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_prov_cli_disabled": "{name} 已由命令行参数停用，无法在当前会话启用。",
         "cli_all_disabled": "未启用任何 Provider。",
         "notice_remote_prov_temp": "远程会话：Provider 设置仅本次生效（不写入远端配置）。",
+        "notice_cooldown_unsaved": "冷静期设置未能保存，仅本次生效。",
+        "notice_remote_cooldown_temp": "远程会话：冷静期设置仅本次生效（不写入远端配置）。",
         "v_confirm_idx_extra": "另清理 {n} 条既有失效索引（先备份至废纸篓）",
         "v_confirm_prov_sum": "{name}：{n} 项 · {sz}",
         "auto_pi": "Pi",
@@ -689,10 +699,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_time_desc": "←→ moves by 30 minutes",
         "auto_gap": "Every",
         "auto_cooldown": "Cooldown",
-        "auto_cooldown_24": "24 hours",
-        "auto_cooldown_24_desc": "Deleted threads wait 24 hours",
+        "auto_cooldown_default": "12 hours",
+        "auto_cooldown_default_desc": "Deleted threads wait 12 hours",
         "auto_cooldown_0": "Ignored",
-        "auto_cooldown_0_desc": "Deleted threads go next run",
+        "auto_cooldown_0_desc": "Next run; fixed guards still apply",
         "auto_super_desc": "Left by undo, /clear, etc.",
         "auto_unknown_desc": "No T3 record; enable with care",
         "auto_index_desc": "Skipped while agy is running",
@@ -706,7 +716,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "auto_claude_desc_deleted": "Keeps old compaction forks",
         "auto_claude_desc_all": "Deleted chats and old forks",
         "scope_claude_del_desc": "Clean T3-created deleted Claude chats & historical attempts",
-        "scope_claude_super_desc": "Live-thread compaction forks (K=1 buffer, fixed 24h; press b in Select to inspect)",
+        "scope_claude_super_desc": "Live-thread compaction forks (K=1 buffer, 6h floor; press b in Select to inspect)",
         "auto_dirty": "Unsaved changes",
         "auto_save_on": "Turn on auto clean",
         "auto_save": "Save changes",
@@ -771,6 +781,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "k_show_buf": "Show buffers",
         "k_hide_buf": "Hide buffers",
         "k_idx": "Index",
+        "k_cooldown": "Cooldown",
         "k_refresh": "Rescan",
         "k_lang": "中文",
         "k_back": "Back",
@@ -804,6 +815,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "v_confirm_body": "Ready to clean {n} session(s) · {sz}",
         "v_confirm_body_idx": "Back up and prune ~{n} stale index entries in summaries.db",
         "v_confirm_cooldown": "{n} of these still in cooldown (<{h}h)",
+        "v_confirm_cooldown_off": "Cooldown off: {n} of these changed within {h}h",
         "confirm_claude_del": "Includes deleted Claude session(s): no longer resumable in Claude Code; restore via restore.sh in Trash.",
         "confirm_claude_super": "Includes superseded Claude fork(s): ongoing chat is unaffected; run restore.sh before rolling back past 2 compactions.",
         "confirm_claude_buf": "Includes {n} Claude rollback buffer(s): chat continues, but rolling back before the last compaction needs restore.sh.",
@@ -857,7 +869,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "note_cooldown": "Cooldown",
         "note_agy": "agy running",
         "note_claude_buf": "Rollback buf",
-        "note_claude_24h": "24h guard",
+        "note_claude_guard": "6h guard",
         "note_claude_live": "Running",
         "note_idx_read_err": "Index unread",
         "note_deleted_on": "Del {d}",
@@ -882,7 +894,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "cli_claude_hint": "Found {n} cleanable Claude session(s) ({sz}); pass {flags} to clean",
         "cli_total_clean": "Total to clean: {n} item(s) · {sz}",
         "claude_scan_warn": "Claude scan failed: {err}",
-        "claude_probe_warn": "Claude live-session probe failed ({err}); deleted sessions touched within 24h kept",
+        "claude_probe_warn": "Claude live-session probe failed ({err}); deleted sessions touched within 6h kept",
         "claude_multi_home_warn": "Multiple Claude data dirs detected; scanning only {path}",
         "exit_clean": "Exited without changing any files.",
         "done_trash": "Done: moved {n} session(s) ({sz}) to Trash; empty Trash to free space.",
@@ -910,10 +922,11 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_cat_changed": "category changed ({old} -> {new})",
         "rev_locked": "open by process",
         "rev_modified": "modified after preview",
-        "rev_agy": "touched within 24h while agy is running (or cannot be ruled out); it may still be in use",
+        "rev_agy": "touched within 12h while agy is running (or cannot be ruled out); it may still be in use",
         "rev_claude_buf": "became the K=1 rollback buffer",
         "rev_claude_chain": "clean earlier superseded fork(s) first",
-        "rev_claude_24h": "modified within the fixed 24h guard",
+        "rev_claude_guard": "within the fixed 6h guard",
+        "rev_t3_changed": "its deletion state in T3 just changed; preview again",
         "rev_claude_live": "Claude session is currently running",
         "rev_claude_entrypoint": "file contains non-T3 entrypoint records (possibly manually resumed)",
         "rev_claude_dev": "path is on a different filesystem from Claude home",
@@ -922,6 +935,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_open_check": "open-file check failed ({err})",
         "rev_idx_read_err": "index unreadable; refusing unlinked cleanup ({err})",
         "open_check_warn": "Open-file check: {err}",
+        "err_probe_apply": "{name} live-process probe failed; none of its sessions were cleaned.",
         "err_open_check_apply": "Open-file check failed ({err}); refusing --apply.",
         "owner_mismatch_warn": "Data ownership mismatch ({err}); run as the OS account owning T3/agy data (do not use sudo)",
         "err_owner_mismatch_apply": "Data ownership does not match current account ({err}); refusing to write. Run as the account owning T3/agy data (do not use sudo).",
@@ -985,7 +999,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "stage_refresh": "Refreshing status…",
         "tui_too_small": "Window too small ({cur}); enlarge to at least {need}. Esc: back",
         "home_more_warnings": "{n} more warning(s)",
-        "note_pi_24h": "Pi 24h floor",
+        "note_pi_floor": "Pi 6h floor",
         "note_pi_cwd": "Pi cwd busy",
         "note_pi_rollback": "Pi rollback",
         "pi_scope_off": "Off",
@@ -995,7 +1009,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "pi_fragment_warn": "Protected Pi session fragment without standard header: {path}",
         "pi_post_trash_reappeared": "Pi path reappeared after moving bundle ({bundle}) to Trash: {path} (quit Pi and inspect manually)",
         "pi_merge_hint": "Original path reappeared ({orig}); staged original kept intact at {staged}. Quit Pi, verify fragment's first parentId equals original's last id, then merge manually.",
-        "rev_pi_24h": "within mandatory 24h Pi cooldown floor",
+        "rev_pi_floor": "within mandatory 6h Pi floor",
         "rev_pi_cwd": "active Pi process in same cwd or probe failed",
         "rev_pi_closure": "referenced by retained session parentSession or spillPath",
         "rev_pi_purity": "failed Pi T3 turn reconciliation or head alignment",
@@ -1010,6 +1024,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "act_clean_desc_idx_only": "Stale index only",
         "act_clean_empty_desc": "Enable a provider first",
         "home_prov_hint": "Configure providers",
+        "home_cooldown_on": "Cooldown {h}h",
+        "home_cooldown_off": "Cooldown off",
         "home_not_scanned": "Not scanned",
         "home_enable_hint": "Enable a provider",
         "prov_off_short": "Off",
@@ -1024,11 +1040,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "drawer_not_scanned": "Not scanned",
         "drawer_disabled_hint": "Off: pick scopes + Enter, or go back and press Space to restore.",
         "drawer_enable_hint": "Press Enter to enable this provider with selected scopes.",
-        "drawer_desc_agy_del": "Deleted threads past cooldown; turn off for index-only prune",
+        "drawer_desc_agy_del": "Deleted threads, cooldown applies; turn off for index-only prune",
         "drawer_desc_agy_idx": "Prune stale index rows (skipped if agy runs); session cleanup still syncs matching rows",
-        "drawer_desc_pi_del": "Pure T3 deleted chats (24h floor; superseded Pi files are protected rollback targets)",
+        "drawer_desc_pi_del": "Pure T3 deleted chats (6h floor; superseded Pi files are protected rollback targets)",
         "drawer_ready_stat": "{n} ready",
         "drawer_cool_stat": "{n} cooldown",
+        "drawer_guard_stat": "{n} guarded",
         "drawer_busy_stat": "{n} busy",
         "drawer_none_stat": "0 items",
         "drawer_empty_warn": "No scopes selected; press Enter to disable this provider.",
@@ -1040,6 +1057,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "notice_prov_cli_disabled": "{name} was disabled by CLI flag and cannot be enabled in this session.",
         "cli_all_disabled": "No providers enabled.",
         "notice_remote_prov_temp": "Remote session: provider changes apply to this run only.",
+        "notice_cooldown_unsaved": "Could not save the cooldown setting; it applies to this run only.",
+        "notice_remote_cooldown_temp": "Remote session: cooldown toggle applies to this run only.",
         "v_confirm_idx_extra": "Also prune {n} pre-existing stale index row(s) (backed up)",
         "v_confirm_prov_sum": "{name}: {n} item(s) · {sz}",
         "auto_pi": "Pi",
@@ -1077,9 +1096,9 @@ def _load_config_dict() -> Dict[str, object]:
     return {}
 
 
-def _save_config_update(key: str, val: object) -> None:
+def _save_config_update(key: str, val: object) -> bool:
     if _REMOTE_SSH_ACTIVE:
-        return
+        return False
     cfg = config_file_path()
     tmp_path: Optional[Path] = None
     try:
@@ -1094,12 +1113,14 @@ def _save_config_update(key: str, val: object) -> None:
                 fh.write(json.dumps(data) + "\n")
             os.replace(tmp_path, cfg)
             tmp_path = None
+        return True
     except OSError:
         if tmp_path is not None:
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
+        return False
 
 
 def load_saved_lang() -> str:
@@ -1194,6 +1215,16 @@ def save_tui_providers(prefs: Dict[str, TuiProviderPref]) -> None:
             **{sk: (sk in pref.scopes) for sk in scope_keys},
         }
     _save_config_update("tui_providers", payload)
+
+
+def load_saved_tui_cooldown() -> bool:
+    """Load the saved TUI cooldown toggle; anything but an explicit false (or a remote session) keeps it on."""
+    return _REMOTE_SSH_ACTIVE or _load_config_dict().get("tui_cooldown") is not False
+
+
+def save_tui_cooldown(enabled: bool) -> bool:
+    """Persist TUI cooldown on/off toggle to config.json; False when not saved (always in remote SSH sessions)."""
+    return _save_config_update("tui_cooldown", enabled)
 
 
 class Translator:
@@ -1455,6 +1486,7 @@ class SessionRecord:
     reason: str = ""
     rollback_buffer: bool = False
     preview_jsonl_stat: Optional[Tuple[int, int, int, int]] = None
+    cooldown_ref_ts: Optional[float] = None  # None = unknown age; always treated as within cooldown
 
     @property
     def composite_key(self) -> Tuple[str, Path, str]:
@@ -1644,9 +1676,18 @@ def box_top(st: Style, inner_w: int, left: str = "", right: str = "") -> str:
     return f"  {st.border('╭─')} {left} {st.border('─' * fill + '╮')}"
 
 
-def box_bottom(st: Style, inner_w: int, margin: str = "  ", right: str = "") -> str:
+def box_bottom(st: Style, inner_w: int, margin: str = "  ", right: str = "", left: str = "") -> str:
+    lw = display_width(left) if left else 0
+    rw = display_width(right) if right else 0
+    if left and right:
+        mid = inner_w - lw - rw - 6
+        if mid >= 2:
+            return f"{margin}{st.border('╰─')} {left} {st.border('─' * mid)} {right} {st.border('─╯')}"
+    if left:
+        fill = inner_w - lw - 3
+        if fill >= 2:
+            return f"{margin}{st.border('╰─')} {left} {st.border('─' * fill + '╯')}"
     if right:
-        rw = display_width(right)
         fill = inner_w - rw - 3
         if fill >= 4:
             return f"{margin}{st.border('╰' + '─' * fill)} {right} {st.border('─╯')}"
@@ -2663,7 +2704,7 @@ def _load_t3_state_conn(
         claude_deleted_timestamps.pop(u, None)
         claude_live_attempts.pop(u, None)
     # If a UUID appears in both a live thread's attempts and a deleted thread, keep it under the live thread
-    # so it stays subject to the fixed 24h floor and keeps its companion directories intact.
+    # so it stays subject to the fixed 6h floor and keeps its companion directories intact.
     for u in claude_live_attempts:
         claude_deleted_uuids.pop(u, None)
         claude_deleted_timestamps.pop(u, None)
@@ -5486,13 +5527,11 @@ def build_plan(
                         cat, detail, t3_title = "UNKNOWN", "@note_unknown", ""
 
                     locked = uid in open_uuids
-                    if min_age_secs <= 0:
-                        too_recent = False
-                    elif cat == "DELETED":
+                    cd_ref_ts: Optional[float] = latest_mtime
+                    if cat == "DELETED":
                         d_ts = deleted_ts_map.get(uid)
-                        too_recent = True if d_ts is None else ((now - max(latest_mtime, d_ts)) < min_age_secs)
-                    else:
-                        too_recent = (now - latest_mtime) < min_age_secs
+                        cd_ref_ts = None if d_ts is None else max(latest_mtime, d_ts)
+                    too_recent = min_age_secs > 0 and (cd_ref_ts is None or (now - cd_ref_ts) < min_age_secs)
 
                     eligible = (
                         (cat == "DELETED" and include_deleted)
@@ -5508,7 +5547,7 @@ def build_plan(
                         agy_blocked = agy_maybe_running
                     hard_block = (
                         "unknown_unverified" if unknown_blocked
-                        else ("agy_active_24h" if agy_blocked else None)
+                        else ("agy_active_guard" if agy_blocked else None)
                     )
                     skip_reason = (
                         "@note_locked" if (eligible and locked)
@@ -5523,6 +5562,7 @@ def build_plan(
                         pick_best_title(t3_title, agy_title),
                         sorted(paths), size_bytes, latest_mtime, locked, too_recent, selected, skip_reason,
                         hard_block_reason=hard_block,
+                        cooldown_ref_ts=cd_ref_ts,
                     ))
 
                 order = {"DELETED": 0, "SUPERSEDED": 1, "UNKNOWN": 2, "ACTIVE": 3}
@@ -5547,7 +5587,7 @@ def _needs_agy_guard(category: str, latest_mtime: float, now: float) -> bool:
 
 
 def _probe_profiles_idle_for_agy(t3_home: Path, acp_dirs: Set[Path]) -> Set[Path]:
-    """Lightweight live probe for 24h agy guard: re-verifies non-symlink profile discovery, owner lock, index handles, and agy processes."""
+    """Lightweight live probe for 12h agy guard: re-verifies non-symlink profile discovery, owner lock, index handles, and agy processes."""
     if not acp_dirs:
         return set()
     userdata_dir = t3_home / "userdata"
@@ -5609,7 +5649,7 @@ def _probe_profiles_idle_for_agy(t3_home: Path, acp_dirs: Set[Path]) -> Set[Path
 
 
 def reverify_before_execute(
-    t3_home: Path, tr: Translator, chosen: List[SessionRecord], *, skip_lsof: bool, min_age_hours: float = 24.0,
+    t3_home: Path, tr: Translator, chosen: List[SessionRecord], *, skip_lsof: bool, min_age_hours: float = DEFAULT_MIN_AGE_HOURS,
     diag_out: Optional[List[str]] = None,
 ) -> Tuple[List[SessionRecord], List[Tuple[SessionRecord, str]]]:
     if not chosen:
@@ -5936,7 +5976,7 @@ def _detect_live_claude_sessions(
     *,
     ps_snapshot: Optional[Tuple[Optional[str], Optional[str]]] = None,
 ) -> Tuple[Set[str], Optional[str]]:
-    """Best-effort additive protection of active Claude session IDs; reports probe errors for 24h fallback."""
+    """Best-effort additive protection of active Claude session IDs; reports probe errors for 6h fallback."""
     live: Set[str] = set()
     probe_errs: List[str] = []
     sessions_dir = claude_home / "sessions"
@@ -6322,13 +6362,13 @@ def build_claude_plan(
     state_db: Optional[Path] = None,
     claude_home: Optional[Path] = None,
     claude_scope: str = "off",
-    min_age_hours: float = 24.0,
+    min_age_hours: float = DEFAULT_MIN_AGE_HOURS,
     strict_circuit_breaker: bool = True,
     scan_mid_file_forks: bool = True,
     ps_snapshot: Optional[Tuple[Optional[str], Optional[str]]] = None,
     tr: Optional[Translator] = None,
 ) -> Tuple[Optional[ProfileReport], Dict[str, Set[str]]]:
-    """Build a single Claude Code ProfileReport using structured T3 protection, K=1+root DAG, and 24h guard."""
+    """Build a single Claude Code ProfileReport using structured T3 protection, K=1+root DAG, and 6h guard."""
     if claude_scope not in CLAUDE_SCOPES:
         raise ValueError(f"invalid claude_scope: {claude_scope!r}")
     allowed_cats = CLAUDE_SCOPES[claude_scope]
@@ -6537,16 +6577,17 @@ def build_claude_plan(
             if not is_buf and not is_live_running:
                 paths.extend(_claude_companion_dirs(resolved_home, info["proj_dir"], uid, root_dev))
             size_bytes, latest_mtime = measure_paths(paths)
-            # Enforce 24h guard floor when live-session probe failed (using max(mtime, deleted_at)) or on rollback buffers.
-            probe_ref_ts = latest_mtime if d_ts is None else max(latest_mtime, d_ts)
-            probe_24h_block = probe_err is not None and (now - probe_ref_ts) < CLAUDE_GUARD_SECS
-            buf_24h_block = is_buf and (now - latest_mtime) < CLAUDE_GUARD_SECS
-            cooldown_block = probe_24h_block or buf_24h_block
-            too_recent = False if min_age_secs <= 0 else (True if d_ts is None else ((now - max(latest_mtime, d_ts)) < min_age_secs))
+            # Enforce 6h guard floor when live-session probe failed (using max(mtime, deleted_at)) or on rollback buffers.
+            # An unparseable deleted_at gives no proof of age, so it stays blocked until the probe works again.
+            cd_ref_ts = None if d_ts is None else max(latest_mtime, d_ts)
+            probe_guard_block = probe_err is not None and (cd_ref_ts is None or (now - cd_ref_ts) < CLAUDE_GUARD_SECS)
+            buf_guard_block = is_buf and (now - latest_mtime) < CLAUDE_GUARD_SECS
+            cooldown_block = probe_guard_block or buf_guard_block
+            too_recent = min_age_secs > 0 and (cd_ref_ts is None or (now - cd_ref_ts) < min_age_secs)
             eligible = ("DELETED" in allowed_cats) and not is_buf
             skip_reason = (
                 "@note_claude_live" if (eligible and is_live_running)
-                else ("@note_claude_24h" if (eligible and cooldown_block)
+                else ("@note_claude_guard" if (eligible and cooldown_block)
                 else ("@note_cooldown" if (eligible and too_recent) else None))
             )
             selected = eligible and skip_reason is None
@@ -6559,6 +6600,7 @@ def build_claude_plan(
                 hard_block_reason="claude_cooldown" if cooldown_block else None,
                 rollback_buffer=is_buf,
                 preview_jsonl_stat=(info["dev"], info["ino"], info["size"], info["mtime_ns"]),
+                cooldown_ref_ts=cd_ref_ts,
             ))
             continue
 
@@ -6572,13 +6614,13 @@ def build_claude_plan(
             if matched_title is None:
                 continue
             is_buf = uid in rollback_buffers
-            # Fixed 24h floor on Claude superseded forks (cannot be bypassed by --min-age 0 or ignore_cooldown).
-            cooldown_24h = (now - info["mtime"]) < CLAUDE_GUARD_SECS
+            # Fixed 6h floor on Claude superseded forks (cannot be bypassed by --min-age 0 or ignore_cooldown).
+            cooldown_guard = (now - info["mtime"]) < CLAUDE_GUARD_SECS
             too_recent = (now - info["mtime"]) < min_age_secs if min_age_secs > 0 else False
             eligible = ("SUPERSEDED" in allowed_cats) and not is_buf
             skip_reason = (
                 "@note_claude_live" if (eligible and is_live_running)
-                else ("@note_claude_24h" if (eligible and cooldown_24h)
+                else ("@note_claude_guard" if (eligible and cooldown_guard)
                 else ("@note_cooldown" if (eligible and too_recent) else None))
             )
             selected = eligible and skip_reason is None
@@ -6588,10 +6630,11 @@ def build_claude_plan(
                 "claude", CLAUDE_PROFILE_LABEL, resolved_home, uid, uid, "SUPERSEDED",
                 "@note_claude_buf" if is_buf else "@note_super", title,
                 [fp], info["size"], info["mtime"], locked=is_live_running,
-                too_recent=too_recent or cooldown_24h, selected=selected, skip_reason=skip_reason,
-                hard_block_reason="claude_cooldown" if cooldown_24h else None,
+                too_recent=too_recent or cooldown_guard, selected=selected, skip_reason=skip_reason,
+                hard_block_reason="claude_cooldown" if cooldown_guard else None,
                 rollback_buffer=is_buf,
                 preview_jsonl_stat=(info["dev"], info["ino"], info["size"], info["mtime_ns"]),
+                cooldown_ref_ts=info["mtime"],
             ))
 
     if not sessions and not staging_leftovers and not staging_err and not info_warnings and not owner_mismatch_err:
@@ -6614,7 +6657,7 @@ def reverify_claude_before_execute(
     chosen: List[SessionRecord],
     *,
     claude_home: Optional[Path] = None,
-    min_age_hours: float = 24.0,
+    min_age_hours: float = DEFAULT_MIN_AGE_HOURS,
 ) -> Tuple[List[SessionRecord], List[Tuple[SessionRecord, str]], Dict[Path, Tuple[int, int, int, int]]]:
     """Re-verify Claude candidates right before moving to Trash; scans companion refs before final purity+stat lock."""
     if not chosen:
@@ -6653,7 +6696,7 @@ def reverify_claude_before_execute(
             blocked.append((s, tr("rev_claude_buf")))
             continue
         if cur.hard_block_reason == "claude_cooldown":
-            blocked.append((s, tr("rev_claude_24h")))
+            blocked.append((s, tr("rev_claude_guard")))
             continue
         if cur.hard_block_reason is not None:
             blocked.append((s, tr("rev_active")))
@@ -6760,19 +6803,17 @@ def reverify_claude_before_execute(
     verified_del_jsonls = {jp for _s, cur, jp in verified if cur.category == "DELETED"}
     del_comp_cands: Dict[str, Path] = {}
     del_comp_roots: Set[Path] = set()
-    has_any_comp_dirs = False
     for s, cur, jp in verified:
-        if cur.category == "DELETED" and any(p.suffix != ".jsonl" for p in cur.paths):
-            has_any_comp_dirs = True
+        if cur.category == "DELETED":
             comp_proj_dir = jp.parent / s.uuid
             if comp_proj_dir in cur.paths and comp_proj_dir.is_dir():
                 del_comp_cands[s.uuid] = jp
                 del_comp_roots.add(comp_proj_dir)
     ref_uids = _find_referenced_claude_companions(root_resolved, del_comp_cands, verified_del_jsonls, del_comp_roots)
 
-    # Re-verify T3 state, live sessions, and companion mtime whenever any companion dir is queued (independent of projects/ ref scan).
+    # Re-verify T3 state, live sessions, and companion mtime: the full-file checks and ref scan above can take a while.
     measured_cache: Dict[str, Tuple[int, float]] = {}
-    if has_any_comp_dirs:
+    if verified:
         _, st2 = _open_verified_t3_state(t3_home / "userdata")
         live2, probe_err2 = _detect_live_claude_sessions(root_resolved)
         active2 = set(st2.claude_active_heads) | set(st2.claude_active_subagents) | set(st2.claude_pending_uuids)
@@ -6782,9 +6823,14 @@ def reverify_claude_before_execute(
         now2 = time.time()
         post_kept: List[Tuple[SessionRecord, SessionRecord, Path]] = []
         any_post_blocked = False
+
+        def t3_evidence(st: T3State, uid: str) -> Tuple[bool, Optional[float], bool]:
+            return uid in st.claude_deleted_uuids, st.claude_deleted_timestamps.get(uid), uid in st.claude_live_attempts
+
         for item in verified:
             s, cur, jp = item
             reason = ""
+            d_ts2 = st2.claude_deleted_timestamps.get(s.uuid)
             if unparsed_new_head:
                 reason = tr("rev_modified")
             elif s.uuid in active2 or (cur.category == "DELETED" and s.uuid not in st2.claude_deleted_uuids):
@@ -6793,12 +6839,15 @@ def reverify_claude_before_execute(
                 reason = tr("rev_claude_buf")
             elif s.uuid in live2:
                 reason = tr("rev_claude_live")
+            elif t3_evidence(st2, s.uuid) != t3_evidence(state1, s.uuid):
+                # Category and cooldown were judged on state1, so a session (re)deleted since then needs a fresh preview.
+                reason = tr("rev_t3_changed")
             elif (
                 cur.category == "DELETED"
                 and probe_err2 is not None
-                and (now2 - max(cur.latest_mtime, st2.claude_deleted_timestamps.get(s.uuid) or 0.0)) < CLAUDE_GUARD_SECS
+                and (d_ts2 is None or (now2 - max(cur.latest_mtime, d_ts2)) < CLAUDE_GUARD_SECS)
             ):
-                reason = tr("rev_claude_24h")
+                reason = tr("rev_claude_guard")
             elif s.uuid not in ref_uids and any(p.suffix != ".jsonl" for p in cur.paths):
                 m_res = measure_paths(cur.paths)
                 measured_cache[s.uuid] = m_res
@@ -8095,7 +8144,7 @@ def _inspect_pi_blobs(
         return None, {}, [], None, f"{escape_display_path(blobs_dir.name)} crosses dev or owner boundary"
     dir_sig = (bst.st_dev, bst.st_ino, bst.st_mtime_ns, bst.st_ctime_ns)
     fps: Dict[str, Tuple[int, int, int, int]] = {}
-    # Include the blobs directory's own mtime/ctime (with size 0) so directory edits extend the 24h floor.
+    # Include the blobs directory's own mtime/ctime (with size 0) so directory edits extend the 6h floor.
     stats_list: List[Tuple[int, float, float]] = [(0, bst.st_mtime, bst.st_ctime)]
     try:
         children = sorted(blobs_dir.iterdir())
@@ -8574,7 +8623,7 @@ def build_pi_plan(
     state_db: Optional[Path] = None,
     pi_home: Optional[Path] = None,
     pi_scope: str = "off",
-    min_age_hours: float = 24.0,
+    min_age_hours: float = DEFAULT_MIN_AGE_HOURS,
     skip_lsof: bool = False,
     strict_circuit_breaker: bool = True,
     tr: Optional[Translator] = None,
@@ -8734,12 +8783,11 @@ def build_pi_plan(
 
     now = time.time()
     min_age_secs = max(0.0, min_age_hours) * 3600.0
-    floor_secs = max(PI_GUARD_SECS, min_age_secs)
     allowed_cats = PI_SCOPES[pi_scope]
 
     # Pre-filter cooldown and cwd busy BEFORE computing preview closure so blocked children rescue parents.
     actionable_canons: Set[Tuple[Path, str]] = set()
-    cand_flags: Dict[Tuple[Path, str], Tuple[bool, bool, float, float, int]] = {}
+    cand_flags: Dict[Tuple[Path, str], Tuple[bool, bool, bool, float, Optional[float], int]] = {}
     for canon, info in prelim_deleted.items():
         vmeta = verified_meta[canon]
         blobs_stats: List[Tuple[int, float, float]] = vmeta["blobs_stats"]
@@ -8747,42 +8795,37 @@ def build_pi_plan(
         latest_mtime = max([info["mtime"]] + [mt for _, mt, _ in blobs_stats])
         latest_ctime = max([info["ctime"]] + [ct for _, _, ct in blobs_stats])
         d_ts: Optional[float] = vmeta["all_del_ts"]
-        cooldown_24h = (d_ts is None) or ((now - max(latest_mtime, latest_ctime, d_ts)) < floor_secs)
+        ref_ts: Optional[float] = None if d_ts is None else max(latest_mtime, latest_ctime, d_ts)
+        floor_block = (ref_ts is None) or ((now - ref_ts) < PI_GUARD_SECS)
+        normal_cooldown = (not floor_block) and ((now - ref_ts) < min_age_secs)
         sess_cwd = _pi_norm_cwd(info["cwd"])
         cwd_busy = (proc_probe_err is not None) or (sess_cwd is not None and sess_cwd in active_cwds)
-        cand_flags[canon] = (cooldown_24h, cwd_busy, latest_mtime, latest_ctime, size_bytes)
-        if not cooldown_24h and not cwd_busy:
+        cand_flags[canon] = (floor_block, normal_cooldown, cwd_busy, latest_mtime, ref_ts, size_bytes)
+        if not floor_block and not normal_cooldown and not cwd_busy:
             actionable_canons.add(canon)
 
     parse_cache: Dict[Tuple[Path, int, int, int, int, int], Tuple[FrozenSet[str], FrozenSet[str], bool, bool]] = {}
-    surviving_actionable, closure_err = _compute_pi_retained_closure(
-        all_entries, actionable_canons, blob_canon_by_session, parse_cache,
-    )
-    if closure_err is not None:
-        if strict_circuit_breaker:
-            raise ContractError(closure_err, diag=format_diag(code="pi_closure"))
-        return ProfileReport(
-            "pi", PI_PROFILE_LABEL, resolved_home,
-            scan_error=closure_err, scan_diag=format_diag(code="pi_closure"),
-            info_warnings=info_warnings,
-        ), pi_state
-
-    # Only run second closure pass for display classification when there are blocked preliminary candidates.
-    prelim_keys = set(prelim_deleted.keys())
-    if prelim_keys == actionable_canons:
-        surviving_blocked = surviving_actionable
-    else:
-        surviving_blocked, closure_err2 = _compute_pi_retained_closure(
-            all_entries, prelim_keys, blob_canon_by_session, parse_cache,
-        )
-        if closure_err2 is not None:
+    # Judge each candidate against the widest set that could really go with it: past cooldown, manually pickable,
+    # and (display only) hard-blocked. A hard-blocked child therefore still rescues a pickable parent.
+    pickable_canons = {canon for canon, flags in cand_flags.items() if not flags[0] and not flags[2]}
+    closure_groups = (actionable_canons, pickable_canons, set(prelim_deleted))
+    survivors: List[Set[Tuple[Path, str]]] = []
+    for i, group in enumerate(closure_groups):
+        if i and group == closure_groups[i - 1]:
+            survivors.append(survivors[-1])
+            continue
+        if i == 1:  # A rescued actionable session is shown as protected, so what it references is not pickable either.
+            group = group - (actionable_canons - survivors[0])
+        surviving, closure_err = _compute_pi_retained_closure(all_entries, group, blob_canon_by_session, parse_cache)
+        if closure_err is not None:
             if strict_circuit_breaker:
-                raise ContractError(closure_err2, diag=format_diag(code="pi_closure"))
+                raise ContractError(closure_err, diag=format_diag(code="pi_closure"))
             return ProfileReport(
                 "pi", PI_PROFILE_LABEL, resolved_home,
-                scan_error=closure_err2, scan_diag=format_diag(code="pi_closure"),
+                scan_error=closure_err, scan_diag=format_diag(code="pi_closure"),
                 info_warnings=info_warnings,
             ), pi_state
+        survivors.append(surviving)
 
     sessions: List[SessionRecord] = []
     for canon, info in all_entries.items():
@@ -8794,29 +8837,33 @@ def build_pi_plan(
         fp: Path = info["path"]
         native_id = str(fp.resolve())
 
-        if canon in prelim_deleted and (canon in surviving_actionable or (canon not in actionable_canons and canon in surviving_blocked)):
+        if canon in prelim_deleted and canon in next(
+            alive for group, alive in zip(closure_groups, survivors) if canon in group
+        ):
             detail, t3_title, _ = pi_state.deleted_pi_paths[canon]
             vmeta = verified_meta[canon]
             blobs_dir: Optional[Path] = vmeta["blobs_dir"]
-            cooldown_24h, cwd_busy, latest_mtime, _latest_ctime, size_bytes = cand_flags[canon]
+            floor_block, normal_cooldown, cwd_busy, latest_mtime, ref_ts, size_bytes = cand_flags[canon]
             # Explicit order: [jsonl, blobs] (never sorted).
             paths = [fp] + ([blobs_dir] if blobs_dir is not None else [])
             hard_block = (
                 "pi_cwd_busy" if cwd_busy
-                else ("pi_cooldown_24h" if cooldown_24h else None)
+                else ("pi_cooldown_floor" if floor_block else None)
             )
             eligible = "DELETED" in allowed_cats
             skip_reason = (
                 "@note_pi_cwd" if (eligible and cwd_busy)
-                else ("@note_pi_24h" if (eligible and cooldown_24h) else None)
+                else ("@note_pi_floor" if (eligible and floor_block)
+                else ("@note_cooldown" if (eligible and normal_cooldown) else None))
             )
-            selected = eligible and skip_reason is None and (canon in surviving_actionable)
+            selected = eligible and skip_reason is None
             title = _claude_display_title(info["cwd"], t3_title, vmeta["sess_name"])
             sessions.append(SessionRecord(
                 "pi", PI_PROFILE_LABEL, resolved_home, native_id, f_uid, "DELETED",
                 detail, title, paths, size_bytes, latest_mtime,
-                locked=False, too_recent=cooldown_24h, selected=selected, skip_reason=skip_reason,
+                locked=False, too_recent=(floor_block or normal_cooldown), selected=selected, skip_reason=skip_reason,
                 hard_block_reason=hard_block, preview_jsonl_stat=vmeta["verified_sig"],
+                cooldown_ref_ts=ref_ts,
             ))
             continue
 
@@ -8888,7 +8935,7 @@ def reverify_pi_before_execute(
     chosen: List[SessionRecord],
     *,
     pi_home: Optional[Path] = None,
-    min_age_hours: float = 24.0,
+    min_age_hours: float = DEFAULT_MIN_AGE_HOURS,
     skip_lsof: bool = False,
 ) -> ReverifyResult:
     """Single-pass authoritative re-verification for Pi with live cwd probe and PRAGMA data_version + disk delta check."""
@@ -8930,9 +8977,9 @@ def reverify_pi_before_execute(
         if breaker_msg is not None:
             raise ContractError(breaker_msg, diag=format_diag(code="pi_breaker"))
 
-        # Step 2: per-candidate stat, blobs, 24h floor, and full-file turn purity checks.
+        # Step 2: per-candidate stat, blobs, 6h floor, normal cooldown, and full-file turn purity checks.
         now = time.time()
-        floor_secs = max(PI_GUARD_SECS, max(0.0, min_age_hours) * 3600.0)
+        min_age_secs = max(0.0, min_age_hours) * 3600.0
         parent_msgs_cache: Dict[Path, Tuple[Dict[str, float], Tuple[int, int, int, int, int]]] = {}
         stage_ok: List[Tuple[SessionRecord, Tuple[Path, str], dict, Optional[Path], Dict[str, Tuple[int, int, int, int]], List[Tuple[int, float, float]], Optional[Tuple[int, int, int, int]], Tuple[int, int, int, int], Optional[float], Set[str], Optional[Tuple[str, Path, Tuple[int, int, int, int, int]]]]] = []
         blob_canon_by_session: Dict[Tuple[Path, str], Tuple[Path, str]] = {}
@@ -8980,8 +9027,12 @@ def reverify_pi_before_execute(
                 continue
             latest_mtime = max([info["mtime"]] + [mt for _, mt, _ in blobs_stats])
             latest_ctime = max([info["ctime"]] + [ct for _, _, ct in blobs_stats])
-            if all_del_ts is None or (now - max(latest_mtime, latest_ctime, all_del_ts)) < floor_secs:
-                blocked.append((s, tr("rev_pi_24h")))
+            ref_ts = None if all_del_ts is None else max(latest_mtime, latest_ctime, all_del_ts)
+            if ref_ts is None or (now - ref_ts) < PI_GUARD_SECS:
+                blocked.append((s, tr("rev_pi_floor")))
+                continue
+            if not s.too_recent and (now - ref_ts) < min_age_secs:
+                blocked.append((s, tr("rev_cooldown")))
                 continue
             p_dep_box: List[Tuple[str, Path, Tuple[int, int, int, int, int]]] = []
             purity_err, verified_sig, _ = _verify_pi_candidate_full(
@@ -9170,11 +9221,14 @@ def reverify_pi_before_execute(
                         if purity_err2 is not None or vsig2 != verified_sig:
                             reason = purity_err2 or tr("rev_pi_purity")
                     if not reason:
-                        # Always re-verify 24h floor on latest mtime/ctime (catches chmod ctime changes even when DB is unchanged).
+                        # Always re-verify 6h floor (and normal cooldown drift) on latest mtime/ctime.
                         lm2 = max([info2["mtime"]] + [mt for _, mt, _ in bstats2])
                         lc2 = max([info2["ctime"]] + [ct for _, _, ct in bstats2])
-                        if eff_del_ts is None or (now2 - max(lm2, lc2, eff_del_ts)) < floor_secs:
-                            reason = tr("rev_pi_24h")
+                        ref_ts2 = None if eff_del_ts is None else max(lm2, lc2, eff_del_ts)
+                        if ref_ts2 is None or (now2 - ref_ts2) < PI_GUARD_SECS:
+                            reason = tr("rev_pi_floor")
+                        elif not s.too_recent and (now2 - ref_ts2) < min_age_secs:
+                            reason = tr("rev_cooldown")
         if reason:
             blocked.append((s, reason))
             shrank = True
@@ -9818,12 +9872,43 @@ _LOCKED_NOTE_BY_PROVIDER: Dict[str, str] = {
 }
 _HARD_BLOCK_NOTE_KEYS: Dict[str, str] = {
     "unknown_unverified": "note_idx_read_err",
-    "claude_cooldown": "note_claude_24h",
-    "agy_active_24h": "note_agy",
-    "pi_cooldown_24h": "note_pi_24h",
+    "claude_cooldown": "note_claude_guard",
+    "agy_active_guard": "note_agy",
+    "pi_cooldown_floor": "note_pi_floor",
     "pi_cwd_busy": "note_pi_cwd",
     "pi_rollback_target": "note_pi_rollback",
 }
+
+
+def _is_within_cooldown(s: SessionRecord, min_age_hours: float, now: float) -> bool:
+    """Return True if a non-active session falls inside the given normal cooldown window."""
+    if s.category == "ACTIVE" or min_age_hours <= 0:
+        return False
+    return s.cooldown_ref_ts is None or (now - s.cooldown_ref_ts) < min_age_hours * 3600.0
+
+
+def _reapply_record_cooldown(s: SessionRecord, min_age_hours: float, now: float) -> None:
+    """Recompute normal-cooldown fields in memory without ever weakening hard safety floors."""
+    if s.category == "ACTIVE":
+        return
+    if s.hard_block_reason in ("claude_cooldown", "pi_cooldown_floor"):
+        s.too_recent = True
+        return
+    normal_recent = _is_within_cooldown(s, min_age_hours, now)
+    s.too_recent = normal_recent
+    if not s.locked and not s.rollback_buffer and s.hard_block_reason is None:
+        if s.skip_reason == "@note_cooldown" and not normal_recent:
+            s.skip_reason = None
+        elif s.skip_reason is None and normal_recent:
+            s.skip_reason = "@note_cooldown"
+        s.selected = s.skip_reason is None
+
+
+def _reapply_reports_cooldown(reps: Sequence[ProfileReport], min_age_hours: float, now: float) -> None:
+    """Recompute normal-cooldown fields across all sessions in the given ProfileReports."""
+    for rep in reps:
+        for s in rep.sessions:
+            _reapply_record_cooldown(s, min_age_hours, now)
 
 
 def session_note(s: SessionRecord, tr: Translator, *, badge_text: Optional[str] = None) -> str:
@@ -10052,7 +10137,7 @@ def print_report(
                 has_sup = any(s.category == "SUPERSEDED" for s in cleanable_c)
                 scope_hint = "all" if (has_del and has_sup) else ("forks" if has_sup else "deleted")
                 flag_parts = ["--claude", scope_hint]
-                if getattr(args, "min_age", 24.0) != 24.0:
+                if getattr(args, "min_age", DEFAULT_MIN_AGE_HOURS) != DEFAULT_MIN_AGE_HOURS:
                     flag_parts.append(f"--min-age {args.min_age:g}")
                 print(
                     f"  {st.subtle(tr('cli_claude_hint', n=len(cleanable_c), sz=format_bytes(sum(s.size_bytes for s in cleanable_c)), flags=' '.join(flag_parts)))}"
@@ -10070,7 +10155,7 @@ def print_report(
             ]
             if cleanable_p:
                 flag_parts_p = ["--pi", "deleted"]
-                if getattr(args, "min_age", 24.0) != 24.0:
+                if getattr(args, "min_age", DEFAULT_MIN_AGE_HOURS) != DEFAULT_MIN_AGE_HOURS:
                     flag_parts_p.append(f"--min-age {args.min_age:g}")
                 print(
                     f"  {st.subtle(tr('cli_pi_hint', n=len(cleanable_p), sz=format_bytes(sum(s.size_bytes for s in cleanable_p)), flags=' '.join(flag_parts_p)))}"
@@ -10697,15 +10782,20 @@ def tui_confirm_cleanup(
     prune_unverified_reason: Optional[str] = None,
     skipped_busy_summaries: int = 0,
     t3_home: Optional[Path] = None,
-    min_age_hours: float = 24.0,
+    min_age_hours: float = DEFAULT_MIN_AGE_HOURS,
+    cooldown_hours: float = DEFAULT_MIN_AGE_HOURS,
     from_custom: bool = False,
     show_profile: bool = False,
     st: Style,
     tr: Translator,
 ) -> Tuple[bool, bool]:
     total_bytes = sum(s.size_bytes for s in chosen)
-    recent_cnt = sum(1 for s in chosen if s.too_recent)
-    h_str = f"{min_age_hours:g}"
+    if min_age_hours > 0:
+        cd_key, cd_hours = "v_confirm_cooldown", min_age_hours
+        recent_cnt = sum(1 for s in chosen if s.too_recent)
+    else:  # Cooldown off: count what the switched-off window would have held back.
+        cd_key, cd_hours = "v_confirm_cooldown_off", cooldown_hours
+        recent_cnt = sum(1 for s in chosen if _is_within_cooldown(s, cooldown_hours, time.time()))
     focus, offset = 1, 0  # default to Cancel to prevent accidental double-Enter
     involved_provs = [
         (spec, [s for s in chosen if s.provider == spec.key])
@@ -10745,7 +10835,7 @@ def tui_confirm_cleanup(
                     prov_sum_rows.append(box_row(st, st.subtle("  " + truncate_width(line_p, body_w - 2)), inner_w))
                 head.extend(prov_sum_rows)
             if recent_cnt > 0:
-                raw_cd = "⚠ " + tr("v_confirm_cooldown", n=str(recent_cnt), h=h_str)
+                raw_cd = "⚠ " + tr(cd_key, n=str(recent_cnt), h=f"{cd_hours:g}")
                 rows_cd = [box_row(st, st.yellow(wl), inner_w) for wl in wrap_display_lines(raw_cd, body_w)]
                 advisory_specs.append((raw_cd, rows_cd))
                 head.extend(rows_cd)
@@ -11508,14 +11598,17 @@ def _drawer_scope_stat(
     cat = scope_to_cat.get(sd.key, "")
     all_cat = [s for r in rep_list for s in r.sessions if s.category == cat and not s.is_protected]
     ready = [s for s in all_cat if not s.locked and not s.too_recent and not s.rollback_buffer and s.hard_block_reason is None]
-    cool = [s for s in all_cat if not s.locked and s.too_recent and not s.rollback_buffer]
-    busy = [s for s in all_cat if s.locked or s.hard_block_reason in ("pi_cwd_busy", "agy_active_24h")]
+    cool = [s for s in all_cat if not s.locked and s.too_recent and not s.rollback_buffer and s.hard_block_reason is None]
+    guarded = [s for s in all_cat if not s.locked and s.hard_block_reason in ("claude_cooldown", "pi_cooldown_floor")]
+    busy = [s for s in all_cat if s.locked or s.hard_block_reason in ("pi_cwd_busy", "agy_active_guard")]
     unv_unknown = [s for s in all_cat if s.hard_block_reason == "unknown_unverified"]
     parts: List[str] = []
     if ready:
         parts.append(tr("drawer_ready_stat", n=len(ready)))
     if cool:
         parts.append(tr("drawer_cool_stat", n=len(cool)))
+    if guarded:
+        parts.append(tr("drawer_guard_stat", n=len(guarded)))
     if busy:
         parts.append(tr("drawer_busy_stat", n=len(busy)))
     if unv_unknown:
@@ -11658,6 +11751,7 @@ def _render_home_card(
     room: Optional[int] = None,
     focused_provider_idx: Optional[int] = None,
     cli_disabled_keys: FrozenSet[str] = frozenset(),
+    cooldown_hours: float = DEFAULT_MIN_AGE_HOURS,
 ) -> List[str]:
     body_w = inner_w - 4
     row_w = inner_w - 6
@@ -11786,11 +11880,16 @@ def _render_home_card(
                 if shown < len(groups) and len(warn_lines) < avail:
                     warn_lines.append("⚠ " + tr("home_more_warnings", n=len(groups) - shown))
     buf.extend(box_row(st, st.yellow(wl), inner_w) for wl in warn_lines)
+    cooldown_lbl = (
+        st.subtle(tr("home_cooldown_on", h=f"{cooldown_hours:g}"))
+        if cooldown_hours > 0
+        else st.yellow(tr("home_cooldown_off"))
+    )
     bottom_hint = (
         f"{st.accent('↑')} {st.dim(tr('home_prov_hint'))}"
         if focused_provider_idx is None else ""
     )
-    buf.append(box_bottom(st, inner_w, right=bottom_hint))
+    buf.append(box_bottom(st, inner_w, left=cooldown_lbl, right=bottom_hint))
     return buf
 
 
@@ -11880,6 +11979,7 @@ def run_interactive_menu(
     access_map: Optional[Dict[str, ProviderAccess]] = None,
     init_provider_prefs: Optional[Dict[str, TuiProviderPref]] = None,
     loaded_providers: Optional[Set[str]] = None,
+    init_cooldown_on: bool = True,
 ) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("ERROR: interactive UI requires a TTY.", file=sys.stderr)
@@ -11890,6 +11990,11 @@ def run_interactive_menu(
     )
     claude_home = getattr(args, "claude_home", None)
     pi_home = getattr(args, "pi_home", None)
+    active_cooldown_hours = args.min_age if args.min_age > 0 else DEFAULT_MIN_AGE_HOURS
+    cooldown_on = init_cooldown_on
+
+    def current_min_age() -> float:
+        return active_cooldown_hours if cooldown_on else 0.0
 
     if init_provider_prefs is not None:
         prefs: Dict[str, TuiProviderPref] = {}
@@ -12124,7 +12229,7 @@ def run_interactive_menu(
         try:
             return spec.scan(
                 t3_home, eff_state, eff_db, acc,
-                min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
+                min_age_hours=current_min_age(), skip_lsof=args.skip_lsof,
                 probe_index=True, tr=tr, ps_snapshot=ps_snapshot,
             )
         except ContractError:
@@ -12212,13 +12317,15 @@ def run_interactive_menu(
         state_db, state = _open_verified_t3_state(t3_home / "userdata")
         _, idx_reps = build_plan(
             t3_home, include_superseded=True, include_unknown=True,
-            min_age_hours=args.min_age, skip_lsof=False, mode="index",
+            min_age_hours=current_min_age(), skip_lsof=False, mode="index",
             state=state, state_db=state_db,
         )
         idx_by_root = {r.root: r for r in idx_reps}
         existing_agy = [r for r in reports if r.provider == "antigravity"]
-        if set(idx_by_root.keys()) != {r.root for r in existing_agy}:
-            # Profile topology changed (added/removed): fall back to full Antigravity scan so sessions stay accurate.
+        if set(idx_by_root.keys()) != {r.root for r in existing_agy} or any(
+            any(_index_usage(r)) != any(_index_usage(idx_by_root[r.root])) for r in existing_agy
+        ):
+            # Profiles were added/removed, or agy started/stopped: rescan so sessions (and their agy guard) stay accurate.
             reload_plan(only_providers={"antigravity"})
             return
         updated_agy: List[ProfileReport] = []
@@ -12276,7 +12383,7 @@ def run_interactive_menu(
             home_ovs["pi"] = pi_home
         outcome = _run_cleanup(
             t3_home, chosen, index_prune_mode=idx_mode,
-            skip_lsof=args.skip_lsof, min_age_hours=args.min_age,
+            skip_lsof=args.skip_lsof, min_age_hours=current_min_age(),
             home_overrides=home_ovs, st=st, tr=tr,
             on_progress=paint_stage,
             allowed_orphan_ids=allowed_orphan_ids,
@@ -12433,7 +12540,7 @@ def run_interactive_menu(
                 ]
             else:
                 footer_pairs = [
-                    ("↑↓", tr("k_move")), ("Enter", tr("k_confirm")),
+                    ("↑↓", tr("k_move")), ("Enter", tr("k_confirm")), ("c", tr("k_cooldown")),
                     ("r", tr("k_refresh")), ("l", tr("k_lang")), ("Esc", tr("k_quit")),
                 ]
             footer_lines = format_footer_lines(st, footer_pairs, width, margin="     ")
@@ -12441,6 +12548,7 @@ def run_interactive_menu(
             p_focus = cursor if on_provider else None
             page = _render_home_card(
                 snap, inner_w, st, tr, focused_provider_idx=p_focus, cli_disabled_keys=cli_disabled_keys,
+                cooldown_hours=current_min_age(),
             ) + buf + notice_lines + footer_lines
             page = drop_blanks(page, len(page) - rows)
             if len(page) > rows:
@@ -12448,6 +12556,7 @@ def run_interactive_menu(
                 page = _render_home_card(
                     snap, inner_w, st, tr, room=rows - len(rest),
                     focused_provider_idx=p_focus, cli_disabled_keys=cli_disabled_keys,
+                    cooldown_hours=current_min_age(),
                 ) + rest
                 if len(page) > rows:
                     page = drop_blanks(page, len(page) - rows)
@@ -12458,13 +12567,54 @@ def run_interactive_menu(
             paint_screen(page)
 
             k = read_key()
-            if k not in ("esc", "q", "ctrl_c", "l", "r", "up", "k", "down", "j", "space", "enter"):
+            if k not in ("esc", "q", "ctrl_c", "l", "r", "c", "up", "k", "down", "j", "space", "enter"):
                 continue
             status_notice = None
             if k in ("esc", "q", "ctrl_c"):
                 break
             if k == "l":
                 tr.toggle_and_save()
+                continue
+            if k == "c":
+                cooldown_on = not cooldown_on
+                now_ts = time.time()
+
+                def pi_affected(reps: Sequence[ProfileReport]) -> bool:
+                    return any(
+                        s.hard_block_reason in (None, "pi_cwd_busy")
+                        and (s.too_recent or _is_within_cooldown(s, active_cooldown_hours, now_ts))
+                        for r in reps for s in r.sessions
+                    )
+
+                # Pi eligibility also depends on reference closure, so affected Pi reports need a rescan, not a recompute.
+                if pi_affected([r for r in reports if r.provider == "pi"]):
+                    try:
+                        paint_footer_stage(tr("stage_provider_scan", name=PI_SPEC.display_name))
+                        reload_plan(only_providers={"pi"})
+                    except KeyboardInterrupt:
+                        session_stderr.append(f"  {st.bold_red('[ERROR]')} {tr('err_interrupted')}")
+                        fatal_rc = 130
+                        break
+                    except ContractError as exc:
+                        fail_contract(exc)
+                        fatal_rc = 2
+                        break
+                    except Exception as exc:
+                        cooldown_on = not cooldown_on
+                        add_diag(format_diag(exc))
+                        status_notice = ("warn", tr("notice_refresh_err", err=sanitize_message_text(str(exc) or type(exc).__name__)))
+                        continue
+                    finally:
+                        _flush_tty_input()
+                elif not prefs["pi"].enabled and pi_affected(provider_cache.get("pi", ())):
+                    provider_cache.pop("pi")
+                for reps in (reports, *provider_cache.values()):
+                    _reapply_reports_cooldown([r for r in reps if r.provider != "pi"], current_min_age(), now_ts)
+                snap = build_menu_snapshot(reports, provider_prefs=prefs, has_claude_hint=claude_hint_available)
+                if is_remote_ssh_session():
+                    status_notice = ("info", tr("notice_remote_cooldown_temp"))
+                elif not args.min_age_explicit and not save_tui_cooldown(cooldown_on):
+                    status_notice = ("warn", tr("notice_cooldown_unsaved"))
                 continue
             if k == "r":
                 try:
@@ -12473,7 +12623,7 @@ def run_interactive_menu(
                     _refresh_auto_job()
                     first_err = next(
                         (
-                            r.scan_error or r.owner_mismatch_error or (tr("pi_probe_warn", err=r.provider) if r.probe_failed else "")
+                            r.scan_error or r.owner_mismatch_error or (tr(f"{r.provider}_probe_warn", err=r.provider) if r.probe_failed else "")
                             for r in reports
                             if prefs.get(r.provider, TuiProviderPref(False, set())).enabled
                             and (r.scan_error or r.owner_mismatch_error or r.probe_failed)
@@ -12670,7 +12820,8 @@ def run_interactive_menu(
                     prune_unverified_reason=snap.profiles_unverified_reason,
                     skipped_busy_summaries=skipped_busy_summaries,
                     t3_home=t3_home,
-                    min_age_hours=args.min_age,
+                    min_age_hours=current_min_age(),
+                    cooldown_hours=active_cooldown_hours,
                     from_custom=action_key == "custom",
                     show_profile=len([r for r in reports if r.provider == "antigravity" and prefs.get("antigravity", TuiProviderPref(False, set())).enabled]) > 1,
                     st=st,
@@ -12900,7 +13051,7 @@ def _resolve_index_prune_mode(
 def _run_cleanup_locked(
     t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool = False, skip_lsof: bool, st: Style, tr: Translator,
-    min_age_hours: float = 24.0, prune_only_cleaned: bool = False, prune_min_rows: int = 0,
+    min_age_hours: float = DEFAULT_MIN_AGE_HOURS, prune_only_cleaned: bool = False, prune_min_rows: int = 0,
     index_prune_mode: Optional[str] = None,
     claude_home: Optional[Path] = None,
     home_overrides: Optional[Dict[str, Path]] = None,
@@ -13134,7 +13285,7 @@ def _run_cleanup_locked(
 def execute_cleanup(
     t3_home: Path, chosen: List[SessionRecord], *,
     prune_summaries: bool = False, skip_lsof: bool, st: Style, tr: Translator,
-    min_age_hours: float = 24.0, claude_home: Optional[Path] = None,
+    min_age_hours: float = DEFAULT_MIN_AGE_HOURS, claude_home: Optional[Path] = None,
     index_prune_mode: Optional[str] = None,
     home_overrides: Optional[Dict[str, Path]] = None,
 ) -> int:
@@ -13723,7 +13874,7 @@ def run_auto_clean(
         except (OSError, ValueError):
             last["state"], code, new_diag = "settings", 2, format_diag(code="settings")
             return code
-        min_age = 0.0 if cfg.ignore_cooldown else 24.0
+        min_age = 0.0 if cfg.ignore_cooldown else DEFAULT_MIN_AGE_HOURS
         state_db, state = _open_verified_t3_state(t3_home / "userdata")
         reports: List[ProfileReport] = []
         agy_reports: List[ProfileReport] = []
@@ -13764,7 +13915,7 @@ def run_auto_clean(
                 try:
                     p_rep, _ = build_pi_plan(
                         t3_home, state_db=state_db, pi_home=pi_home, pi_scope="deleted",
-                        min_age_hours=max(24.0, min_age), skip_lsof=False,
+                        min_age_hours=min_age, skip_lsof=False,
                         strict_circuit_breaker=True, tr=tr,
                     )
                     if p_rep is not None:
@@ -14016,7 +14167,7 @@ def run_schedule_command(
             scope.append(f"{tr('auto_claude')}: {tr(CLAUDE_SCOPE_KEYS[settings.claude][0])}")
         if settings.pi_enabled and settings.pi_deleted:
             scope.append(f"{tr('auto_pi')}: {tr('pi_scope_deleted')}")
-        cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_24")
+        cooldown = tr("auto_cooldown") + " " + tr("auto_cooldown_0" if settings.ignore_cooldown else "auto_cooldown_default")
         print("  " + tr("auto_scope", what=" · ".join(scope) + f" ({cooldown})"))
     job_t3_home = _auto_cmd_opt(job.command, "--t3-home") or (job.command[5] if len(job.command) > 5 else "")
     job_claude_home = _auto_cmd_opt(job.command, "--claude-home")
@@ -14135,8 +14286,8 @@ def tui_auto_clean(
             ("time", tr("auto_time"), draft.time, tr("auto_time_desc")) if daily
             else ("every", tr("auto_gap"), tr("auto_every", h=draft.every), ""),
             (
-                "ignore_cooldown", tr("auto_cooldown"), tr("auto_cooldown_0" if draft.ignore_cooldown else "auto_cooldown_24"),
-                tr("auto_cooldown_0_desc" if draft.ignore_cooldown else "auto_cooldown_24_desc"),
+                "ignore_cooldown", tr("auto_cooldown"), tr("auto_cooldown_0" if draft.ignore_cooldown else "auto_cooldown_default"),
+                tr("auto_cooldown_0_desc" if draft.ignore_cooldown else "auto_cooldown_default_desc"),
             ),
         ]
         prov_keys = [f"prov:{sp.key}" for sp in PROVIDER_SPECS]
@@ -14181,7 +14332,7 @@ def tui_auto_clean(
         val_candidates = (
             tr("auto_mode_daily"), tr("auto_mode_interval"), "23:30",
             tr("auto_every", h=max(AUTO_INTERVALS)),
-            tr("auto_cooldown_24"), tr("auto_cooldown_0"),
+            tr("auto_cooldown_default"), tr("auto_cooldown_0"),
         )
         val_w = max(display_width(v) for v in val_candidates) + 4
         tail = [box_bottom(st, inner_w), ""]
@@ -15779,6 +15930,14 @@ def parse_min_age(raw: str) -> float:
     return val
 
 
+class _TrackMinAgeAction(argparse.Action):
+    """Record explicit --min-age CLI overrides separately from the default value."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: object, option_string: Optional[str] = None) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "min_age_explicit", True)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="t3-session-cleaner",
@@ -15807,11 +15966,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pi", action="append", choices=("off", "deleted"), default=None,
-        help="Include or disable T3-created deleted Pi sessions (deleted: deleted threads only, mandatory 24h floor; off: disable).",
+        help="Include or disable T3-created deleted Pi sessions (deleted: deleted threads only, mandatory 6h floor; off: disable).",
     )
     parser.add_argument("--include-superseded", action="store_true", help="In CLI mode, also include superseded Antigravity segments of live threads.")
     parser.add_argument("--include-unknown", action="store_true", help="In CLI mode, also include unreferenced UNKNOWN Antigravity sessions (use with caution).")
-    parser.add_argument("--min-age", type=parse_min_age, default=24.0, metavar="HOURS", help="Cooldown window in hours (default: 24).")
+    parser.add_argument(
+        "--min-age", action=_TrackMinAgeAction, type=parse_min_age, default=DEFAULT_MIN_AGE_HOURS, metavar="HOURS",
+        help=f"Cooldown window in hours (default: {int(DEFAULT_MIN_AGE_HOURS)}).",
+    )
+    parser.set_defaults(min_age_explicit=False)
     parser.add_argument("--prune-summaries", action="store_true", help="Also prune stale rows in conversation_summaries.db (requires no active Antigravity agy process; backs up to Trash first).")
     parser.add_argument("--schedule", choices=("on", "off", "status", "run"), metavar="{on,off,status}", default=None, help="Turn scheduled background cleanup on or off, or show its status (change its options in the TUI).")
     parser.add_argument("--lang", choices=("zh", "en"), default=None, help="Override display language for this run (zh or en); defaults to saved preference or system locale.")
@@ -15974,7 +16137,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.schedule is not None and (
         args.update or args.ssh is not None or args.dry_run or args.apply or args.interactive or args.yes
         or args.enable is not None or args.disable is not None or args.pi is not None
-        or args.claude is not None or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof or args.min_age != 24.0
+        or args.claude is not None or args.include_superseded or args.include_unknown or args.prune_summaries or args.skip_lsof
+        or args.min_age_explicit
     ):
         parser.error("--schedule can only be combined with --t3-home, --claude-home, --pi-home, --lang and --no-color.")
     if args.ssh is not None and args.update:
@@ -16025,8 +16189,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     init_tui_prefs: Optional[Dict[str, TuiProviderPref]] = None
     loaded_tui_provs: Set[str] = set()
+    init_tui_cooldown_on = args.min_age > 0
     try:
         if is_tui:
+            if not args.min_age_explicit:
+                init_tui_cooldown_on = load_saved_tui_cooldown()
             async_ps_tui: Optional[Tuple[Optional[_AsyncSubprocess], Optional[str]]] = None
             if platform_family() == "darwin":
                 async_ps_tui = _darwin_start_ps_async()
@@ -16116,7 +16283,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 loaded_tui_provs.add("pi")
             reports = _scan_enabled_specs(
                 t3_home, state, state_db, tui_specs,
-                min_age_hours=args.min_age, skip_lsof=args.skip_lsof,
+                min_age_hours=args.min_age if init_tui_cooldown_on else 0.0, skip_lsof=args.skip_lsof,
                 probe_index=probe_index, tr=tr, ps_snapshot=shared_ps_tui,
             )
         else:
@@ -16136,6 +16303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             access_map=access_map,
             init_provider_prefs=init_tui_prefs,
             loaded_providers=loaded_tui_provs,
+            init_cooldown_on=init_tui_cooldown_on,
         )
 
     print_report(reports, args, st, tr, t3_home, access_map=access_map)
@@ -16167,7 +16335,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             refused_apply_keys.add(rep.provider)
         elif rep.probe_failed:
             print(
-                f"\n{st.bold_red('ERROR (fail-closed): ')}{tr('pi_probe_warn', err=rep.provider)}",
+                f"\n{st.bold_red('ERROR (fail-closed): ')}{tr('err_probe_apply', name=get_provider_spec(rep.provider).display_name)}",
                 file=sys.stderr,
             )
             refused_apply_keys.add(rep.provider)
