@@ -47,6 +47,7 @@ class TestDiagnostics(unittest.TestCase):
             "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
             "XDG_CONFIG_HOME": str(self.xdg_cfg),
             "XDG_DATA_HOME": str(self.xdg_data),
+            "XDG_CACHE_HOME": str(self.xdg_data.parent / "xdg_cache"),
             "NO_COLOR": "1",
         }
 

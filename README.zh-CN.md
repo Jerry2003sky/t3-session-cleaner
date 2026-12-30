@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/Jerry2003sky/t3-session-cleaner/mai
 chmod +x ~/.local/bin/t3-session-cleaner
 ```
 
-确认 `~/.local/bin` 已在 `$PATH` 中，直接运行 `t3-session-cleaner`。后续运行 `t3-session-cleaner --update` 即可拉取最新 GitHub Release（自动校验 `SHA256SUMS.txt`）；如需下载固定版本，可前往 [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases)。
+确认 `~/.local/bin` 已在 `$PATH` 中，直接运行 `t3-session-cleaner`。后续运行 `t3-session-cleaner --update` 即可拉取最新 GitHub Release（自动校验 `SHA256SUMS.txt`）；如需下载固定版本，可前往 [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases)。v0.10.0 及更早版本的 `--update` 会拒绝之后的新版：请重新执行一次上面的安装命令，此后即可正常更新。
 
 ## 使用方法
 
@@ -216,6 +216,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 - **Pi**：`--pi-home` > T3 Pi 实例配置 > `PI_CODING_AGENT_DIR` > `~/.pi/agent`（`sessions/`）
 - **TUI 偏好**：`~/.config/t3-session-cleaner/config.json`（首次按系统 locale 自动判断语言，另保存本机 TUI 的 `tui_providers` 启停与范围；不供 CLI `--apply` 与自动清理读取，`--ssh` 远端不读写）
 - **自动清理**：同目录下的 `schedule.json`（v2 格式；若回退至旧版 v0.8.1，其对 v2 会按 Fail-Closed 拒跑）与 `schedule-last.json`（上次结果及最近一次故障的白名单诊断行：版本、异常类型、代码位置与表列提示，不含路径、标题与 UUID；出错时同步打印一行可复制的「报障请复制」）；任务文件为 `~/Library/LaunchAgents/t3-session-cleaner.auto.plist`（macOS）或 `~/.config/systemd/user/t3-session-cleaner-auto.{service,timer}`（Linux）
+- **启动缓存**：`${XDG_CACHE_HOME:-~/.cache}/t3-session-cleaner/`（仅存编译后的代码以加快启动；可随时删除，会自动重建；`--ssh` 远端不写入）
 - **Linux 废纸篓**：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区校验属主与私有 `0700` 后原子移动；跨分区仅用 `gio trash`，或将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）
 
 **退出码**

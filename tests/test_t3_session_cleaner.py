@@ -401,6 +401,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 "HOME": str(self.home),
                 "XDG_CONFIG_HOME": str(self.cfg_dir),
                 "XDG_DATA_HOME": str(self.xdg_data_dir),
+                "XDG_CACHE_HOME": str(self.xdg_data_dir.parent / "xdg_cache"),
                 "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
                 "T3_CLEAN_SCHEDULER_BIN": str(self.root / "no-scheduler"),
             },
@@ -418,6 +419,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             **os.environ,
             "XDG_CONFIG_HOME": str(self.cfg_dir),
             "XDG_DATA_HOME": str(self.xdg_data_dir),
+            "XDG_CACHE_HOME": str(self.xdg_data_dir.parent / "xdg_cache"),
             "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
             "LANG": "en_US.UTF-8",
         }
@@ -9231,6 +9233,36 @@ class TestT3SessionCleaner(unittest.TestCase):
             stop.set()
             t.join()
 
+    def test_launcher_caches_compiled_code_and_notices_edits(self):
+        app_dir = self.root / "it's an app"
+        app_dir.mkdir()
+        app = app_dir / "t3-session-cleaner"
+        shutil.copy(SCRIPT, app)
+        cwd = self.root / "cwd_shadow"
+        cwd.mkdir()
+        for name in ("importlib", "json", "argparse"):
+            (cwd / f"{name}.py").write_text("raise SystemExit('imported from the current directory')\n")
+
+        def version(cmd=(str(app),), **env):
+            r = subprocess.run([*cmd, "-V"], env={**self.env, **env}, cwd=cwd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.split()[-1]
+
+        def cached():
+            return {p: p.stat().st_mtime_ns for p in Path(self.env["XDG_CACHE_HOME"]).rglob("*") if p.is_file()}
+
+        self.assertEqual(version(), mod.__version__)
+        first = cached()
+        self.assertEqual([p.suffix for p in first], [".pyc"])
+        self.assertEqual(version(), mod.__version__)
+        self.assertEqual(cached(), first, "the second launch must reuse the compiled code")
+        self.assertEqual(list(app_dir.iterdir()), [app])
+
+        app.write_text(app.read_text(encoding="utf-8").replace(f'__version__ = "{mod.__version__}"', '__version__ = "99.10.0"'), encoding="utf-8")
+        self.assertEqual(version(), "99.10.0")
+        self.assertEqual(version(XDG_CACHE_HOME="/dev/null/unwritable"), "99.10.0")
+        self.assertEqual(version(cmd=(sys.executable, str(app))), "99.10.0")
+
     def test_startup_forks_every_child_before_touching_sqlite(self):
         """Apple's SQLite crashes in a child forked after the parent has used SQLite."""
         t = self.root / "t_fork_order"
@@ -9277,6 +9309,13 @@ class TestT3SessionCleaner(unittest.TestCase):
             self.assertEqual(pool.submit.call_count, expected)
             for call in pool.submit.call_args_list:
                 call[0][0](*call[0][1:])
+
+        with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+            holder.execute("BEGIN EXCLUSIVE")
+            pool, started = mock.Mock(), time.monotonic()
+            mod._prefetch_cold_state_db(pool, db, tables)
+            self.assertLess(time.monotonic() - started, 2, "only the real read may wait for a lock")
+            pool.submit.assert_not_called()
 
     def test_startup_notice_is_wiped_before_the_dashboard_or_an_error(self):
         t = self.root / "t_notice"

@@ -193,6 +193,7 @@ class TestPiCleanup(unittest.TestCase):
                 "HOME": str(self.home),
                 "XDG_CONFIG_HOME": str(self.cfg_home),
                 "XDG_DATA_HOME": str(self.data_home),
+                "XDG_CACHE_HOME": str(self.data_home.parent / "xdg_cache"),
                 "T3_CLEAN_TRASH_BIN": str(self.mock_trash),
                 "T3_CLEAN_SCHEDULER_BIN": str(self.tmp / "no-scheduler"),
             },

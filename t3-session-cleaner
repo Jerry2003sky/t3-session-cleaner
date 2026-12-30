@@ -1,5 +1,10 @@
-#!/usr/bin/env python3
-"""Safely preview, interactively select, and clean orphaned Antigravity, Claude Code,
+#!/bin/sh
+''':'
+# To sh this is a launcher, to Python the start of the docstring. Compiling this file costs about 0.1 s per launch,
+# so the compiled code is kept in ~/.cache through Python's own .pyc support, which notices when this file changes.
+exec python3 -c 'import sys; sys.path = [p for p in sys.path if p]; import os; from importlib.machinery import SourceFileLoader; sys.argv = sys.argv[1:]; __file__ = sys.argv[0]; prefix = sys.pycache_prefix; sys.pycache_prefix = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "t3-session-cleaner"); code = SourceFileLoader("t3sc", __file__).get_code("t3sc"); sys.pycache_prefix = prefix; exec(code)' "$0" "$@"
+
+Safely preview, interactively select, and clean orphaned Antigravity, Claude Code,
 and Pi sessions left behind by T3 Code on macOS and Linux.
 
 Design invariants (fail-closed):
@@ -34,7 +39,7 @@ Design invariants (fail-closed):
      mutated when requested and no active `agy` process or open index handle holds
      the target profile, after schema verification and a WAL-merged snapshot
      backup in Trash.
-"""
+'''
 
 from __future__ import annotations
 
@@ -2080,13 +2085,13 @@ def format_age(mtime: float, now: float) -> str:
     return f"{delta / 86400:.1f}d"
 
 
-def open_readonly_sqlite(path: Path) -> sqlite3.Connection:
+def open_readonly_sqlite(path: Path, timeout: float = 5.0) -> sqlite3.Connection:
     """Open a mode=ro connection, first recreating a missing -wal where SQLite cannot do so read-only."""
     real = path.resolve()
     uri = f"file:{urllib.parse.quote(real.as_posix(), safe='/')}?mode="
 
     def open_ro() -> sqlite3.Connection:
-        conn = sqlite3.connect(uri + "ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(uri + "ro", uri=True, timeout=timeout)
         try:
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             return conn
@@ -2104,7 +2109,7 @@ def open_readonly_sqlite(path: Path) -> sqlite3.Connection:
         # Apple's SQLite does not chown sidecars created by root, which would lock T3 / agy out of the database.
         if not real.is_file() or real.stat().st_uid != os.geteuid():
             raise
-    with closing(sqlite3.connect(uri + "rw", uri=True, timeout=5.0)) as creator:
+    with closing(sqlite3.connect(uri + "rw", uri=True, timeout=timeout)) as creator:
         creator.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         # Attach the reader before the creator closes: the last connection to close, if writable, checkpoints.
         return open_ro()
@@ -2746,11 +2751,11 @@ def load_t3_state(db_path: Path) -> T3State:
 def _prefetch_cold_state_db(pool: ThreadPoolExecutor, db_path: Path, tables: Sequence[str]) -> None:
     """If the T3 database is not in the OS page cache, page the big tables in concurrently; best effort, results are discarded."""
     def page_in(table: str) -> None:
-        with closing(open_readonly_sqlite(db_path)) as conn:
+        with closing(open_readonly_sqlite(db_path, timeout=0.0)) as conn:
             conn.execute(f"SELECT sum(length(payload_json)) FROM {table}").fetchone()
 
     try:
-        with closing(open_readonly_sqlite(db_path)) as conn:
+        with closing(open_readonly_sqlite(db_path, timeout=0.0)) as conn:  # the real read right after waits for locks
             conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
             started = time.perf_counter()
             for table in tables:
