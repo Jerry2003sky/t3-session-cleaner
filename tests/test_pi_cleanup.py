@@ -1782,8 +1782,8 @@ class TestPiCleanup(unittest.TestCase):
 
         # (1) Bilingual 74x20, 80x24, 100x36: parallel Provider rows, divider preservation, Space lazy-scan, Scope Drawer
         for lang, clean_lbl, pi_note, off_lbl, pi_total_hint, cl_total_hint in (
-            ("zh", "立即清理", "旧版为 T3 回滚目标永久受保护", "未启用 · Space 启用", "5 个会话", "7 个会话"),
-            ("en", "Clean now", "rollback targets", "Off · Space to enable", "5 sessions", "7 sessions"),
+            ("zh", "立即清理", "在 T3 中删除的对话", "未启用 · Space 启用", "5 个会话", "7 个会话"),
+            ("en", "Clean now", "Threads deleted in T3", "Off · Space to enable", "5 sessions", "7 sessions"),
         ):
             for cols, rows in ((74, 20), (80, 24), (100, 36)):
                 cfg_file = self.cfg_home / "t3-session-cleaner" / "config.json"
@@ -1800,7 +1800,7 @@ class TestPiCleanup(unittest.TestCase):
                     steps=[
                         # Default cursor is Clean now (slot 3); move up 1 to Pi (slot 2) and Space to lazy-scan Pi (total 2 -> 5)!
                         (b"k ", pi_total_hint),
-                        # Enter on Pi -> Scope Drawer shows rollback note; unchecking Deleted + Enter disables Pi (grey Off, total 5 -> 2)
+                        # Enter on Pi -> Scope Drawer shows its scope note; unchecking Deleted + Enter disables Pi (grey Off, total 5 -> 2)
                         (b"\r", pi_note),
                         (b" \r", off_lbl),
                         # Re-open disabled Pi drawer (starts 0/1 unchecked), check Deleted + Enter re-enables Pi (total 2 -> 5)!
