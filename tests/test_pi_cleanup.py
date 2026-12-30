@@ -1246,7 +1246,36 @@ class TestPiCleanup(unittest.TestCase):
             self.assertEqual(rev_live_chat.blocked, [])
             p_ret.write_text(p_ret_orig, encoding="utf-8")
 
-            # Inject DB head mutation in Step 6 -> single-pass reverify catches head mismatch and blocks u_drift!
+            # Inject late orphan_live_turn_ids matching candidate message id 'dr1' in Step 4 -> Step 5 PRAGMA data_version catches it and re-runs purity check!
+            injected_orp = [False]
+            def _inject_orphan_turn_in_step4():
+                if not injected_orp[0]:
+                    injected_orp[0] = True
+                    c = sqlite3.connect(db)
+                    c.execute(
+                        "INSERT INTO orchestration_v2_projection_threads (thread_id, title, archived_at, deleted_at, payload_json) VALUES (?, ?, ?, ?, ?)",
+                        ("t-live-orp", "LiveOrp", None, None, json.dumps({"driver": "pi"})),
+                    )
+                    c.execute(
+                        "INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id, provider_thread_id, status, started_at, completed_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("turn-orp", "t-live-orp", "pt-orp", "running", _iso_utc(t1), None, json.dumps({"driver": "pi", "nativeTurnRef": {"driver": "pi", "nativeId": "dr1"}})),
+                    )
+                    c.commit()
+                    c.close()
+                return (set(), set(), None)
+            with mock.patch.object(mod, "_detect_active_pi_cwds", side_effect=_inject_orphan_turn_in_step4):
+                rev_orp = mod.reverify_pi_before_execute(
+                    self.t3_home, mod.Translator("en"), [by_u[u_drift]], pi_home=self.pi_home, min_age_hours=24.0, skip_lsof=True,
+                )
+            self.assertEqual(rev_orp.approved, [])
+            self.assertEqual(len(rev_orp.blocked), 1)
+            c = sqlite3.connect(db)
+            c.execute("DELETE FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id='turn-orp'")
+            c.execute("DELETE FROM orchestration_v2_projection_threads WHERE thread_id='t-live-orp'")
+            c.commit()
+            c.close()
+
+            # Inject DB head mutation in Step 4 -> Step 5 PRAGMA data_version catches head mismatch and blocks u_drift!
             injected3 = [False]
             def _inject_head_change_in_step6():
                 if not injected3[0]:
@@ -1292,19 +1321,19 @@ class TestPiCleanup(unittest.TestCase):
             _, _, err_proc = mod._detect_active_pi_cwds()
         self.assertIsNotNone(err_proc)
 
-        # (3) Suffix-anchored _pi_extract_all_uuids matches PI_PATH_UUID_RE exactly across edge cases,
+        # (3) Suffix-anchored _pi_extract_all_uuids matches explicit expected set across edge cases,
         #     and header-only closure skips body I/O completely when no surviving candidate owns -blobs/!
         u_lo = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
         u_hi = "11111111-2222-4333-8444-555555555555"
+        u_end = "22222222-3333-4444-8555-666666666666"
         sample_txt = (
             f"/sessions/2026-12-20T00-00-00Z_{u_lo.upper()}.jsonl "
             f"\"{u_hi}-blobs/part.txt\" "
-            f"f{u_lo}.jsonl {u_lo}.jsonl2 {u_hi}-blobsX plain-{u_lo}-text"
+            f"f{u_lo}.jsonl {u_lo}.jsonl2 {u_hi}-blobsX plain-{u_lo}-text "
+            f"prefix/{u_end}-blobs"
         )
-        self.assertEqual(
-            mod._pi_extract_all_uuids(sample_txt),
-            {m.lower() for m in mod.PI_PATH_UUID_RE.findall(sample_txt)},
-        )
+        self.assertEqual(mod._pi_extract_all_uuids(sample_txt), {u_lo, u_hi, u_end})
+        self.assertEqual(mod._pi_extract_all_uuids(f"/tmp/{u_end.upper()}.jsonl"), {u_end})
         self.assertEqual(mod._pi_extract_all_uuids("no matching suffixes here"), set())
 
         # Header-only closure (with_blobs=0) must NOT invoke _scan_pi_jsonl_spill_refs at all!
@@ -1793,25 +1822,32 @@ class TestPiCleanup(unittest.TestCase):
         # Pi scanned on init (1) + 'r' (1) + post-clean refresh (1) = 3; Space off/on used cache (0)!
         self.assertEqual(pi_scan_cnt[0], 3, f"unexpected Pi scans: {pi_scan_cnt[0]}")
 
-        # 2) Claude C3 split: preview (_claude_scan) skips mid-file gap scan while reverify enforces it.
+        # 2) Claude C3 split + straddling tail_start line: preview (_claude_scan) skips mid-file gap scan
+        #    while reverify enforces it and blocks u_cd (which has parent u_root so K=1 rollback buffer applies!).
         cl_h = self.tmp / "claude_c3"
         cl_proj = cl_h / "projects" / "-tmp-c3"
         cl_proj.mkdir(parents=True)
         u_ch = "cccc0000-1111-4111-8111-000000000001"
         u_cd = "cccc0000-1111-4111-8111-000000000002"
-        # Active head with mid-file forkedFrom pointing to deleted thread u_cd
-        (cl_proj / f"{u_ch}.jsonl").write_text(
-            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_ch, "content": "A" * 70000}) + "\n"
-            + json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_ch, "forkedFrom": {"sessionId": u_cd}}) + "\n"
-            + json.dumps({"type": "assistant", "entrypoint": "t3-code", "sessionId": u_ch, "content": "B" * 140000}) + "\n",
-            encoding="utf-8",
-        )
+        u_cr = "cccc0000-1111-4111-8111-000000000003"
+        # Place forkedFrom specifically inside a line straddling tail_start (~128 KiB from EOF)!
+        head_ln = json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_ch, "content": "A" * 70000}) + "\n"
+        tail_pad = json.dumps({"type": "assistant", "entrypoint": "t3-code", "sessionId": u_ch, "content": "B" * 130900}) + "\n"
+        straddle_ln = json.dumps({
+            "type": "user", "entrypoint": "t3-code", "sessionId": u_ch,
+            "pad": "P" * 400, "forkedFrom": {"sessionId": u_cd},
+        }) + "\n"
+        (cl_proj / f"{u_ch}.jsonl").write_text(head_ln + straddle_ln + tail_pad, encoding="utf-8")
         (cl_proj / f"{u_cd}.jsonl").write_text(
-            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_cd}) + "\n",
+            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_cd, "forkedFrom": {"sessionId": u_cr}}) + "\n",
             encoding="utf-8",
         )
-        os.utime(cl_proj / f"{u_ch}.jsonl", (old_ts, old_ts))
-        os.utime(cl_proj / f"{u_cd}.jsonl", (old_ts, old_ts))
+        (cl_proj / f"{u_cr}.jsonl").write_text(
+            json.dumps({"type": "user", "entrypoint": "t3-code", "sessionId": u_cr}) + "\n",
+            encoding="utf-8",
+        )
+        for p_cl in (cl_proj / f"{u_ch}.jsonl", cl_proj / f"{u_cd}.jsonl", cl_proj / f"{u_cr}.jsonl"):
+            os.utime(p_cl, (old_ts, old_ts))
         c = sqlite3.connect(db)
         c.execute("INSERT INTO orchestration_v2_projection_threads (thread_id, title, archived_at, deleted_at, payload_json) VALUES (?, ?, ?, ?, ?)", ("t-cl-a", "CL A", None, None, json.dumps({"driver": "claude"})))
         c.execute("INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, provider, provider_session_id, payload_json) VALUES (?, ?, ?, ?, ?)", ("pt-cl-a", "t-cl-a", "claudeAgent", "ps-cl-a", json.dumps({"driver": "claude", "nativeThreadRef": {"driver": "claude", "nativeId": u_ch}})))
@@ -1827,12 +1863,29 @@ class TestPiCleanup(unittest.TestCase):
         self.assertEqual(len(cl_reps), 1)
         cand_cd = next(s for s in cl_reps[0].sessions if s.uuid == u_cd)
         self.assertFalse(cand_cd.rollback_buffer)
-        # Reverify MUST run mid-file fork scan and catch that u_cd is a rollback buffer (blocked!).
+        # Reverify MUST scan past tail_start, discover forkedFrom -> u_cd, and BLOCK u_cd as a K=1 rollback buffer!
         app_cl, blk_cl, _ = mod.reverify_claude_before_execute(t3, mod.Translator("en"), [cand_cd], claude_home=cl_h, min_age_hours=24.0)
-        # Note: u_cd has no parent of its own so root-exemption applies unless u_cd has a parent; verify mid-file scan actually ran!
-        with mock.patch.object(mod, "_scan_claude_jsonl_fork_parents", wraps=mod._scan_claude_jsonl_fork_parents) as spy_mid:
-            mod.reverify_claude_before_execute(t3, mod.Translator("en"), [cand_cd], claude_home=cl_h, min_age_hours=24.0)
-        self.assertGreaterEqual(spy_mid.call_count, 1)
+        self.assertEqual(app_cl, [])
+        self.assertEqual(len(blk_cl), 1)
+
+        # 3) _extract_id_refs in _load_pi_state must protect paths inside string lists (argv) and ID fields!
+        u_ob_arg = "dddd0000-1111-4111-8111-000000000001"
+        p_ob_arg = _write_pi_session(self.pi_home, slug, u_ob_arg, header_ts=_iso_utc(old_ts - 10), mtime=old_ts)
+        _add_pi_thread(db, tid="t-ob-arg", title="OB Arg", jsonl_path=p_ob_arg, head_id="h0", deleted_at=old_iso)
+        c = sqlite3.connect(db)
+        c.execute(
+            "INSERT INTO orchestration_v2_effect_outbox (thread_id, status, payload_json) VALUES (?, ?, ?)",
+            ("t-live-ob", "pending", json.dumps({"argv": ["--session", str(p_ob_arg)], "providerThreadId": f"provider-thread:pi:{p_ob_arg}"})),
+        )
+        c.commit()
+        c.close()
+        conn_ob = mod.open_readonly_sqlite(db)
+        try:
+            conn_ob.execute("BEGIN")
+            ps_ob = mod._load_pi_state(conn_ob, db, t3 / "userdata")
+        finally:
+            conn_ob.close()
+        self.assertIn(u_ob_arg, ps_ob.protected_uuids)
 
 
 if __name__ == "__main__":
