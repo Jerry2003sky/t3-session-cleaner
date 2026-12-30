@@ -2,7 +2,22 @@
 ''':'
 # To sh this is a launcher, to Python the start of the docstring. Compiling this file costs about 0.1 s per launch,
 # so the compiled code is kept in ~/.cache through Python's own .pyc support, which notices when this file changes.
-exec python3 -c 'import sys; sys.path = [p for p in sys.path if p]; import os; from importlib.machinery import SourceFileLoader; sys.argv = sys.argv[1:]; __file__ = sys.argv[0]; prefix = sys.pycache_prefix; sys.pycache_prefix = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "t3-session-cleaner"); code = SourceFileLoader("t3sc", __file__).get_code("t3sc"); sys.pycache_prefix = prefix; exec(code)' "$0" "$@"
+exec python3 -c '
+import sys
+sys.path = [p for p in sys.path if p]
+import os
+from importlib.machinery import SourceFileLoader
+sys.argv = sys.argv[1:]
+__file__ = sys.argv[0]
+loader = SourceFileLoader("t3sc", __file__)
+prefix = sys.pycache_prefix
+sys.pycache_prefix = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "t3-session-cleaner")
+try:
+    code = loader.get_code("t3sc")
+except (EOFError, ValueError, TypeError):  # cache file cut short, e.g. by a full disk
+    code = loader.source_to_code(loader.get_data(__file__), __file__)
+sys.pycache_prefix = prefix
+exec(code)' "$0" "$@"
 
 Safely preview, interactively select, and clean orphaned Antigravity, Claude Code,
 and Pi sessions left behind by T3 Code on macOS and Linux.

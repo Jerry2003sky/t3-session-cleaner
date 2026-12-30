@@ -9258,6 +9258,12 @@ class TestT3SessionCleaner(unittest.TestCase):
         self.assertEqual(cached(), first, "the second launch must reuse the compiled code")
         self.assertEqual(list(app_dir.iterdir()), [app])
 
+        pyc = next(iter(first))
+        stamp = pyc.stat()
+        pyc.write_bytes(pyc.read_bytes()[:400_000])  # what a full disk can leave behind
+        self.assertEqual(version(), mod.__version__)
+        self.assertLess(pyc.stat().st_size, stamp.st_size)
+
         app.write_text(app.read_text(encoding="utf-8").replace(f'__version__ = "{mod.__version__}"', '__version__ = "99.10.0"'), encoding="utf-8")
         self.assertEqual(version(), "99.10.0")
         self.assertEqual(version(XDG_CACHE_HOME="/dev/null/unwritable"), "99.10.0")
