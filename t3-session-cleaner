@@ -512,6 +512,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_open_check": "文件占用检测失败 ({err})",
         "rev_idx_read_err": "索引读取失败，禁止清理未关联会话 ({err})",
         "open_check_warn": "文件占用检测异常：{err}",
+        "err_probe_apply": "{name} 存活探测失败，本次未清理它的任何会话。",
         "err_open_check_apply": "文件占用检测失败（{err}），已拒绝执行 --apply。",
         "owner_mismatch_warn": "数据属主与当前账号不一致（{err}）；请使用实际运行 T3/agy 的系统账号执行（勿用 sudo）",
         "err_owner_mismatch_apply": "数据属主与当前账号不一致（{err}），已拒绝执行；请切换到数据属主账号运行（勿用 sudo）。",
@@ -934,6 +935,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_open_check": "open-file check failed ({err})",
         "rev_idx_read_err": "index unreadable; refusing unlinked cleanup ({err})",
         "open_check_warn": "Open-file check: {err}",
+        "err_probe_apply": "{name} live-process probe failed; none of its sessions were cleaned.",
         "err_open_check_apply": "Open-file check failed ({err}); refusing --apply.",
         "owner_mismatch_warn": "Data ownership mismatch ({err}); run as the OS account owning T3/agy data (do not use sudo)",
         "err_owner_mismatch_apply": "Data ownership does not match current account ({err}); refusing to write. Run as the account owning T3/agy data (do not use sudo).",
@@ -6801,19 +6803,17 @@ def reverify_claude_before_execute(
     verified_del_jsonls = {jp for _s, cur, jp in verified if cur.category == "DELETED"}
     del_comp_cands: Dict[str, Path] = {}
     del_comp_roots: Set[Path] = set()
-    has_any_comp_dirs = False
     for s, cur, jp in verified:
-        if cur.category == "DELETED" and any(p.suffix != ".jsonl" for p in cur.paths):
-            has_any_comp_dirs = True
+        if cur.category == "DELETED":
             comp_proj_dir = jp.parent / s.uuid
             if comp_proj_dir in cur.paths and comp_proj_dir.is_dir():
                 del_comp_cands[s.uuid] = jp
                 del_comp_roots.add(comp_proj_dir)
     ref_uids = _find_referenced_claude_companions(root_resolved, del_comp_cands, verified_del_jsonls, del_comp_roots)
 
-    # Re-verify T3 state, live sessions, and companion mtime whenever any companion dir is queued (independent of projects/ ref scan).
+    # Re-verify T3 state, live sessions, and companion mtime: the full-file checks and ref scan above can take a while.
     measured_cache: Dict[str, Tuple[int, float]] = {}
-    if has_any_comp_dirs:
+    if verified:
         _, st2 = _open_verified_t3_state(t3_home / "userdata")
         live2, probe_err2 = _detect_live_claude_sessions(root_resolved)
         active2 = set(st2.claude_active_heads) | set(st2.claude_active_subagents) | set(st2.claude_pending_uuids)
@@ -16335,7 +16335,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             refused_apply_keys.add(rep.provider)
         elif rep.probe_failed:
             print(
-                f"\n{st.bold_red('ERROR (fail-closed): ')}{tr(f'{rep.provider}_probe_warn', err=rep.provider)}",
+                f"\n{st.bold_red('ERROR (fail-closed): ')}{tr('err_probe_apply', name=get_provider_spec(rep.provider).display_name)}",
                 file=sys.stderr,
             )
             refused_apply_keys.add(rep.provider)

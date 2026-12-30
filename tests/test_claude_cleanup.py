@@ -483,7 +483,7 @@ class TestClaudeCleanup(unittest.TestCase):
                 probe_ok = probes[-1][1] is None
                 self.assertEqual((len(approved), len(blocked)), (1, 0) if probe_ok else (0, 1))
 
-    def test_deletion_state_changed_during_companion_scan_needs_a_fresh_preview(self) -> None:
+    def test_t3_state_changed_during_reverify_needs_a_fresh_preview(self) -> None:
         proj = self.claude_home / "projects" / "-tmp-demo-repo"
         db = _make_empty_t3_db(self.t3_home)
         chain = [f"88888888-0000-4000-8000-00000000000{i}" for i in range(3)]
@@ -500,33 +500,42 @@ class TestClaudeCleanup(unittest.TestCase):
         (proj / gone).mkdir()
         os.utime(proj / gone, (old, old))
         real_scan = mod._find_referenced_claude_companions
+        pristine = db.read_bytes()
+        set_deleted = "UPDATE orchestration_v2_projection_threads SET deleted_at = '{}' WHERE thread_id = '{}'"
+        roll_back_head = (
+            f"UPDATE orchestration_v2_projection_provider_threads SET payload_json = replace(payload_json, '{chain[2]}', '{chain[1]}')"
+        )
 
-        for tid, stamp, kept in (
-            (None, None, set()), ("t-live", just_now, {chain[0]}), ("t-live", "bad", {chain[0]}),
-            ("t-gone", just_now, {gone}), ("t-gone", "bad", {gone}),
-        ):
-            with self.subTest(tid=tid, stamp=stamp), \
-                    mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), None)):
-                rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all")
-                assert rep is not None
-                chosen = [s for s in rep.sessions if s.selected]
-                self.assertEqual({s.uuid for s in chosen}, {chain[0], gone})
-                with sqlite3.connect(db) as conn:
-                    before = conn.execute("SELECT thread_id, deleted_at FROM orchestration_v2_projection_threads").fetchall()
+        for has_companion in (True, False):
+            if not has_companion:
+                (proj / gone).rmdir()
+            for sql, kept in (
+                ("SELECT 1", set()),
+                (set_deleted.format(just_now, "t-live"), {chain[0]}),
+                (set_deleted.format("bad", "t-live"), {chain[0]}),
+                (roll_back_head, {chain[0]}),
+                (set_deleted.format(just_now, "t-gone"), {gone}),
+                (set_deleted.format("bad", "t-gone"), {gone}),
+            ):
+                with self.subTest(has_companion=has_companion, sql=sql), \
+                        mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), None)):
+                    db.write_bytes(pristine)
+                    rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all")
+                    assert rep is not None
+                    chosen = [s for s in rep.sessions if s.selected]
+                    self.assertEqual({s.uuid for s in chosen}, {chain[0], gone})
 
-                def scan_while_t3_changes(*args: object) -> object:
-                    with sqlite3.connect(db) as c:
-                        c.execute("UPDATE orchestration_v2_projection_threads SET deleted_at = ? WHERE thread_id = ?", (stamp, tid))
-                    return real_scan(*args)
+                    def scan_while_t3_changes(*args: object) -> object:
+                        with sqlite3.connect(db) as conn:
+                            conn.execute(sql)
+                        return real_scan(*args)
 
-                with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=scan_while_t3_changes):
-                    approved, blocked, _ = mod.reverify_claude_before_execute(
-                        self.t3_home, mod.Translator("en"), chosen, claude_home=self.claude_home,
-                    )
-                self.assertEqual({s.uuid for s, _why in blocked}, kept)
-                self.assertEqual({s.uuid for s in approved}, {chain[0], gone} - kept)
-                with sqlite3.connect(db) as conn:
-                    conn.executemany("UPDATE orchestration_v2_projection_threads SET deleted_at = ? WHERE thread_id = ?", [(d, i) for i, d in before])
+                    with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=scan_while_t3_changes):
+                        approved, blocked, _ = mod.reverify_claude_before_execute(
+                            self.t3_home, mod.Translator("en"), chosen, claude_home=self.claude_home,
+                        )
+                    self.assertEqual({s.uuid for s, _why in blocked}, kept)
+                    self.assertEqual({s.uuid for s in approved}, {chain[0], gone} - kept)
 
     def test_claude_companions_trash_bundle_symlink_and_restore(self) -> None:
         db = _make_empty_t3_db(self.t3_home)
@@ -899,9 +908,13 @@ class TestClaudeCleanup(unittest.TestCase):
             env=self.env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(res.returncode, 2, res.stdout)
-        self.assertIn("Claude live-session probe failed", res.stderr)
-        self.assertNotIn("Pi process probe failed", res.stderr)
+        self.assertIn("Claude Code live-process probe failed; none of its sessions were cleaned", res.stderr)
         self.assertTrue((proj / f"{d_recent}.jsonl").exists())
+        rc, _ = base.run_pty(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(real_claude), "--claude", "all", "--lang", "en"],
+            self.env, cols=100, rows=30, steps=[(b"r", "Claude live-session probe failed (claude)"), b"q"],
+        )
+        self.assertEqual(rc, 0)
         (sdir / "huge.json").unlink()
         with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), "ps exit 1")):
             rep, _ = mod.build_claude_plan(
