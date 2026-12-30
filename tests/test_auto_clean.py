@@ -1385,17 +1385,32 @@ class TestSchedule(AutoCleanCase):
         self.assertNotIn("Unsaved changes", p_bad[0])
         mod.disable_auto_clean()
 
-        #     (c) Enabling Claude with zero scopes MUST be refused on Save (never silently saved as claude="off")!
+        #     (c) Unchecking all scopes in auto-clean drawer disables that provider cleanly (never zombie "No scope"),
+        #         opening a disabled provider starts 0/N and checking a scope enables it, and disabling all providers still refuses Save!
         (self.cfg / "schedule.json").unlink(missing_ok=True)
         p_cl0: list = []
         # Slots: 0=mode, 1=time, 2=cooldown, 3=ag, 4=claude, 5=pi, 6=save
-        # Move to Claude (4), Space ON (gets default superseded), Enter drawer -> down to Superseded, Space OFF, Enter commit -> down*2 to save, Enter -> refused!
-        keys_cl0 = iter(["down", "down", "down", "down", "space", "enter", "down", "space", "enter", "down", "down", "enter", "esc"])
+        # 1) Move to Claude (4, Off) -> Enter drawer (0/2) -> Space (check Deleted) -> Enter (enables Claude with Deleted)
+        # 2) Enter drawer again -> Space (uncheck Deleted) -> Enter (disables Claude back to Off, is_dirty returns False!)
+        # 3) Move up to Antigravity (3, On) -> Enter drawer -> Space (uncheck Deleted), down*3, Space (uncheck Index) -> Enter (disables AG!)
+        # 4) Now all 3 providers are Off -> down*3 to save (6), Enter -> refused! Then Esc exits.
+        keys_cl0 = iter([
+            "down", "down", "down", "down",
+            "enter", "space", "enter",
+            "enter", "space", "enter",
+            "up", "enter", "space", "down", "down", "down", "space", "enter",
+            "down", "down", "down", "enter", "esc",
+        ])
         with mock.patch.object(mod, "paint_screen", side_effect=lambda buf: p_cl0.append("\n".join(buf))), \
                 mock.patch.object(mod, "read_key", side_effect=lambda: next(keys_cl0)):
             mod.tui_auto_clean(t, mod.Style(False), self.tr)
+        # Frame after step 1 shows Claude enabled with Deleted; frame after step 2 shows Claude back to Off without Unsaved changes!
+        self.assertTrue(any("● Claude Code  Deleted" in f for f in p_cl0))
+        self.assertTrue(any("○ Claude Code  Off" in f and "Unsaved changes" not in f for f in p_cl0[7:13]))
         self.assertIn("Enable at least one provider", "\n".join(p_cl0))
         self.assertEqual(mod.read_auto_job().state, "off")
+        # Backend fail-closed guard still refuses hand-crafted enabled-with-empty-scope settings
+        self.assertIsNotNone(mod.AutoSettings(antigravity_enabled=True, antigravity_deleted=False, index=False).validate_scopes())
 
 
 if __name__ == "__main__":
