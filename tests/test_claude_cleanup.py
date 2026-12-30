@@ -483,6 +483,51 @@ class TestClaudeCleanup(unittest.TestCase):
                 probe_ok = probes[-1][1] is None
                 self.assertEqual((len(approved), len(blocked)), (1, 0) if probe_ok else (0, 1))
 
+    def test_deletion_state_changed_during_companion_scan_needs_a_fresh_preview(self) -> None:
+        proj = self.claude_home / "projects" / "-tmp-demo-repo"
+        db = _make_empty_t3_db(self.t3_home)
+        chain = [f"88888888-0000-4000-8000-00000000000{i}" for i in range(3)]
+        gone = "88888888-0000-4000-8000-00000000000a"
+        old = time.time() - 72 * 3600
+        just_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        _add_claude_thread(db, tid="t-live", title="Live", head_uid=chain[-1], attempts=chain)
+        _add_claude_thread(db, tid="t-other", title="Other", head_uid="88888888-0000-4000-8000-00000000000b", attempts=[])
+        _write_jsonl(proj / "88888888-0000-4000-8000-00000000000b.jsonl", sid="88888888-0000-4000-8000-00000000000b", title="O", mtime=old)
+        _add_claude_thread(db, tid="t-gone", title="Gone", head_uid=gone, attempts=[gone], deleted_at="2026-01-01T00:00:00.000Z")
+        for i, uid in enumerate(chain):
+            _write_jsonl(proj / f"{uid}.jsonl", sid=uid, forked_from=chain[i - 1] if i else None, title="Live", mtime=old)
+        _write_jsonl(proj / f"{gone}.jsonl", sid=gone, title="Gone", mtime=old)
+        (proj / gone).mkdir()
+        os.utime(proj / gone, (old, old))
+        real_scan = mod._find_referenced_claude_companions
+
+        for tid, stamp, kept in (
+            (None, None, set()), ("t-live", just_now, {chain[0]}), ("t-live", "bad", {chain[0]}),
+            ("t-gone", just_now, {gone}), ("t-gone", "bad", {gone}),
+        ):
+            with self.subTest(tid=tid, stamp=stamp), \
+                    mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), None)):
+                rep, _ = mod.build_claude_plan(self.t3_home, claude_home=self.claude_home, claude_scope="all")
+                assert rep is not None
+                chosen = [s for s in rep.sessions if s.selected]
+                self.assertEqual({s.uuid for s in chosen}, {chain[0], gone})
+                with sqlite3.connect(db) as conn:
+                    before = conn.execute("SELECT thread_id, deleted_at FROM orchestration_v2_projection_threads").fetchall()
+
+                def scan_while_t3_changes(*args: object) -> object:
+                    with sqlite3.connect(db) as c:
+                        c.execute("UPDATE orchestration_v2_projection_threads SET deleted_at = ? WHERE thread_id = ?", (stamp, tid))
+                    return real_scan(*args)
+
+                with mock.patch.object(mod, "_find_referenced_claude_companions", side_effect=scan_while_t3_changes):
+                    approved, blocked, _ = mod.reverify_claude_before_execute(
+                        self.t3_home, mod.Translator("en"), chosen, claude_home=self.claude_home,
+                    )
+                self.assertEqual({s.uuid for s, _why in blocked}, kept)
+                self.assertEqual({s.uuid for s in approved}, {chain[0], gone} - kept)
+                with sqlite3.connect(db) as conn:
+                    conn.executemany("UPDATE orchestration_v2_projection_threads SET deleted_at = ? WHERE thread_id = ?", [(d, i) for i, d in before])
+
     def test_claude_companions_trash_bundle_symlink_and_restore(self) -> None:
         db = _make_empty_t3_db(self.t3_home)
         old = time.time() - 72 * 3600
@@ -848,6 +893,15 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertFalse(mod._pid_alive(1 << 100))
         _, huge_err = mod._detect_live_claude_sessions(real_claude)
         self.assertIsNotNone(huge_err)
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--t3-home", str(self.t3_home), "--claude-home", str(real_claude), "--disable", "antigravity", "--claude", "all",
+             "--apply", "-y", "--no-color", "--lang", "en"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 2, res.stdout)
+        self.assertIn("Claude live-session probe failed", res.stderr)
+        self.assertNotIn("Pi process probe failed", res.stderr)
+        self.assertTrue((proj / f"{d_recent}.jsonl").exists())
         (sdir / "huge.json").unlink()
         with mock.patch.object(mod, "_detect_live_claude_sessions", return_value=(set(), "ps exit 1")):
             rep, _ = mod.build_claude_plan(

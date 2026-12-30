@@ -503,7 +503,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_agy": "12 小时内动过，且 agy 正在运行或无法确认已退出，可能仍在使用",
         "rev_claude_buf": "已变为最近一次压缩的回滚缓冲",
         "rev_claude_chain": "请先清理同一对话更早的旧代",
-        "rev_claude_guard": "距离最后写入不足 6 小时（固定保护下限）",
+        "rev_claude_guard": "处于 6 小时固定保护期（不可绕过）",
+        "rev_t3_changed": "T3 中的删除状态刚发生变化，请重新预览",
         "rev_claude_live": "对应 Claude 会话正在运行",
         "rev_claude_entrypoint": "文件包含非 T3 入口记录（可能被手动 --resume）",
         "rev_claude_dev": "路径与 Claude 目录不在同一文件系统",
@@ -923,7 +924,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "rev_agy": "touched within 12h while agy is running (or cannot be ruled out); it may still be in use",
         "rev_claude_buf": "became the K=1 rollback buffer",
         "rev_claude_chain": "clean earlier superseded fork(s) first",
-        "rev_claude_guard": "modified within the fixed 6h guard",
+        "rev_claude_guard": "within the fixed 6h guard",
+        "rev_t3_changed": "its deletion state in T3 just changed; preview again",
         "rev_claude_live": "Claude session is currently running",
         "rev_claude_entrypoint": "file contains non-T3 entrypoint records (possibly manually resumed)",
         "rev_claude_dev": "path is on a different filesystem from Claude home",
@@ -6821,6 +6823,10 @@ def reverify_claude_before_execute(
         now2 = time.time()
         post_kept: List[Tuple[SessionRecord, SessionRecord, Path]] = []
         any_post_blocked = False
+
+        def t3_evidence(st: T3State, uid: str) -> Tuple[bool, Optional[float], bool]:
+            return uid in st.claude_deleted_uuids, st.claude_deleted_timestamps.get(uid), uid in st.claude_live_attempts
+
         for item in verified:
             s, cur, jp = item
             reason = ""
@@ -6833,6 +6839,9 @@ def reverify_claude_before_execute(
                 reason = tr("rev_claude_buf")
             elif s.uuid in live2:
                 reason = tr("rev_claude_live")
+            elif t3_evidence(st2, s.uuid) != t3_evidence(state1, s.uuid):
+                # Category and cooldown were judged on state1, so a session (re)deleted since then needs a fresh preview.
+                reason = tr("rev_t3_changed")
             elif (
                 cur.category == "DELETED"
                 and probe_err2 is not None
@@ -12614,7 +12623,7 @@ def run_interactive_menu(
                     _refresh_auto_job()
                     first_err = next(
                         (
-                            r.scan_error or r.owner_mismatch_error or (tr("pi_probe_warn", err=r.provider) if r.probe_failed else "")
+                            r.scan_error or r.owner_mismatch_error or (tr(f"{r.provider}_probe_warn", err=r.provider) if r.probe_failed else "")
                             for r in reports
                             if prefs.get(r.provider, TuiProviderPref(False, set())).enabled
                             and (r.scan_error or r.owner_mismatch_error or r.probe_failed)
@@ -16326,7 +16335,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             refused_apply_keys.add(rep.provider)
         elif rep.probe_failed:
             print(
-                f"\n{st.bold_red('ERROR (fail-closed): ')}{tr('pi_probe_warn', err=rep.provider)}",
+                f"\n{st.bold_red('ERROR (fail-closed): ')}{tr(f'{rep.provider}_probe_warn', err=rep.provider)}",
                 file=sys.stderr,
             )
             refused_apply_keys.add(rep.provider)
