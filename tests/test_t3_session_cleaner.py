@@ -258,8 +258,8 @@ INSERT INTO summarystore_meta VALUES ('v4_backfill_pending', '1'), ('schema_vers
 
 
 def is_loading_line(out):
-    """True while only the start-up scan notice has been printed, not the dashboard."""
-    return ("正在扫描会话" in out or "Scanning sessions" in out) and "\x1b[?1049h" not in out
+    """True from the start-up scan notice until the first full frame, which ends by clearing the rest of the screen."""
+    return ("正在扫描会话" in out or "Scanning sessions" in out) and "\x1b[J" not in out
 
 
 def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
@@ -268,7 +268,7 @@ def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
     proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
     os.close(slave)
 
-    def drain(wait=0.25, expect=None, wrapped=False, timeout=5.0):
+    def drain(wait=0.25, expect=None, wrapped=False, timeout=5.0, startup=False):
         out = bytearray()
         deadline = time.time() + (timeout if expect else wait)
         matched = False
@@ -289,16 +289,13 @@ def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
                         deadline = min(deadline, time.time() + 0.12)
                     elif matched:
                         deadline = min(deadline, time.time() + 0.06)
-                else:
+                elif not (startup and is_loading_line(out.decode("utf-8", errors="replace"))):
                     deadline = min(deadline, time.time() + 0.08)
             except OSError:
                 break
         return out.decode("utf-8", errors="replace"), matched
 
-    captures = [drain(3.0)[0]] if steps else []
-    dashboard_by = time.time() + 10
-    while steps and is_loading_line(captures[0]) and time.time() < dashboard_by and proc.poll() is None:
-        captures[0] += drain(1.0)[0]
+    captures = [drain(10.0, startup=True)[0]] if steps else []
     failure = None
     for step, action in enumerate(steps, 1):
         expect = None
