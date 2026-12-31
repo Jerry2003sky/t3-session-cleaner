@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/Jerry2003sky/t3-session-cleaner/mai
 chmod +x ~/.local/bin/t3-session-cleaner
 ```
 
-确认 `~/.local/bin` 已在 `$PATH` 中，直接运行 `t3-session-cleaner`。后续运行 `t3-session-cleaner --update` 即可拉取最新 GitHub Release（自动校验 `SHA256SUMS.txt`）；如需下载固定版本，可前往 [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases)。
+确认 `~/.local/bin` 已在 `$PATH` 中，直接运行 `t3-session-cleaner`。后续运行 `t3-session-cleaner --update` 即可拉取最新 GitHub Release（自动校验 `SHA256SUMS.txt`）；如需下载固定版本，可前往 [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases)。v0.10.0 及更早版本的 `--update` 会拒绝之后的新版：请重新执行一次上面的安装命令，此后即可正常更新。
 
 ## 使用方法
 
@@ -45,9 +45,9 @@ chmod +x ~/.local/bin/t3-session-cleaner
 </p>
 
 - **并列 Provider 行与范围抽屉** — 首次默认开启 `Antigravity`，`Claude Code` 与 `Pi` 默认关闭（纯 Claude 环境自动开启 Claude）；停用的 Provider 完全跳过扫盘。光标移至 Provider 行按 `Space` 实时启停（首次启用时按需扫描，再次启用时恢复上次范围），按 `Enter` 打开专属**范围抽屉**（取消全部勾选后按 `Enter` 将直接停用该 Provider；在未启用项内勾选范围并按 `Enter` 可直接启用）：
-  - **Antigravity**：`已删对话`（默认 >12h 冷静期，含子代理）、`旧版`（撤回、`/clear`、恢复失败旧段）、`未关联`（磁盘上无 T3 线程记录的会话）、`失效索引`（无活跃 `agy` 时清理既有失效索引行）。
-  - **Claude Code**：`已删对话`（T3 产生的已删线程及历史 attempt）、`压缩旧代`（活跃线程后台压缩旧链，默认 12h 冷静期，固定 6h 下限，留 K=1 回滚缓冲）。
-  - **Pi**：`已删对话`（T3 产生的已删 `.jsonl` 会话及伴生 `-blobs/`，默认 12h 冷静期，固定 6h 下限）。旧版 Pi 会话作为回滚目标永久受保护。
+  - **Antigravity**：`已删对话`（默认 >12h 冷静期，含子代理）、`遗留会话`（撤回、`/clear`、恢复失败旧段）、`未关联`（磁盘上无 T3 线程记录的会话）、`失效索引`（无活跃 `agy` 时清理既有失效索引行）。
+  - **Claude Code**：`已删对话`（T3 产生的已删线程及历史 attempt）、`遗留会话`（活跃线程压缩后留下的旧会话，默认 12h 冷静期，固定 6h 下限，留 K=1 回滚缓冲）。
+  - **Pi**：`已删对话`（T3 产生的已删 `.jsonl` 会话及伴生 `-blobs/`，默认 12h 冷静期，固定 6h 下限）。被替换的 Pi 会话作为回滚目标永久受保护。
 - **立即清理** — 按全部已启用 Provider 当前范围并集一键清理（Antigravity 开启 `失效索引` 时一并清理既有失效索引）。TUI 启停与范围偏好仅保存在本机 `config.json`，不影响 CLI `--apply`、自动清理或 `--ssh`；命令行传入 Provider 参数仅当次覆盖。
 - **自定义勾选…** — 跨全部已启用 Provider 逐条挑会话，支持手动勾选冷静期内会话、未关联 Antigravity 会话，或按 `b` 展开 Claude 回滚缓冲。
 
@@ -68,7 +68,7 @@ chmod +x ~/.local/bin/t3-session-cleaner
 在主面板打开「自动清理…」，选好运行周期并通过相同的**范围抽屉**配置各 Provider 后开启即可后台按时运行：
 
 - **运行时间** — 每天固定时间（默认 12:00），或从 0 点起每 1 / 3 / 6 / 12 小时一次。
-- **清理范围** — 默认仅开启 Antigravity `已删对话` + `失效索引` 与 12 小时冷静期（可选无视，Claude 压缩旧代、Pi，以及存活探测失败时的 Claude 已删会话仍固定遵守 6 小时下限）。开启 Claude 或 Pi 时会将解析后的 `--claude-home` / `--pi-home` 固化到定时任务；`agy` 正在运行的 Profile 会将索引清理延后到下次。
+- **清理范围** — 默认仅开启 Antigravity `已删对话` + `失效索引` 与 12 小时冷静期（可选无视，Claude 遗留会话、Pi，以及存活探测失败时的 Claude 已删会话仍固定遵守 6 小时下限）。开启 Claude 或 Pi 时会将解析后的 `--claude-home` / `--pi-home` 固化到定时任务；`agy` 正在运行的 Profile 会将索引清理延后到下次。
 - **安全检查不变** — 整体检查未通过时完全不写入，单项失败只跳过该项，无可清项时不往废纸篓放空包；可用 `--schedule status` 查看上次结果。
 - **仍需自行清空废纸篓** — 文件仅移入废纸篓，清空后才释放空间。
 
@@ -91,10 +91,10 @@ t3-session-cleaner --enable claude --enable pi -n            # 显式启用指�
 
 # 清理（移入废纸篓；非交互终端加 -y 跳过确认）
 t3-session-cleaner --apply                                   # 清理超过 12h 冷静期的已删 Antigravity 会话
-t3-session-cleaner --apply --claude forks                    # 同时仅清理 Claude 压缩旧代
-t3-session-cleaner --apply --claude all                      # 同时清理已删 Claude 对话与压缩旧代
+t3-session-cleaner --apply --claude forks                    # 同时仅清理 Claude 遗留会话
+t3-session-cleaner --apply --claude all                      # 同时清理已删 Claude 对话与遗留会话
 t3-session-cleaner --apply --pi deleted                      # 同时清理 T3 产生的已删 Pi 会话（>12h）
-t3-session-cleaner --apply --min-age 0 --include-superseded  # CLI 彻底清理 Antigravity（含冷静期内与旧版）
+t3-session-cleaner --apply --min-age 0 --include-superseded  # CLI 彻底清理 Antigravity（含冷静期内与遗留会话）
 t3-session-cleaner --apply --prune-summaries                 # 同步清理失效索引（需无活跃 agy）
 
 # 目录覆盖、语言与自更新
@@ -130,13 +130,13 @@ t3-session-cleaner --ssh gpu-box --remote-python /opt/bin/python3 -n
 
 | Provider | 管理路径 | 允许清理 | 永久保护 |
 | --- | --- | --- | --- |
-| **Antigravity** | `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb` | 已删（>12h）、旧版、未关联、失效索引 | 活跃/归档对话、子代理与 `/swarm`、进行中任务、`implicit/` |
-| **Claude Code** | `projects/`、`session-env/`、`file-history/` 中 T3 产生的会话 | 已删 T3 线程与历史 attempt、压缩旧代（>12h） | 原生 Claude Code / Desktop 会话、K=1 回滚缓冲、活跃链与被引文件 |
-| **Pi** | `sessions/` 中 T3 产生的已删会话（`.jsonl` 与纯 `.txt` `-blobs/`） | 已删 T3 线程（>12h） | 原生 Pi CLI 会话、`pi-subagents/`、全部旧版 Pi 回滚目标 |
+| **Antigravity** | `conversations/`、`brain/`、`annotations/`、`conversation_summaries.db`、`jetbox_summaries_proto.pb` | 已删（>12h）、遗留、未关联、失效索引 | 活跃/归档对话、子代理与 `/swarm`、进行中任务、`implicit/` |
+| **Claude Code** | `projects/`、`session-env/`、`file-history/` 中 T3 产生的会话 | 已删 T3 线程与历史 attempt、遗留会话（>12h） | 原生 Claude Code / Desktop 会话、K=1 回滚缓冲、活跃链与被引文件 |
+| **Pi** | `sessions/` 中 T3 产生的已删会话（`.jsonl` 与纯 `.txt` `-blobs/`） | 已删 T3 线程（>12h） | 原生 Pi CLI 会话、`pi-subagents/`、全部 Pi 回滚目标 |
 
 ### 核心安全保障
 
-- **默认保守保护** — 自动保护活跃/归档对话、嵌套子代理与 `/swarm` worker、进行中的 handoff/transfer/outbox 任务、打开文件句柄及 **12 小时冷静期**（可按 `c` 开关或用 `--min-age` 调整）。`agy` 运行中（或无法确认）时，12 小时内动过的旧版与未关联 Antigravity 会话一律保留，即使已关闭冷静期；Claude 压缩旧代与 Pi 已删会话始终至少等待 6 小时，存活探测失败时的 Claude 已删会话同样如此。
+- **默认保守保护** — 自动保护活跃/归档对话、嵌套子代理与 `/swarm` worker、进行中的 handoff/transfer/outbox 任务、打开文件句柄及 **12 小时冷静期**（可按 `c` 开关或用 `--min-age` 调整）。`agy` 运行中（或无法确认）时，12 小时内动过的遗留与未关联 Antigravity 会话一律保留，即使已关闭冷静期；Claude 遗留会话与 Pi 已删会话始终至少等待 6 小时，存活探测失败时的 Claude 已删会话同样如此。
 - **Fail-Closed 契约与复检** — 遇到未知数据库结构（如 `statev3.sqlite`）直接拒跑，活跃白名单 0 命中时触发熔断，且动手前实时复查数据库状态、属主、冷静期与占用句柄。
 - **单包进废纸篓，失败自动回滚** — 每次清理打包为单个时间戳目录移入系统废纸篓（macOS 废纸篓或 Linux `~/.local/share/Trash`），内含 `manifest.json` 与防冲突 `restore.sh`；出错或按 `Ctrl-C` 自动回滚。
 - **支持不退出 T3 安全清索引** — 仅当目标 Profile 无活跃 `agy` 进程或索引文件句柄（且通过 `server-owner.sqlite` 验证同 PID namespace 进程可见性）时才改写 `conversation_summaries.db` 与 `jetbox_summaries_proto.pb`，改库前必先将完整 WAL 合并快照（含原 `.pb`）与 `restore.sh` 备份进废纸篓。
@@ -163,15 +163,15 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 2. **安全熔断** — 若 T3 存在活跃 Antigravity 线程且磁盘存在会话，但经 T3 证实的活跃白名单命中数为 0，直接中止文件清理与纯索引清理（`ANTIGRAVITY_CONVERSATION_ID` 仅保护当前会话而不绕过熔断）。
 3. **宽白名单 + 窄删除** — 保护活跃及归档对话、BFS 递归展开的嵌套子代理与 `/swarm` worker（综合 `conversation_summaries.db`、`.system_generated/subagents/*.json` 与 `.system_generated/swarm/members.json`）、未结束的 handoff/transfer/outbox、`ANTIGRAVITY_CONVERSATION_ID`、文件占用句柄（macOS 用 `lsof`，Linux 用 `/proc`）与 12 小时冷静期（`max(deleted_at, mtime)`）。
    - 须与 T3/agy 运行在同一系统账号与同一 PID namespace 下；跨 PID namespace 或同账号不可 dump 进程无法由句柄探测自动发现。
-   - 空闲 `agy` 会关闭打开着的会话文件，因此对应 Profile 的 `agy` 运行中或无法确认时，12 小时内动过的旧版与未关联会话一律保留（`--min-age 0` 与 `--skip-lsof` 均不能绕过）。
+   - 空闲 `agy` 会关闭打开着的会话文件，因此对应 Profile 的 `agy` 运行中或无法确认时，12 小时内动过的遗留与未关联会话一律保留（`--min-age 0` 与 `--skip-lsof` 均不能绕过）。
 4. **动手前实时复检** — 落盘前重新核对 T3 状态、目录属主、类别、文件 `mtime`、冷静期与文件占用（防 TOCTOU）。
 5. **单包废纸篓与安全索引同步**：
    - **文件清理**：打包为单个带时间戳目录移入废纸篓（macOS 经 `/usr/bin/trash`；Linux 同分区使用归属当前用户的私有 `0700` FreeDesktop Trash v1.0 目录原子落盘，跨分区仅用 `gio trash`；无 `gio` 或挂载点拒收时可将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）；回滚未能完成时保留暂存目录与 `restore.sh`，绝不删原件。
    - **索引准入**：逐 Profile 判定，仅当目标 Profile 无 `agy` 进程引用（`cmdline` 主防线）、无其他进程持有索引句柄、`.t3-clean-staging` 干净，且通过 `server-owner.sqlite` PID namespace 可见性证明时才改写（Linux 缺少 `server-owner.sqlite` 仍按 Fail-Closed 拒改；`--skip-lsof` 永不绕过索引探测；仅通过 `GEMINI_HOME`/`ANTIGRAVITY_GEMINI_DIR` 启动且无打开句柄的独立 `agy` 不在 `cmdline` 检测范围内）。
    - **触发口径**：CLI 须显式传 `--prune-summaries`；自动清理按其「失效索引」设置执行，且仅在该 Profile 本次清理了会话或失效行达 20 条时改写；TUI「立即清理」在 Antigravity 开启 `失效索引` 时一并移除确认页锁定的既有失效行（关闭该范围或走「自定义勾选…」时仅同步本次清理行，可按 `p` 开关）。
-   - **原子写入与收敛**：改写前校验 SQLite 已知表/无触发器/无外键契约与 `.pb` wire 结构，将 WAL 合并快照 + 原 `.pb` + `restore.sh`（还原需退出 T3）备份进废纸篓；遇并发提交（`PRAGMA data_version`）或 `.pb` 漂移立即中止。新 `.pb` 临时文件先在写锁外落盘并 `fsync`，再于屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP` 内先 `os.replace` 后 `conn.commit()`；若 `.pb` 已更新而 SQLite 提交失败，重跑清理可自动收敛已删/旧版/空壳行（未关联会话可由废纸篓备份还原）。
+   - **原子写入与收敛**：改写前校验 SQLite 已知表/无触发器/无外键契约与 `.pb` wire 结构，将 WAL 合并快照 + 原 `.pb` + `restore.sh`（还原需退出 T3）备份进废纸篓；遇并发提交（`PRAGMA data_version`）或 `.pb` 漂移立即中止。新 `.pb` 临时文件先在写锁外落盘并 `fsync`，再于屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP` 内先 `os.replace` 后 `conn.commit()`；若 `.pb` 已更新而 SQLite 提交失败，重跑清理可自动收敛已删/遗留/空壳行（未关联会话可由废纸篓备份还原）。
    - **可清索引行**：不活跃、磁盘无对应文件、**且**满足以下之一：
-     - T3 标记为已删或旧版会话（含递归展开的子代理与 `/swarm` worker）；
+     - T3 标记为已删或遗留会话（含递归展开的子代理与 `/swarm` worker）；
      - 空壳行（`step_count = 0` 且 `title` 为空，如 `t3-antigravity-setup-*`）；
      - 本次运行成功清理的会话。
 
@@ -183,14 +183,14 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 **Claude Code**
 
 - **原生会话隔离**：仅处理同时具备 T3 数据库证据与纯 `t3-code` 入口标记的会话，完全忽略原生 Claude Code / Desktop 会话且不做未关联清理；落盘前全文件校验入口标记，避免误删被原生 Claude Code 手动恢复接管过的会话。
-- **压缩旧链判定**：仅当旧会话同时被同一活跃线程的 `run_attempts` 记录、且沿当前活跃 head 的 `forkedFrom` 连续可达时才视作压缩旧代（`forkedFrom` 只扩大保护集，绝不扩大删除集）。`forks` 范围不触碰已删 Claude 线程及其历史 attempt（注意 Claude Code 自身仍可能按其保留策略过期旧会话）。
-- **K=1 回滚缓冲与防断链**：默认保留最近 1 代作回滚缓冲（无父代的 2 代链根文件除外）。回滚缓冲在主面板与 `-n` 归入「受保护」，在「自定义勾选」默认隐藏、仅按 `b` 展开并以 `缓冲` 徽章展示，绝不进「立即清理」/CLI/自动清理；禁止在未清同一对话更早旧代前单独删缓冲以防断链。
-- **伴生目录与冷却下限**：压缩旧代仅移走 `.jsonl` 而保留伴生目录（防破坏活跃会话引用的 `tool-results`，已留伴生目录后续不自动回收）。已删 Claude 线程的预览体积为预估上限——移走伴生目录前会递归扫描全部保留 `.jsonl`（含嵌套 `subagents/*.jsonl`），发现引用或扫描不完整即保留。旧代固定遵守 6 小时冷却下限（存活探测失败时，6 小时内的已删 Claude 会话同样受此下限保护，即使传 `--min-age 0`）。
+- **遗留会话判定**：仅当旧会话同时被同一活跃线程的 `run_attempts` 记录、且沿当前活跃 head 的 `forkedFrom` 连续可达时才视作遗留会话（`forkedFrom` 只扩大保护集，绝不扩大删除集）。`forks` 范围不触碰已删 Claude 线程及其历史 attempt（注意 Claude Code 自身仍可能按其保留策略过期旧会话）。
+- **K=1 回滚缓冲与防断链**：默认保留最近 1 代作回滚缓冲（无父代的 2 代链根文件除外）。回滚缓冲在主面板与 `-n` 归入「受保护」，在「自定义勾选」默认隐藏、仅按 `b` 展开并以 `缓冲` 徽章展示，绝不进「立即清理」/CLI/自动清理；禁止在未清同一对话更早遗留会话前单独删缓冲以防断链。
+- **伴生目录与冷却下限**：遗留会话仅移走 `.jsonl` 而保留伴生目录（防破坏活跃会话引用的 `tool-results`，已留伴生目录后续不自动回收）。已删 Claude 线程的预览体积为预估上限——移走伴生目录前会递归扫描全部保留 `.jsonl`（含嵌套 `subagents/*.jsonl`），发现引用或扫描不完整即保留。遗留会话固定遵守 6 小时冷却下限（存活探测失败时，6 小时内的已删 Claude 会话同样受此下限保护，即使传 `--min-age 0`）。
 - **多目录与属主**：T3 配置多个不同 Claude 实例目录时仅扫描首个并提示；TUI 中仅 Claude 属主异常时只禁用 Claude 清理。
 
 **Pi**
 
-- **规范路径主键与窄范围**：以规范文件路径（而非 UUID）作为主键，仅处理 T3 产生的已删会话（`sessions/<slug>/<TS>_<UUID>.jsonl` 及仅含 `.txt` 溢出文件的伴生 `<UUID>-blobs/`），永久保护原生 Pi CLI 会话、`pi-subagents/` 子代理目录与全部旧版 Pi 回滚目标。
+- **规范路径主键与窄范围**：以规范文件路径（而非 UUID）作为主键，仅处理 T3 产生的已删会话（`sessions/<slug>/<TS>_<UUID>.jsonl` 及仅含 `.txt` 溢出文件的伴生 `<UUID>-blobs/`），永久保护原生 Pi CLI 会话、`pi-subagents/` 子代理目录与全部 Pi 回滚目标。
 - **轮次纯度与数据库核验**：校验所有绑定的 `provider_sessions` 均已停止且所有绑定线程均已删除，并将 JSONL 内每一条用户轮次与 T3 `provider_turns` 对账（末条对齐、零容差已完成时间区间），拒删导入会话或被原生 `pi` 续聊过的会话。
 - **引用闭包与运行态防护**：对待删集合补集做收敛引用闭包保护（`parentSession` 与结构化 `spillPath`），对 `max(deleted_at, mtime, ctime)`（含伴生 `-blobs/` 目录自身时间戳）强制执行 6 小时下限，并检查活跃 `pi` 进程工作目录。
 - **配置 Fail-Closed**：若 T3 或 Pi 配置文件设置了自定义会话目录或脱敏环境变量，直接拒扫 Pi（`--pi-home` 仅覆盖目录解析优先级，绝不绕过上述防线）。
@@ -216,6 +216,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 - **Pi**：`--pi-home` > T3 Pi 实例配置 > `PI_CODING_AGENT_DIR` > `~/.pi/agent`（`sessions/`）
 - **TUI 偏好**：`~/.config/t3-session-cleaner/config.json`（首次按系统 locale 自动判断语言，另保存本机 TUI 的 `tui_providers` 启停与范围；不供 CLI `--apply` 与自动清理读取，`--ssh` 远端不读写）
 - **自动清理**：同目录下的 `schedule.json`（v2 格式；若回退至旧版 v0.8.1，其对 v2 会按 Fail-Closed 拒跑）与 `schedule-last.json`（上次结果及最近一次故障的白名单诊断行：版本、异常类型、代码位置与表列提示，不含路径、标题与 UUID；出错时同步打印一行可复制的「报障请复制」）；任务文件为 `~/Library/LaunchAgents/t3-session-cleaner.auto.plist`（macOS）或 `~/.config/systemd/user/t3-session-cleaner-auto.{service,timer}`（Linux）
+- **启动缓存**：`${XDG_CACHE_HOME:-~/.cache}/t3-session-cleaner/`（仅存编译后的代码以加快启动；可随时删除，会自动重建；`--ssh` 远端不写入）
 - **Linux 废纸篓**：`${XDG_DATA_HOME:-~/.local/share}/Trash/`（同分区校验属主与私有 `0700` 后原子移动；跨分区仅用 `gio trash`，或将 `XDG_DATA_HOME` 指到数据所在分区的私有目录）
 
 **退出码**

@@ -159,6 +159,7 @@ class TestClaudeCleanup(unittest.TestCase):
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.cfg_home),
             "XDG_DATA_HOME": str(self.data_home),
+            "XDG_CACHE_HOME": str(self.data_home.parent / "xdg_cache"),
             "T3_CLEAN_TRASH_BIN": str(self.mock_trash),
             "T3_CLEAN_SCHEDULER_BIN": str(self.tmp / "no-scheduler"),
             "CLAUDE_CONFIG_DIR": str(self.claude_home),
@@ -1161,10 +1162,10 @@ class TestClaudeCleanup(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("○ Claude Code  未启用", base.strip_ansi(caps[0]))
         plain_custom = base.strip_ansi(caps[3])
-        self.assertIn("○ 旧版", plain_custom)
-        self.assertNotIn("◉ 旧版", plain_custom)
+        self.assertIn("○ 遗留", plain_custom)
+        self.assertNotIn("◉ 遗留", plain_custom)
         plain_details = base.strip_ansi(caps[6])
-        self.assertIn("旧版", plain_details)
+        self.assertIn("遗留", plain_details)
         plain_auto = base.strip_ansi(caps[9].split("\x1b[H")[-1])
         self.assertIn("Claude Code", plain_auto)
         self.assertLessEqual(len(plain_auto.split("\n")), 20)

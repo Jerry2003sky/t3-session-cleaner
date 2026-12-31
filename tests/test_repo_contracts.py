@@ -97,8 +97,8 @@ class TestRepoContracts(unittest.TestCase):
         mode = os.stat(SCRIPT).st_mode
         self.assertTrue(mode & 0o111, "t3-session-cleaner must keep executable permission (0755)")
         self.assertTrue(
-            self.script_text.startswith("#!/usr/bin/env python3\n"),
-            "t3-session-cleaner must start with #!/usr/bin/env python3",
+            self.script_text.startswith("#!/bin/sh\n''':'\n"),
+            "t3-session-cleaner must start with the sh launcher that is also the opening of the Python docstring",
         )
         self.assertIn(
             "from __future__ import annotations",

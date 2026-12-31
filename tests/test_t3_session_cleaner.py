@@ -257,13 +257,18 @@ INSERT INTO summarystore_meta VALUES ('v4_backfill_pending', '1'), ('schema_vers
 """
 
 
+def is_loading_line(out):
+    """True from the start-up scan notice until the first full frame, which ends by clearing the rest of the screen."""
+    return ("正在扫描会话" in out or "Scanning sessions" in out) and "\x1b[J" not in out
+
+
 def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
     os.close(slave)
 
-    def drain(wait=0.25, expect=None, wrapped=False, timeout=5.0):
+    def drain(wait=0.25, expect=None, wrapped=False, timeout=5.0, startup=False):
         out = bytearray()
         deadline = time.time() + (timeout if expect else wait)
         matched = False
@@ -284,13 +289,13 @@ def run_pty(cmd, env, cols=92, rows=26, steps=(), exit_timeout=5.0):
                         deadline = min(deadline, time.time() + 0.12)
                     elif matched:
                         deadline = min(deadline, time.time() + 0.06)
-                else:
+                elif not (startup and is_loading_line(out.decode("utf-8", errors="replace"))):
                     deadline = min(deadline, time.time() + 0.08)
             except OSError:
                 break
         return out.decode("utf-8", errors="replace"), matched
 
-    captures = [drain(3.0)[0]] if steps else []
+    captures = [drain(10.0, startup=True)[0]] if steps else []
     failure = None
     for step, action in enumerate(steps, 1):
         expect = None
@@ -393,6 +398,7 @@ class TestT3SessionCleaner(unittest.TestCase):
                 "HOME": str(self.home),
                 "XDG_CONFIG_HOME": str(self.cfg_dir),
                 "XDG_DATA_HOME": str(self.xdg_data_dir),
+                "XDG_CACHE_HOME": str(self.xdg_data_dir.parent / "xdg_cache"),
                 "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
                 "T3_CLEAN_SCHEDULER_BIN": str(self.root / "no-scheduler"),
             },
@@ -410,6 +416,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             **os.environ,
             "XDG_CONFIG_HOME": str(self.cfg_dir),
             "XDG_DATA_HOME": str(self.xdg_data_dir),
+            "XDG_CACHE_HOME": str(self.xdg_data_dir.parent / "xdg_cache"),
             "T3_CLEAN_TRASH_BIN": str(self.trash_stub),
             "LANG": "en_US.UTF-8",
         }
@@ -2610,7 +2617,10 @@ class TestT3SessionCleaner(unittest.TestCase):
         (t_v3 / "userdata").mkdir(parents=True)
         (t_v3 / "userdata" / "statev3.sqlite").write_bytes(b"")
         new_script = (
-            "#!/usr/bin/env python3\n"
+            "#!/bin/sh\n"  # the launcher lines may change between releases
+            "''':'\n"
+            'exec python3 "$0" "$@"\n'
+            "'''\n"
             '__version__ = "9.9.9"\n'
             "import sys\n"
             "if '-V' in sys.argv or '--version' in sys.argv:\n"
@@ -9106,7 +9116,7 @@ class TestT3SessionCleaner(unittest.TestCase):
             modes.clear()
             with self.assertRaisesRegex(sqlite3.OperationalError, message):
                 mod.open_readonly_sqlite(db)
-            self.assertEqual(modes, ["ro"])
+            self.assertEqual(set(modes), {"ro"})
             self.assertEqual(sidecars(db), existing)
 
         strip_sidecars()
@@ -9219,6 +9229,132 @@ class TestT3SessionCleaner(unittest.TestCase):
         finally:
             stop.set()
             t.join()
+
+    def test_launcher_caches_compiled_code_and_notices_edits(self):
+        app_dir = self.root / "it's an app"
+        app_dir.mkdir()
+        app = app_dir / "t3-session-cleaner"
+        shutil.copy(SCRIPT, app)
+        cwd = self.root / "cwd_shadow"
+        cwd.mkdir()
+        for name in ("importlib", "json", "argparse"):
+            (cwd / f"{name}.py").write_text("raise SystemExit('imported from the current directory')\n")
+
+        def version(cmd=(str(app),), **env):
+            r = subprocess.run([*cmd, "-V"], env={**self.env, **env}, cwd=cwd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.split()[-1]
+
+        def cached():
+            return {p: p.stat().st_mtime_ns for p in Path(self.env["XDG_CACHE_HOME"]).rglob("*") if p.is_file()}
+
+        self.assertEqual(version(), mod.__version__)
+        first = cached()
+        self.assertEqual([p.suffix for p in first], [".pyc"])
+        self.assertEqual(version(), mod.__version__)
+        self.assertEqual(cached(), first, "the second launch must reuse the compiled code")
+        self.assertEqual(list(app_dir.iterdir()), [app])
+
+        pyc = next(iter(first))
+        stamp = pyc.stat()
+        pyc.write_bytes(pyc.read_bytes()[:400_000])  # what a full disk can leave behind
+        self.assertEqual(version(), mod.__version__)
+        self.assertLess(pyc.stat().st_size, stamp.st_size)
+
+        app.write_text(app.read_text(encoding="utf-8").replace(f'__version__ = "{mod.__version__}"', '__version__ = "99.10.0"'), encoding="utf-8")
+        self.assertEqual(version(), "99.10.0")
+        self.assertEqual(version(XDG_CACHE_HOME="/dev/null/unwritable"), "99.10.0")
+        self.assertEqual(version(cmd=(sys.executable, str(app))), "99.10.0")
+
+    def test_readonly_open_survives_a_neighbour_recreating_the_wal(self):
+        """Apple's SQLite: start-up scans open the database at the same moment, and one of them has to recreate -wal."""
+        db = self.root / "race.sqlite"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE t(a)")
+        real_connect, calls = sqlite3.connect, []
+
+        def connect(*args, **kwargs):
+            calls.append(args[0])
+            if len(calls) == 1:
+                Path(f"{db}-wal").touch()
+                raise sqlite3.OperationalError("unable to open database file")
+            return real_connect(*args, **kwargs)
+
+        with mock.patch.object(mod.sqlite3, "connect", connect), closing(mod.open_readonly_sqlite(db)):
+            pass
+        self.assertEqual([c.endswith("mode=ro") for c in calls], [True, True])
+
+    def test_startup_forks_every_child_before_touching_sqlite(self):
+        """Apple's SQLite crashes in a child forked after the parent has used SQLite."""
+        t = self.root / "t_fork_order"
+        make_fixture(t, del_sizes=(512,))
+        pi_home = self.root / "pi_fork_order"
+        (pi_home / "sessions").mkdir(parents=True)
+        events = []
+        real_connect = sqlite3.connect
+
+        class InlineCall:
+            _pid = 0
+
+            def __init__(self, fn):
+                events.append("fork")
+                self.result = fn
+
+            def close(self):
+                pass
+
+        def connect(*args, **kwargs):
+            events.append("sqlite")
+            return real_connect(*args, **kwargs)
+
+        base = ["--t3-home", str(t), "--pi-home", str(pi_home), "--pi", "deleted", "--enable", "antigravity", "--skip-lsof"]
+        for mode in ("-n", "-i"):
+            events.clear()
+            with mock.patch.dict(os.environ, self.env), mock.patch.object(mod, "_ForkCall", InlineCall), \
+                    mock.patch.object(mod.sqlite3, "connect", connect), \
+                    mock.patch.object(mod, "run_interactive_menu", return_value=0), \
+                    redirect_stdout(io.StringIO()):
+                mod.main([*base, mode])
+            self.assertEqual(events[:4], ["fork"] * 3 + ["sqlite"], mode)
+            self.assertNotIn("fork", events[3:], mode)
+
+    def test_cold_database_is_paged_in_and_a_cached_one_is_not(self):
+        t = self.root / "t_prefetch"
+        make_fixture(t)
+        db = t / "userdata" / "statev2.sqlite"
+        tables = ["orchestration_v2_projection_subagents", "orchestration_v2_projection_run_attempts"]
+        for elapsed, names, expected in ((0.0001, tables, 0), (0.01, tables, 2), (0.01, ["no_such_table"], 0)):
+            pool = mock.Mock()
+            with mock.patch.object(mod.time, "perf_counter", side_effect=[0.0, elapsed]):
+                mod._prefetch_cold_state_db(pool, db, names)
+            self.assertEqual(pool.submit.call_count, expected)
+            for call in pool.submit.call_args_list:
+                call[0][0](*call[0][1:])
+
+        with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+            holder.execute("BEGIN EXCLUSIVE")
+            pool, started = mock.Mock(), time.monotonic()
+            mod._prefetch_cold_state_db(pool, db, tables)
+            self.assertLess(time.monotonic() - started, 2, "only the real read may wait for a lock")
+            pool.submit.assert_not_called()
+
+    def test_startup_notice_is_wiped_before_the_dashboard_or_an_error(self):
+        t = self.root / "t_notice"
+        make_fixture(t, del_sizes=(512,))
+        cmd = [str(SCRIPT), "--t3-home", str(t), "--skip-lsof", "--lang", "en"]
+        rc, caps = run_pty(cmd, self.env, steps=[b"q"])
+        self.assertEqual(rc, 0)
+        before, _, _ = caps[0].partition("\x1b[?1049h")
+        self.assertIn("Scanning sessions…", before)
+        self.assertIn("\r\x1b[K", before.partition("Scanning sessions…")[2])
+
+        with closing(sqlite3.connect(t / "userdata" / "statev2.sqlite")) as conn:
+            conn.execute("DROP TABLE orchestration_v2_projection_provider_threads")
+            conn.commit()
+        rc, caps = run_pty(cmd, self.env)
+        self.assertEqual(rc, 2)
+        out = "".join(caps)
+        self.assertLess(out.index("\r\x1b[K"), out.index("ERROR"))
 
     def test_open_session_dir_in_own_measuring_child_is_not_in_use(self):
         acp = self.root / "t_own_child" / "antigravity-acp"

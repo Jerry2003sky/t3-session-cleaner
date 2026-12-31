@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/Jerry2003sky/t3-session-cleaner/mai
 chmod +x ~/.local/bin/t3-session-cleaner
 ```
 
-Make sure `~/.local/bin` is in your `$PATH`, then run `t3-session-cleaner`. Run `t3-session-cleaner --update` to upgrade to the latest GitHub Release (verifies `SHA256SUMS.txt`), or download a pinned version from [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases).
+Make sure `~/.local/bin` is in your `$PATH`, then run `t3-session-cleaner`. Run `t3-session-cleaner --update` to upgrade to the latest GitHub Release (verifies `SHA256SUMS.txt`), or download a pinned version from [Releases](https://github.com/Jerry2003sky/t3-session-cleaner/releases). On v0.10.0 or older, `--update` rejects newer releases: rerun the install commands above once, and it works again from then on.
 
 ## Usage
 
@@ -216,6 +216,7 @@ sh ./t3-session-cleaner-YYYY-MM-DD_HHMMSS/restore.sh
 - **Pi**: `--pi-home` > T3 Pi instance config > `PI_CODING_AGENT_DIR` > `~/.pi/agent` (`sessions/`)
 - **TUI preferences**: `~/.config/t3-session-cleaner/config.json` (display language auto-detected on first run + local TUI `tui_providers` toggles & scopes; ignored by CLI `--apply` and Auto clean; never read/written over `--ssh`)
 - **Auto clean**: `schedule.json` (v2 format; older v0.8.1 binaries fail closed on v2 if downgraded) and `schedule-last.json` (last result + allowlisted diagnostic line with versions, error type, code location, and schema hint — no paths, titles, or UUIDs; errors also print a copyable `Report code:` line) in `~/.config/t3-session-cleaner/`; scheduler files live in `~/Library/LaunchAgents/t3-session-cleaner.auto.plist` (macOS) or `~/.config/systemd/user/t3-session-cleaner-auto.{service,timer}` (Linux)
+- **Launch cache**: `${XDG_CACHE_HOME:-~/.cache}/t3-session-cleaner/` (compiled code only, for faster launches; safe to delete, rebuilt automatically; never written over `--ssh`)
 - **Linux Trash**: `${XDG_DATA_HOME:-~/.local/share}/Trash/` (private `0700` owner-verified same-filesystem atomic move; cross-filesystem uses `gio trash` only, or point `XDG_DATA_HOME` to a private directory on the data filesystem)
 
 **Exit Codes**
